@@ -63,6 +63,11 @@ UE_FACT_FN(kRowFireEvt58, "trash_use_intercept", L"mainPlayer_C",
            L"InpActEvt_fire_K2Node_InputActionEvent_58", Declared);
 UE_FACT_FN(kRowFireEvt59, "trash_use_intercept", L"mainPlayer_C",
            L"InpActEvt_fire_K2Node_InputActionEvent_59", Declared);
+// Kam 12-09: 0.10.0_2 renumbered the two fire handlers (read from a capture on that build).
+UE_FACT_FN(kRowFireEvt61, "trash_use_intercept", L"mainPlayer_C",
+           L"InpActEvt_fire_K2Node_InputActionEvent_61", Declared);
+UE_FACT_FN(kRowFireEvt62, "trash_use_intercept", L"mainPlayer_C",
+           L"InpActEvt_fire_K2Node_InputActionEvent_62", Declared);
 
 // The cached session: the PRE callbacks are param-less UFunction hooks, so they read a cached
 // pointer. Set by Install, cleared by OnDisconnect, read on the game thread;
@@ -305,11 +310,11 @@ void Install(coop::net::Session* session) {
     // intent's optimistic carry-clear mean only the edge that finds a live carry acts.
     // Best-effort.
     int fireObs = 0;
-    for (const ue_wrap::facts::Function* fireRow : { &kRowFireEvt58, &kRowFireEvt59 }) {
+    for (const ue_wrap::facts::Function* fireRow : { &kRowFireEvt58, &kRowFireEvt59, &kRowFireEvt61, &kRowFireEvt62 }) {
         const ue_wrap::facts::Resolved ff = ue_wrap::facts::Resolve(*fireRow);
         if (ff && GT::RegisterPreObserver(ff, &OnFirePre)) ++fireObs;
     }
-    UE_LOGI("trash_use_intercept: LMB hard-throw observer installed on %d/2 InpActEvt_fire handler(s) "
+    UE_LOGI("trash_use_intercept: LMB hard-throw observer installed on %d InpActEvt_fire handler(s) "
             "(client routes LMB-while-carrying -> native camera-driven ThrowIntent)", fireObs);
 }
 
