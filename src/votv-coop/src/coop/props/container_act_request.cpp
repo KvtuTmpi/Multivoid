@@ -75,7 +75,8 @@ Latch g_latch;
 
 constexpr size_t kMaxTakes = 64;
 // A drag's puts waiting at once: a mass selection dropped on the canvas asks one per entry.
-constexpr size_t kMaxPuts = 8;
+// Kam 12-09: 8 refused a drag of a full stack or a big selection; the host's queue (container_act_host kCap) holds 64.
+constexpr size_t kMaxPuts = 48;
 
 // A request whose wait ran out, kept until the host answers it, so a grant that still arrives is answered with an
 // abort and the host's escrow is always ended. Dropped once the host's own deadline has passed: a grant that late finds
@@ -99,6 +100,16 @@ struct QueuedCommit {
 
 coop::net::Session* g_session = nullptr;
 std::vector<Pending> g_puts;
+// Kam 12-09: a drag's puts beyond kPutWindow wait here, unsent, and go out one by one as answers come in. The host
+// serves one act per slot at a time (a slot's own hold blocks its next), so a big drag sent whole made the later
+// requests' 10 s reply wait and the host's 15 s queue bound run out on a slow link. Paced here, each request's clock
+// starts when it is sent.
+struct ParkedPut {
+    caw::Request r;
+    Pending p;
+};
+std::deque<ParkedPut> g_parkedPuts;
+constexpr size_t kPutWindow = 3;
 std::vector<Take> g_takes;
 uint16_t g_nextId = 0;   // the last request id; 0 is never an id
 uint32_t g_nextRequestSeq = 1;
@@ -352,15 +363,38 @@ bool SendRequest(caw::Request& r, uint16_t& id) {
 
 namespace detail {
 
+size_t DragPutsInFlight() {
+    size_t n = 0;
+    for (const Pending& open : g_puts)
+        if (open.kind == PutKind::Drag) ++n;
+    return n;
+}
+
+// Sends parked drag puts while the window has room. A parked put the transport refuses is dropped with its line, as
+// an unparked one would have been.
+void SendParkedPuts() {
+    while (!g_parkedPuts.empty() && DragPutsInFlight() < kPutWindow) {
+        ParkedPut next = std::move(g_parkedPuts.front());
+        g_parkedPuts.pop_front();
+        if (!SendRequest(next.r, next.p.id)) continue;
+        next.p.eid = next.r.eid;
+        next.p.sentMs = coop::net::NowMs();
+        g_puts.push_back(std::move(next.p));
+    }
+}
+
 bool Ask(caw::Request r, Pending p) {
     UE_ASSERT_GAME_THREAD("container_act_request::Ask");
     if (p.kind == PutKind::HoldAndRun) {
         // A second press while one is pending is the player's double press: cancelled with nothing sent and no line.
         for (const Pending& open : g_puts)
             if (open.kind == PutKind::HoldAndRun) return false;
-    } else if (g_puts.size() >= kMaxPuts) {
+    } else if (g_puts.size() + g_parkedPuts.size() >= kMaxPuts) {
         ShowRefusal(static_cast<uint8_t>(ContainerActReason::QueueFull));
         return false;
+    } else if (!g_parkedPuts.empty() || DragPutsInFlight() >= kPutWindow) {
+        g_parkedPuts.push_back(ParkedPut{std::move(r), std::move(p)});
+        return true;
     }
     if (!SendRequest(r, p.id)) return false;
     p.eid = r.eid;
@@ -557,6 +591,7 @@ void Install(coop::net::Session* session) {
 void Tick() {
     SettleWatches();
     g_mergeNote.open = false;   // a merge's removal follows it in the same call, never a later tick
+    if (!g_parkedPuts.empty()) SendParkedPuts();
     if (g_puts.empty() && g_takes.empty() && g_commits.empty() && g_expired.empty()) return;
     UE_ASSERT_GAME_THREAD("container_act_request::Tick");
     DrainCommits();
@@ -648,6 +683,7 @@ void OnReply(const coop::net::ContainerActReplyPayload& p) {
 
 void OnDisconnect() {
     g_puts.clear();
+    g_parkedPuts.clear();
     g_takes.clear();
     g_mergeNote = MergeNote{};
     g_latch = Latch{};

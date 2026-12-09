@@ -38,12 +38,17 @@ inline uint64_t Fnv64(const uint8_t* p, size_t n) {
 }
 inline uint64_t Fnv64(const std::vector<uint8_t>& b) { return Fnv64(b.data(), b.size()); }
 
-// The transport ceiling: 255 chunks x the inline chunk payload. A blob past this NEVER sends
+// The most chunks one blob may have. Kam 12-09: 640 (was 255, the u8 header's limit). A box packed with items
+// writes a save record past 56 KB (92 KB was measured), which was refused outright, so its contents never reached
+// the other players and the host refused further puts into it as no-space.
+inline constexpr size_t kMaxChunks = 640;
+
+// The transport ceiling: kMaxChunks x the inline chunk payload. A blob past this NEVER sends
 // (ChunkAndSend warns and returns false before any chunk), so a caller with unbounded content must
 // bound BELOW this and check the return -- an ignored false on a canonical path is a silent
 // permanent divergence.
 inline constexpr size_t MaxBlobBytes() {
-    return sizeof(coop::net::BlobChunkPayload{}.data) * 255;
+    return sizeof(coop::net::BlobChunkPayload{}.data) * kMaxChunks;
 }
 
 // Ship one blob as BlobChunkPayload chunks under `kind` with per-sender id `seq`. True only if
@@ -82,7 +87,7 @@ public:
 
 private:
     struct Assembly {
-        uint8_t expectChunks = 0, gotChunks = 0;
+        uint16_t expectChunks = 0, gotChunks = 0;
         std::vector<uint8_t> blob;
         std::chrono::steady_clock::time_point started{};
     };

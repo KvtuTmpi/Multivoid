@@ -137,7 +137,8 @@ void RunParts(Tally& check) {
     const size_t cap = coop::blob_chunks::MaxBlobBytes();
     // Incompressible bytes make a profile that must travel as parts: ~3.2 transport blobs.
     coop::player_profile::Profile p = MakeProfile(40);
-    for (int i = 0; i < 175000; ++i) p.record.push_back(static_cast<uint8_t>(Rand()));
+    // Kam 12-09: sized from the cap (was 175000 bytes against the old 255-chunk cap), so it stays ~3.2 blobs.
+    for (size_t i = 0; i < cap * 3 + cap / 5; ++i) p.record.push_back(static_cast<uint8_t>(Rand()));
     const std::vector<uint8_t> blob = Serialize(p);
     check(blob.size() > 2 * cap, "parts: the synthetic profile is not past two transport blobs");
     const auto parts = SplitParts(blob, cap, 7);

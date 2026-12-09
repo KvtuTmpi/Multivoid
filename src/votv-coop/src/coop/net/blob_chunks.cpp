@@ -25,16 +25,16 @@ bool ChunkAndSend(coop::net::ReliableKind kind, uint32_t seq,
                   const std::vector<uint8_t>& blob, SendAll sendAll) {
     static thread_local std::vector<coop::net::BlobChunkPayload> chunkBuf;
     const size_t maxData = sizeof(coop::net::BlobChunkPayload{}.data);
-    const uint8_t chunks =
-        static_cast<uint8_t>(blob.empty() ? 1 : (blob.size() + maxData - 1) / maxData);
-    if (blob.size() > maxData * 255) {
-        UE_LOGW("blob_chunks: blob of %zu bytes exceeds the 255-chunk cap (kind %u) -- dropped",
-                blob.size(), static_cast<unsigned>(kind));
+    if (blob.size() > maxData * kMaxChunks) {
+        UE_LOGW("blob_chunks: blob of %zu bytes exceeds the %zu-chunk cap (kind %u) -- dropped",
+                blob.size(), kMaxChunks, static_cast<unsigned>(kind));
         return false;
     }
+    const uint16_t chunks =
+        static_cast<uint16_t>(blob.empty() ? 1 : (blob.size() + maxData - 1) / maxData);
     chunkBuf.assign(chunks, coop::net::BlobChunkPayload{});
     size_t off = 0;
-    for (uint8_t i = 0; i < chunks; ++i) {
+    for (uint16_t i = 0; i < chunks; ++i) {
         coop::net::BlobChunkPayload& p = chunkBuf[i];
         p.blobSeq = seq;
         p.chunkIdx = i;
@@ -73,7 +73,7 @@ bool SendBlobToSlot(coop::net::Session* s, int peerSlot, coop::net::ReliableKind
 
 bool Assembler::OnChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot,
                         std::vector<uint8_t>& outBlob) {
-    if (p.chunks == 0 || p.chunkIdx >= p.chunks || p.chunkLen > sizeof(p.data))
+    if (p.chunks == 0 || p.chunks > kMaxChunks || p.chunkIdx >= p.chunks || p.chunkLen > sizeof(p.data))
         return false;
 
     const auto now = std::chrono::steady_clock::now();
