@@ -347,6 +347,7 @@ inline constexpr RefFn kRefFns[] = {
     {L"mainplayer_c", L"inpactevt_fire_k2node_inputactionevent_62", L"mainplayer_c.inpactevt_fire_k2node_inputactionevent_62", 0xba244dce9f431cf1ull, 0x15152e71345427edull},
     {L"mainplayer_c", L"inpactevt_flashlight_k2node_inputactionevent_48", L"mainplayer_c.inpactevt_flashlight_k2node_inputactionevent_48", 0xba244dce9f431cf1ull, 0x71ce87dbdf3037c5ull},
     {L"mainplayer_c", L"inpactevt_flashlight_k2node_inputactionevent_49", L"mainplayer_c.inpactevt_flashlight_k2node_inputactionevent_49", 0xba244dce9f431cf1ull, 0x00e314eea48a585dull},
+    {L"mainplayer_c", L"inpactevt_flashlight_k2node_inputactionevent_50", L"mainplayer_c.inpactevt_flashlight_k2node_inputactionevent_50", 0xba244dce9f431cf1ull, 0x00e314eea48a585dull},
     {L"mainplayer_c", L"inpactevt_use_k2node_inputactionevent_34", L"mainplayer_c.inpactevt_use_k2node_inputactionevent_34", 0xba244dce9f431cf1ull, 0xfd56550f599d09b6ull},
     {L"mainplayer_c", L"inpactevt_use_k2node_inputactionevent_37", L"mainplayer_c.inpactevt_use_k2node_inputactionevent_37", 0xba244dce9f431cf1ull, 0xef9ff7400e6b4662ull},
     {L"mainplayer_c", L"inpactevt_use_k2node_inputactionevent_38", L"mainplayer_c.inpactevt_use_k2node_inputactionevent_38", 0xba244dce9f431cf1ull, 0x67508ad087f97475ull},

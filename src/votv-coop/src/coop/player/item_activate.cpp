@@ -48,6 +48,10 @@ UE_FACT_FN(kRowFlashlightInput13, "item_activate", L"mainPlayer_C",
            L"InpActEvt_flashlight_K2Node_InputActionEvent_48", Declared);
 UE_FACT_FN(kRowFlashlightInput14, "item_activate", L"mainPlayer_C",
            L"InpActEvt_flashlight_K2Node_InputActionEvent_49", Declared);
+// Kam 12-09: on 0.10.0_2 the handlers are _49 (press) and _50 (release); the release is the one that toggles the
+// light, and with only the press observed the peers were told the state one toggle late and then "off".
+UE_FACT_FN(kRowFlashlightInput50, "item_activate", L"mainPlayer_C",
+           L"InpActEvt_flashlight_K2Node_InputActionEvent_50", Declared);
 UE_FACT_FN(kRowTimerHoldFlashlight, "item_activate", L"mainPlayer_C", L"timerHoldFlashlight", Declared);
 
 bool g_installed = false;
@@ -61,6 +65,7 @@ void* g_updateFlashlightFn = nullptr;
 void* g_flashlightUpdateFn = nullptr;
 void* g_flashlightInput13Fn = nullptr;
 void* g_flashlightInput14Fn = nullptr;
+void* g_flashlightInput50Fn = nullptr;
 void* g_timerHoldFlashlightFn = nullptr;
 
 // The last-sent signature (state, mode, intensity, cone angles): the hold-F mode change keeps
@@ -181,6 +186,7 @@ void OnUpdateFlashlightPost(void* self, void* function, void* /*params*/) {
         (function == g_updateFlashlightFn)     ? "updateFlashlight"  :
         (function == g_flashlightInput13Fn)    ? "InpActEvt_48"      :
         (function == g_flashlightInput14Fn)    ? "InpActEvt_49"      :
+        (function == g_flashlightInput50Fn)    ? "InpActEvt_50"      :
         (function == g_timerHoldFlashlightFn)  ? "timerHoldFlashlight" :
         "<unknown>";
 
@@ -369,6 +375,7 @@ void Install(coop::net::Session* session) {
         { &kRowFlashlightUpdate,    &g_flashlightUpdateFn    },
         { &kRowFlashlightInput13,   &g_flashlightInput13Fn   },
         { &kRowFlashlightInput14,   &g_flashlightInput14Fn   },
+        { &kRowFlashlightInput50,   &g_flashlightInput50Fn   },
         { &kRowTimerHoldFlashlight, &g_timerHoldFlashlightFn },
     };
     int registered = 0;
