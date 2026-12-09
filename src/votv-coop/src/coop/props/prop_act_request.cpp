@@ -656,6 +656,17 @@ void OnReply(const coop::net::PropActReplyPayload& p) {
     case internal::ReplyAction::Refused:
         if (p.reason < coop::net::kPropActReasons) ++g_refused[p.reason];
         ShowRefusal(p.reason);
+        // Kam 12-09: the host has no live prop for this eid, so the mirror here is stale: retire it by eid, as a host
+        // PropDestroy would (empty key, so no prop sharing the key is touched; echo-suppressed, nothing is sent back).
+        if (p.reason == static_cast<uint8_t>(coop::net::PropActReason::Gone) && g_rec.eid != 0 &&
+            g_rec.eid != EL::kInvalidId) {
+            coop::net::PropDestroyPayload dp{};
+            dp.elementId = g_rec.eid;
+            const bool retired =
+                coop::remote_prop::TryApplyDestroy(dp) == coop::remote_prop::DestroyApply::Applied;
+            UE_LOGI("prop_act: eid %u is gone on the host -- the stale copy here %s",
+                    static_cast<unsigned>(g_rec.eid), retired ? "was retired" : "was already gone");
+        }
         Close();
         return;
     case internal::ReplyAction::Granted:

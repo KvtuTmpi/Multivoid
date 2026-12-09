@@ -210,6 +210,8 @@ bool FamilyFits(void* actor, uint8_t family) {
     std::optional<Tally> why;
     if (FitCensus(actor, family, why)) return true;
     if (why && *why != Tally::FitBadFamily) ++g_tally[static_cast<int>(*why)];
+    UE_LOGI("prop_act: family %u on %ls refused by %s", static_cast<unsigned>(family),
+            R::ToString(R::NameOf(R::ClassOf(actor))).c_str(), why ? TallyName(*why) : "?");
     return false;
 }
 

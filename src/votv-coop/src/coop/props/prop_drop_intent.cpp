@@ -21,6 +21,7 @@
 #include "coop/props/prop_wire_parity.h"    // PhysFlagsOf, the one builder of a live prop's flags
 #include "coop/props/prop_element_tracker.h"// GetPropElementIdForActor
 #include "coop/props/prop_key_index.h"  // a key on the wire to a live actor
+#include "coop/props/prop_synth_key.h"  // MintFreshKeyForDuplicate: a stack's next unit takes its own key
 #include "coop/props/container_writer_watch.h"   // ExtractInFlight -- mark an extraction birth
 #include "coop/props/container_birth.h"           // a thrown container's birth slice
 #include "coop/session/world_load_episode.h"  // InEpisode (quiet during the join loadObjects churn)
@@ -496,6 +497,21 @@ void Tick(coop::net::Session* session) {
             probe::NoteDrainExit(e.actor, "not-a-place-nor-whitelisted-birth", e.tries, key);
             continue;
         }
+        // Kam 12-09: a unit dropped off a stack carries the stack's one key. If another live world prop here already
+        // holds it, the host refuses this intent as a duplicate and this unit would exist here only. It takes its own
+        // key before the host hears of it.
+        const std::wstring parkedKey = key;
+        {
+            void* sibling = nullptr;
+            if (coop::prop_key_index::AnotherHolder(key, e.actor, &sibling) == coop::prop_key_index::Read::Hit) {
+                const std::wstring fresh = coop::prop_synth_key::MintFreshKeyForDuplicate(e.actor);
+                if (!fresh.empty()) {
+                    UE_LOGW("[PROP-DROP] CLIENT place key='%ls' is already held by live actor %p (a stack's next unit) -- "
+                            "re-keyed %p to '%ls' before the intent", key.c_str(), sibling, e.actor, fresh.c_str());
+                    key = fresh;
+                }
+            }
+        }
         // No position to place it by: a failed read is a dispatch that faulted, which a later tick
         // repeats, so the entry goes. Both reads come before the birth notes below.
         ue_wrap::FVector loc{};
@@ -571,7 +587,7 @@ void Tick(coop::net::Session* session) {
         coop::prop_save_data::Publish(session, e.actor, key);
         // And a container's contents, which its record does not carry, once the host's echo binds it.
         coop::props::container_birth::NoteAuthoredBirth(e.actor);
-        if (parked) UnparkKey(key);   // consume from BOTH the set AND the FIFO (mirror invariant)
+        if (parked) UnparkKey(parkedKey);   // consume from BOTH the set AND the FIFO (mirror invariant)
         // The claim, for every entry that was not claimed at the seam: this prop is now named on
         // the wire, so the join sweep must not doom it while the host's answer is in flight. A
         // player-authored birth claimed itself at the seam; claiming twice is a set insert.

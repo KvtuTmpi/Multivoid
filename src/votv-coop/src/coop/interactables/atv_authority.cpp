@@ -60,6 +60,7 @@ constexpr float kSyncerDistance = 13000.f;    // MTA's default unoccupied syncer
 constexpr uint64_t kRestMs = 1000;            // at rest this long, uncarried: the host takes the ATV
 constexpr float kRestCmS = 5.f;               // a block's linear speed under this is at rest
 constexpr float kRestMovedCm = 1.f;           // and its position moved under this since the last block
+constexpr float kRestAgreeCm = 50.f;          // Kam 12-09: and the host's own copy stands this near the block's pose
 constexpr uint8_t kNoSeat = 0xFF;
 
 // The passenger seats: the table's width is the wire's and the engine wrapper's, and one more than the other players of a full session.
@@ -539,7 +540,12 @@ bool AdmitBlock(AtvEntry& e, const coop::net::AtvStatePayload& p, uint8_t sender
         const FVector d{pos.X - e.lastRestPos.X, pos.Y - e.lastRestPos.Y, pos.Z - e.lastRestPos.Z};
         motionStill = speed < kRestCmS && coop::atv_sync::Len(d) < kRestMovedCm;
     }
-    const bool still = motionStill && !grabbed;
+    // Kam 12-09: the host's copy becomes the truth at a hand-back, so a block the host's copy stands away from is not
+    // a rest block. Read before the corrector places the copy on this block.
+    FVector hostAt; FRotator hostRot;
+    const bool apart = A::GetRootTransform(e.actor, hostAt, hostRot) &&
+        coop::atv_sync::Len(FVector{hostAt.X - pos.X, hostAt.Y - pos.Y, hostAt.Z - pos.Z}) > kRestAgreeCm;
+    const bool still = motionStill && !grabbed && !apart;
     if (motionStill && grabbedBit) ++g_counters.carriedStillBlocks;
     e.lastBlockSpeed = speed;
     e.restSinceMs = !still ? 0 : (e.restSinceMs != 0 ? e.restSinceMs : nowMs);

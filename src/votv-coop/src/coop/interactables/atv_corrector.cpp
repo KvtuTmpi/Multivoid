@@ -184,9 +184,19 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         // update), do not write the authority's velocity onto a body still in the wrong place; that
         // accelerates the error. Logged after the teleport succeeds; an instrument reporting an
         // action it did not take is worse than none.
+        // Kam 12-09: a parked author past the warp distance gets the parked arm's episode bound. Unbounded, a mirror
+        // that would not stay was re-teleported at the packet rate (953 of 1057 warps in one session).
+        if (!snap && linAtRest && angAtRest) {
+            if (now - e.lastRestPlaceMs > kRestEpisodeMs) e.restReplaces = 0;
+            if (e.restReplaces >= kRestMaxReplaces) return;
+            ++e.restReplaces;
+            e.lastRestPlaceMs = now;
+        }
         if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
         LogWire("WARP", e, dist, wireLin, cur, wirePos);
-        WriteMirrorVelocity(e.actor, wireLin, wireAng, linAtRest);
+        // A warp cuts a body that was not settled, so the linear velocity is written too: left alone, the rig kept
+        // its pre-teleport velocity and left the pose again.
+        WriteMirrorVelocity(e.actor, wireLin, wireAng, /*linAtRest=*/false);
         ++g_warps;
         return;
     }

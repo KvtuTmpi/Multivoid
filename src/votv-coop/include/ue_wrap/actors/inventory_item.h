@@ -54,7 +54,8 @@ inline bool ItemName(const Item& it, std::wstring& out) {
 std::wstring ClassLeaf(const Item& it);
 
 // The upper bound on actorData a peer's word is held to: a real actor's stream is a few kilobytes.
-inline constexpr size_t kMaxActorData = 64 * 1024;
+// Kam 12-09: a packed prop_box_C was measured at 92 KB; + 4096 must stay under blob_chunks::MaxBlobBytes() (139,520).
+inline constexpr size_t kMaxActorData = 128 * 1024;
 
 // Resolve the layout. False until both structs are loaded and every member checks out; asked again at most once
 // a second, so a call before the world is up costs one bounded lookup.

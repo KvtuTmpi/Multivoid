@@ -158,7 +158,13 @@ DoneCheck CheckPutDone(uint32_t eid, const II::Item& committed, bool otherHolds,
 // record off the wire. A done the re-check refuses is lost, named, and the host's truth goes back to its sender.
 void PlaceTimelyDone(cas::Hold h, const caw::Commit& c) {
     const char* why = "";
-    const DoneCheck check = CheckPutDone(h.eid, c.record, /*otherHolds=*/false, why);
+    DoneCheck check = CheckPutDone(h.eid, c.record, /*otherHolds=*/false, why);
+    // Kam 12-09: past the publish ceiling the item was dropped ("the item is lost"); it is kept instead.
+    if (check == DoneCheck::NoRoom && std::string(why) == "byte cap") {
+        UE_LOGW("container_act: put done past the publish ceiling (eid %u) -- inserted anyway so the item is kept",
+                static_cast<unsigned>(h.eid));
+        check = DoneCheck::Insert;
+    }
     if (check == DoneCheck::NotReady)
         UE_LOGI("container_act: slot=%u id=%u eid=%u put done, the container is not ready; the insert is owed",
                 static_cast<unsigned>(h.slot), static_cast<unsigned>(h.id), static_cast<unsigned>(h.eid));
