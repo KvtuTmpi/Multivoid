@@ -504,13 +504,14 @@ void TickPuppets() {
             void* dactor = drp->GetActor();
             PuppetSeat& dps = g_pup[drv];
             if (dps.seated && dps.key == kv.first && dps.seat == kDriverSeat && dps.actor == dactor && AP::IsRiderOf(dactor, e.actor)) {
-                AP::HoldDriver(dactor);
+                AP::HoldDriver(dactor, kPuppetSitDropCm);
                 ue_wrap::puppet::DriveOnAtv(dactor, true);
                 want[drv] = true;
                 continue;
             }
             if (!AP::SeatDriver(dactor, e.actor)) continue;
             drp->SetSeated(true);
+            AP::HoldDriver(dactor, kPuppetSitDropCm);
             ue_wrap::puppet::DriveOnAtv(dactor, true);
             dps.seated = true;
             dps.key = kv.first;
