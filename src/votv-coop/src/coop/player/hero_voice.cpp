@@ -57,6 +57,13 @@ constexpr int64_t kUnprovenMs = 30000;       // a first-pose 255 may be the valu
 constexpr int64_t kAliveProofMs = 1500;      // health above zero this long ends a death
 constexpr int64_t kPoseGapMs = 2000;         // a body silent this long starts over
 constexpr int64_t kSessionGapMs = 5000;      // no Tick this long: the session ended
+// The arrival sound: a body that moves this far between two poses a moment apart was teleported,
+// and when it lands beside another player the sound plays where it landed.
+constexpr float   kTeleportJumpCm = 1000.0f;
+constexpr int64_t kTeleportGapMs = 500;      // poses further apart than this are a stall, not a jump
+constexpr float   kTeleportNearCm = 500.0f;  // "beside": a teleport to a player lands a metre behind them
+constexpr int64_t kTeleportCooldownMs = 1500;
+constexpr int     kTeleportOwner = 0x100;    // its own voice per body, so it never cuts a spoken line
 constexpr size_t  kMaxFileBytes = 8u * 1024u * 1024u;
 constexpr size_t  kMaxClipFrames = 6u * kSampleRate;
 
@@ -422,6 +429,8 @@ struct Body {
     int64_t lastMs[kKinds] = {0, 0, 0, 0};
     bool    ragdoll = false;
     uint8_t pending = 0;  // bit per Kind
+    bool    teleported = false;
+    int64_t lastTeleportMs = 0;
     float   x = 0, y = 0, z = 0;
 };
 Body g_body[coop::players::kMaxPeers + 1];
@@ -433,6 +442,10 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated) {
     if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z)) return;
     const int64_t now = NowMs();
     if (b.seeded && now - b.lastFeedMs > kPoseGapMs) b = Body{};  // a leave, a rebuilt puppet, a long stall
+    if (b.seeded && now - b.lastFeedMs < kTeleportGapMs) {
+        const float jx = pose.x - b.x, jy = pose.y - b.y, jz = pose.z - b.z;
+        if (jx * jx + jy * jy + jz * jz > kTeleportJumpCm * kTeleportJumpCm) b.teleported = true;
+    }
     b.lastFeedMs = now;
     const bool air = (pose.stateBits & coop::net::kStateBitInAir) != 0;
     const bool ragdoll = (pose.stateBits & coop::net::kStateBitRagdoll) != 0;
@@ -564,10 +577,66 @@ void Play(int idx, Kind kind) {
     }
 }
 
+// teleport.wav in a pak folder: one clip for every player, looked for once per session.
+std::unique_ptr<std::vector<int16_t>> g_teleportClip;
+bool g_teleportTried = false;
+void LoadTeleportClip() {
+    g_teleportTried = true;
+    for (const std::wstring& dir : coop::skins::PakDirs()) {
+        const fs::path p = fs::path(dir) / L"teleport.wav";
+        std::error_code ec;
+        if (!fs::is_regular_file(p, ec) || ec) continue;
+        auto clip = std::make_unique<std::vector<int16_t>>();
+        if (!LoadWav(p, *clip)) { UE_LOGW("hero_voice: teleport.wav is not 16-bit PCM WAV -- skipped"); continue; }
+        g_teleportClip = std::move(clip);
+        g_deviceWanted = true;
+        UE_LOGI("hero_voice: the teleport arrival sound is loaded");
+        return;
+    }
+}
+
+// The arrival sound for body idx, if it landed beside another player.
+void PlayTeleport(int idx, int64_t now) {
+    Body& b = g_body[idx];
+    if (!g_teleportClip || !g_dev || now - b.lastTeleportMs < kTeleportCooldownMs) return;
+    bool beside = false;
+    for (int j = 0; j <= kLocalIdx && !beside; ++j) {
+        const Body& o = g_body[j];
+        if (j == idx || !o.seeded || now - o.lastFeedMs > kPoseGapMs) continue;
+        const float dx = o.x - b.x, dy = o.y - b.y, dz = o.z - b.z;
+        beside = dx * dx + dy * dy + dz * dz < kTeleportNearCm * kTeleportNearCm;
+    }
+    if (!beside) return;
+    const bool local = idx == kLocalIdx;
+    if (!local) {
+        const float dx = b.x - g_lx.load(std::memory_order_relaxed);
+        const float dy = b.y - g_ly.load(std::memory_order_relaxed);
+        const float dz = b.z - g_lz.load(std::memory_order_relaxed);
+        if (!(dx * dx + dy * dy + dz * dz < kRangeCm * kRangeCm)) return;
+    }
+    b.lastTeleportMs = now;
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.owner = kTeleportOwner + idx;
+        v.pcm = g_teleportClip->data();
+        v.frames = static_cast<uint32_t>(g_teleportClip->size());
+        v.cursor = 0;
+        v.spatial = !local;
+        v.x = b.x; v.y = b.y; v.z = b.z;
+        v.gain = local ? 0.8f : 1.0f;
+        v.active.store(true, std::memory_order_release);
+        UE_LOGI("hero_voice: teleport arrival sound for body %d", idx);
+        return;
+    }
+}
+
 // A session ended and another began: nothing of the old one is kept, and the folder is listed again.
 void ResetSession() {
     StopDevice();  // the callback is joined before any clip is freed
     g_clips.clear();
+    g_teleportClip.reset();
+    g_teleportTried = false;
     g_index.clear();
     g_indexed = false;
     g_warmQueue.clear();
@@ -617,7 +686,9 @@ void Tick() {
             const std::string& s = SkinOf(i);
             if (s != g_lastSkin[i]) { g_lastSkin[i] = s; QueueWarm(Key(s)); }
         }
-        if (!g_warmQueue.empty()) {
+        if (!g_teleportTried) {
+            LoadTeleportClip();
+        } else if (!g_warmQueue.empty()) {
             if (!g_indexed) {
                 BuildIndex();
             } else {
@@ -631,6 +702,10 @@ void Tick() {
     }
     for (int i = 0; i <= kLocalIdx; ++i) {
         Body& b = g_body[i];
+        if (b.teleported) {
+            b.teleported = false;
+            if (on) PlayTeleport(i, now);
+        }
         const uint8_t pend = b.pending;
         if (!pend) continue;
         b.pending = 0;
