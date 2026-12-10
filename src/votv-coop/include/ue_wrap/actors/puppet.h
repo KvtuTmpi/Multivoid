@@ -92,6 +92,9 @@ void DriveCharacterMovement(void* puppetActor,
                             const FVector& worldVelocity,
                             bool inAir);
 
+// The body AnimBP's own riding pose (its isOnATV input), on both of the puppet's body instances.
+void DriveOnAtv(void* puppetActor, bool on);
+
 // The player puppet's sprint knob: MaxWalkSpeed at the class default (walking) or twice it
 // (sprinting), mirroring mainPlayer's native updateSpeed; the footstep volume reads MaxWalkSpeed,
 // not Velocity. Separate from DriveCharacterMovement, which NPC mirrors share with their own

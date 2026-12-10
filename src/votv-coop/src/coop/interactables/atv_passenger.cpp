@@ -15,6 +15,7 @@
 #include "coop/player/remote_player.h"
 #include "coop/session/net_pump.h"
 
+#include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/types.h"
@@ -500,11 +501,13 @@ void TickPuppets() {
             PuppetSeat& dps = g_pup[drv];
             if (dps.seated && dps.key == kv.first && dps.seat == kDriverSeat && dps.actor == dactor && AP::IsRiderOf(dactor, e.actor)) {
                 AP::HoldDriver(dactor);
+                ue_wrap::puppet::DriveOnAtv(dactor, true);
                 want[drv] = true;
                 continue;
             }
             if (!AP::SeatDriver(dactor, e.actor)) continue;
             drp->SetSeated(true);
+            ue_wrap::puppet::DriveOnAtv(dactor, true);
             dps.seated = true;
             dps.key = kv.first;
             dps.seat = kDriverSeat;
@@ -523,6 +526,7 @@ void TickPuppets() {
             if (rp->IsRagdollDisplayed()) E::SetActorEnableCollision(ps.actor, true);
             else AP::ReleaseRider(ps.actor, false);
             rp->SetSeated(false);
+            if (ps.seat == kDriverSeat) ue_wrap::puppet::DriveOnAtv(ps.actor, false);
         }
         UE_LOGI("atv_passenger: slot %u's puppet leaves seat %d of '%ls' -- it follows the pose stream again",
                 static_cast<unsigned>(slot), ps.seat, ps.key.c_str());

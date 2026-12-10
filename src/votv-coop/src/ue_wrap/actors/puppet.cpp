@@ -340,6 +340,31 @@ void DriveKerfurBodyYaw(void* npcActor, float yaw) {
     ue_wrap::engine::SetComponentWorldRotation(mesh, ue_wrap::FRotator{0.f, yaw, 0.f});
 }
 
+namespace {
+void WriteOnAtvOnAnim(void* anim, bool on) {
+    if (!IsKerfurAnimBP(anim)) return;
+    static int32_t off = -2;  // -2 not looked at, -1 not found
+    if (off == -2) {
+        off = R::FindPropertyOffset(R::ClassOf(anim), L"isOnATV");
+        if (off < 0) UE_LOGW("puppet: the body AnimBP has no isOnATV -- a riding puppet keeps its standing pose");
+        else UE_LOGI("puppet: riding pose drive active (isOnATV @0x%04X)", static_cast<unsigned>(off));
+    }
+    if (off >= 0 && ReadAt<bool>(anim, off) != on) WriteAt<bool>(anim, off, on);
+}
+}  // namespace
+
+void DriveOnAtv(void* puppetActor, bool on) {
+    if (!puppetActor || !R::IsLive(puppetActor)) return;
+    void* comp = GetSkeletalMeshComponent(puppetActor);
+    void* anim = (comp && R::IsLive(comp)) ? LiveAnimInstance(comp) : nullptr;
+    if (anim) WriteOnAtvOnAnim(anim, on);
+    void* meshSlot = ReadPtr(puppetActor, P::off::ACharacter_Mesh);
+    if (meshSlot && meshSlot != comp && R::IsLive(meshSlot)) {
+        void* slotAnim = LiveAnimInstance(meshSlot);
+        if (slotAnim && slotAnim != anim) WriteOnAtvOnAnim(slotAnim, on);
+    }
+}
+
 void DriveCharacterMovement(void* puppetActor,
                             const FVector& worldVelocity,
                             bool inAir) {
