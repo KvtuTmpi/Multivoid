@@ -33,6 +33,11 @@ bool LoopActive(void* atv);
 // The loop and the exhaust back on without the start cue: the ATV's own tick can turn them off once.
 void Reassert(void* atv);
 
+// The headlights: the game's `lights` flag. SetLights writes it and runs the game's own "upd lights" (the lamps
+// and the lamp material; a flat battery turns it back off there). No switch sound. False on any miss.
+bool Lights(void* atv);
+bool SetLights(void* atv, bool on);
+
 // The game's own isDown (out of fuel, battery or health, underwater, or zapped). False on any miss.
 bool IsDown(void* atv);
 

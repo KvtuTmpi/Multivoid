@@ -51,6 +51,19 @@ void ReleaseMirrorEngine(AtvEntry& e) {
 }
 
 void DriveMirrorEngine(AtvEntry& e, const coop::net::AtvStatePayload& p, uint64_t nowMs) {
+    // The headlights follow the writer: applied on a change, and looked at again every two seconds.
+    {
+        const int8_t want = (p.stateBits & coop::net::kAtvLights) != 0 ? 1 : 0;
+        const bool due = nowMs > e.mirrorLightsMs && nowMs - e.mirrorLightsMs >= 2000;
+        if (want != e.mirrorLights || due) {
+            e.mirrorLights = want;
+            e.mirrorLightsMs = nowMs;
+            if (EA::Lights(e.actor) != (want != 0) && EA::SetLights(e.actor, want != 0)) {
+                static int sN = 0;
+                if (sN < 8) { ++sN; UE_LOGI("atv: lights -- a mirror's headlights set %s from the wire", want ? "ON" : "OFF"); }
+            }
+        }
+    }
     if (e.engineOn && (e.engineActor != e.actor || e.engineIdx != e.idx)) {   // the entry repointed
         Forget(e);
         e.engineDownLatch = false;

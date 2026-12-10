@@ -123,6 +123,28 @@ void Reassert(void* atv) {
     SetActive(Comp(atv, s_exhaustOff), true);
 }
 
+bool Lights(void* atv) {
+    static R::InstanceOffset sOff{L"lights"};
+    if (!atv || !R::IsLive(atv)) return false;
+    const int32_t o = sOff.Of(atv);
+    return o >= 0 && *reinterpret_cast<const bool*>(static_cast<const uint8_t*>(atv) + o);
+}
+
+bool SetLights(void* atv, bool on) {
+    static R::InstanceOffset sOff{L"lights"};
+    if (!atv || !R::IsLive(atv)) return false;
+    const int32_t o = sOff.Of(atv);
+    void* const fn = R::FindDispatchFunctionCached(R::ClassOf(atv), L"upd lights");
+    if (o < 0 || !fn) {
+        static bool sSaid = false;
+        if (!sSaid) { sSaid = true; UE_LOGW("atv: lights -- the flag or its update did not resolve; a mirror's lamps stay as they are"); }
+        return false;
+    }
+    *reinterpret_cast<bool*>(static_cast<uint8_t*>(atv) + o) = on;
+    ue_wrap::ParamFrame f(fn);
+    return f.valid() && ue_wrap::Call(atv, f);
+}
+
 bool IsDown(void* atv) {
     return atv && R::IsLive(atv) && CallBool(atv, L"isDown");
 }

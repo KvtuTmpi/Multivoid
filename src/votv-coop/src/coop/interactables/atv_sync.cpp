@@ -175,6 +175,7 @@ bool ReadPayload(void* actor, const std::wstring& key, uint8_t occupantSlot, uin
     if (A::IsDriven(actor)) sb |= 0x1;
     if (A::GetBrake(actor)) sb |= 0x2;
     if (grabbed)            sb |= 0x4;
+    if (ue_wrap::atv_engine_audio::Lights(actor)) sb |= coop::net::kAtvLights;
     p.stateBits = sb;
     p.adopt = adopt ? 1 : 0;
     // The condition block (tires, spare, dirt, fuel, health), filled at this one site so the
@@ -328,7 +329,7 @@ void OnReliable(const coop::net::AtvStatePayload& payload, uint8_t senderPeerSlo
         coop::net::AtvStatePayload out = payload;
         out.syncerSlot = e.syncerSlot;
         out.occupantSlot = e.occupantSlot;
-        out.stateBits = static_cast<uint8_t>((payload.stateBits & 0x07) | coop::net::kAtvFromSyncer);
+        out.stateBits = static_cast<uint8_t>((payload.stateBits & (0x07 | coop::net::kAtvLights)) | coop::net::kAtvFromSyncer);
         StampHostTrap(e, out);
         out.adopt = 0;
         SendToReadyClients(*s, out, senderPeerSlot);

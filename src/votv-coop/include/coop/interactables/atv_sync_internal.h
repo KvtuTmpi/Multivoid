@@ -90,6 +90,8 @@ struct AtvEntry {
     uint64_t engineMs     = 0;       // the last driven block: a stream that stops stops the sound
     uint64_t engineLoadMs = 0;       // when the load was last written
     uint64_t engineCheckMs = 0;      // when the loop was last asked whether it still plays
+    int8_t   mirrorLights = -1;      // the lamp state last applied from the wire (-1 = none yet)
+    uint64_t mirrorLightsMs = 0;     // when it was last applied or checked
     float    engineLoad   = -1.f;    // the last load written, 0..1 (-1 = none yet)
     ue_wrap::atv_engine_audio::Saved engineSaved{};  // the loop's multipliers before the start
     // idle-syncer change gate
