@@ -52,7 +52,9 @@ constexpr uint64_t kUseDebounceMs = 450;   // the use key's press and release ar
 constexpr uint64_t kJumpGraceMs = 400;     // the key that boarded is not the key that leaves
 constexpr uint64_t kMismatchMs = 1500;     // the table seats this player and its own body does not, this long: it leaves
 constexpr size_t kMaxPending = 16;
-constexpr float kPuppetSitDropCm = 115.f;   // the riding pose draws a passenger this far above the deck seat
+constexpr float kPuppetSitDropCm = 88.f;     // the riding pose draws a passenger this far above the deck seat
+constexpr float kDriverSitDropCm = 100.f;    // and the driver this far above the saddle
+constexpr float kDriverSitForwardCm = 30.f;  // and behind it: the pose sits back from the actor
 constexpr int kDriverSeat = kSeats;        // a puppet's seat value for the game's own driver seat
 
 // This machine's own body. One seat at a time: the player is a passenger of at most one ATV.
@@ -504,14 +506,14 @@ void TickPuppets() {
             void* dactor = drp->GetActor();
             PuppetSeat& dps = g_pup[drv];
             if (dps.seated && dps.key == kv.first && dps.seat == kDriverSeat && dps.actor == dactor && AP::IsRiderOf(dactor, e.actor)) {
-                AP::HoldDriver(dactor, kPuppetSitDropCm);
+                AP::HoldDriver(dactor, kDriverSitDropCm, kDriverSitForwardCm);
                 ue_wrap::puppet::DriveOnAtv(dactor, true);
                 want[drv] = true;
                 continue;
             }
             if (!AP::SeatDriver(dactor, e.actor)) continue;
             drp->SetSeated(true);
-            AP::HoldDriver(dactor, kPuppetSitDropCm);
+            AP::HoldDriver(dactor, kDriverSitDropCm, kDriverSitForwardCm);
             ue_wrap::puppet::DriveOnAtv(dactor, true);
             dps.seated = true;
             dps.key = kv.first;

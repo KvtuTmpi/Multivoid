@@ -43,7 +43,7 @@ bool DropRider(void* rider, int seat, float dropCm);
 bool SeatDriver(void* rider, void* atv);
 
 // Put a puppet SeatDriver seated back on that place after something moved it in the world. Game thread.
-bool HoldDriver(void* rider, float dropCm = 0.f);
+bool HoldDriver(void* rider, float dropCm = 0.f, float forwardCm = 0.f);
 
 // Take `rider` off the rig: detached, then put at `placeAt` (a capsule centre; its own yaw kept) when one is given, then
 // collision on, and for a local player its movement mode back to Walking. The place comes before the collision, so the
