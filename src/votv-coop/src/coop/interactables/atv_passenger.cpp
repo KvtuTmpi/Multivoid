@@ -477,6 +477,7 @@ void TickPuppets() {
                 if (ps.seated && ps.key == kv.first && ps.seat == i && ps.actor == actor && AP::IsRiderOf(actor, e.actor)) {
                     // The pose drive moved the body in the world this frame; the seat is its relative place.
                     AP::MoveRider(actor, e.actor, i);
+                    ue_wrap::puppet::DriveOnAtv(actor, true);
                     continue;
                 }
                 if (!AP::SeatRider(actor, e.actor, i, /*local*/false)) {
@@ -484,6 +485,7 @@ void TickPuppets() {
                     continue;
                 }
                 rp->SetSeated(true);
+                ue_wrap::puppet::DriveOnAtv(actor, true);
                 ps.seated = true;
                 ps.key = kv.first;
                 ps.seat = i;
@@ -526,7 +528,7 @@ void TickPuppets() {
             if (rp->IsRagdollDisplayed()) E::SetActorEnableCollision(ps.actor, true);
             else AP::ReleaseRider(ps.actor, false);
             rp->SetSeated(false);
-            if (ps.seat == kDriverSeat) ue_wrap::puppet::DriveOnAtv(ps.actor, false);
+            ue_wrap::puppet::DriveOnAtv(ps.actor, false);
         }
         UE_LOGI("atv_passenger: slot %u's puppet leaves seat %d of '%ls' -- it follows the pose stream again",
                 static_cast<unsigned>(slot), ps.seat, ps.key.c_str());
