@@ -103,7 +103,7 @@ const SeatTune& Tune() {
     const uint64_t now = Now();
     if (now - g_tuneReadMs < 500) return g_tune;
     g_tuneReadMs = now;
-    const std::wstring path = ue_wrap::paths::ExeDir() + L"\atv_seat_tune.txt";
+    const std::wstring path = ue_wrap::paths::ExeDir() + L"/atv_seat_tune.txt";
     FILE* f = nullptr;
     if (_wfopen_s(&f, path.c_str(), L"r") == 0 && f) {
         float v[8];
