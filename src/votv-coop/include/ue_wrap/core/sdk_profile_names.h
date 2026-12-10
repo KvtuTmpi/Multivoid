@@ -297,6 +297,11 @@ inline constexpr const wchar_t* SkeletalMeshComponentClass = L"SkeletalMeshCompo
 inline constexpr const wchar_t* SkinnedMeshComponentClass = L"SkinnedMeshComponent";
 inline constexpr const wchar_t* SetSkeletalMeshFn = L"SetSkeletalMesh";   // USkinnedMeshComponent
 inline constexpr const wchar_t* SetAnimClassFn = L"SetAnimClass";         // USkeletalMeshComponent
+// Bone visibility, USkinnedMeshComponent: the local player's own head, hidden on the local screen only
+// (coop/player/local_body). HideBoneByName(FName BoneName, EPhysBodyOp PhysBodyOption), the rest (FName BoneName).
+inline constexpr const wchar_t* HideBoneByNameFn = L"HideBoneByName";
+inline constexpr const wchar_t* UnHideBoneByNameFn = L"UnHideBoneByName";
+inline constexpr const wchar_t* IsBoneHiddenByNameFn = L"IsBoneHiddenByName";
 
 // UStaticMeshComponent::SetStaticMesh: the trash-proxy mirror's mesh swap (pile <-> clump, the
 // mesh resolved from chipType through getChipPileType); resolved from its own class.

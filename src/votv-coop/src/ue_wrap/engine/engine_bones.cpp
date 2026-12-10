@@ -91,6 +91,42 @@ bool BuildBoneGraph_(void* comp, int32_t n, BoneGraphCache& out) {
     return true;
 }
 
+// ---- bone visibility (SetBoneHiddenByName / IsBoneHiddenByName) --------------------
+void* g_hideBoneFn = nullptr, *g_unhideBoneFn = nullptr, *g_isBoneHiddenFn = nullptr;
+bool g_boneHideDead = false;  // a resolve failed: one log line, then a no-op for the process
+
+bool ResolveBoneHideFns() {
+    if (g_boneHideDead) return false;
+    if (g_hideBoneFn && g_unhideBoneFn && g_isBoneHiddenFn) return true;
+    if (void* sk = R::FindClass(P::name::SkinnedMeshComponentClass)) {
+        g_hideBoneFn = R::FindFunction(sk, P::name::HideBoneByNameFn);
+        g_unhideBoneFn = R::FindFunction(sk, P::name::UnHideBoneByNameFn);
+        g_isBoneHiddenFn = R::FindFunction(sk, P::name::IsBoneHiddenByNameFn);
+    }
+    if (g_hideBoneFn && g_unhideBoneFn && g_isBoneHiddenFn) return true;
+    g_boneHideDead = true;
+    UE_LOGW("engine: bone hide unresolved (hide=%p unhide=%p isHidden=%p) -- bone hiding is off",
+            g_hideBoneFn, g_unhideBoneFn, g_isBoneHiddenFn);
+    return false;
+}
+
+// The bone's FName into the frame's BoneName. A parameter that is not there turns the lane off.
+bool SetBoneNameParam_(ParamFrame& f, const wchar_t* boneName) {
+    static std::unordered_map<std::wstring, R::FName> sNames;  // game thread only, like this TU
+    R::FName fn{};
+    if (auto it = sNames.find(boneName); it != sNames.end()) {
+        fn = it->second;
+    } else {
+        fn = ue_wrap::fname_utils::StringToFName(boneName);
+        if (fn.ComparisonIndex == 0 && fn.Number == 0) return false;  // GNames not ready -- retry next call
+        sNames.emplace(boneName, fn);
+    }
+    if (f.valid() && f.SetRaw(L"BoneName", &fn, sizeof(fn))) return true;
+    g_boneHideDead = true;
+    UE_LOGW("engine: bone hide has no BoneName parameter -- bone hiding is off");
+    return false;
+}
+
 }  // namespace
 
 bool GetLowestBoneWorldZ(void* skelMeshComp, float& outZ) {
@@ -203,6 +239,22 @@ bool GetBoneWorldRotationByName(void* skelMeshComp, const wchar_t* boneName, FRo
         }
     }
     return false;
+}
+
+bool SetBoneHiddenByName(void* skelMeshComp, const wchar_t* boneName, bool hidden) {
+    if (!skelMeshComp || !boneName || !R::IsLive(skelMeshComp) || !ResolveBoneHideFns()) return false;
+    // PhysBodyOption stays zeroed (PBO_None): no physics body is touched.
+    ParamFrame f(hidden ? g_hideBoneFn : g_unhideBoneFn);
+    if (!SetBoneNameParam_(f, boneName)) return false;
+    return Call(skelMeshComp, f);
+}
+
+bool IsBoneHiddenByName(void* skelMeshComp, const wchar_t* boneName) {
+    if (!skelMeshComp || !boneName || !R::IsLive(skelMeshComp) || !ResolveBoneHideFns()) return false;
+    ParamFrame f(g_isBoneHiddenFn);
+    if (!SetBoneNameParam_(f, boneName)) return false;
+    if (!Call(skelMeshComp, f)) return false;
+    return f.Get<bool>(L"ReturnValue");
 }
 
 }  // namespace ue_wrap::engine

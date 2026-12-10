@@ -25,6 +25,17 @@ bool GetBoneWorldLocationByName(void* skelMeshComp, const wchar_t* boneName, FVe
 // World rotation of a bone or socket (GetSocketRotation); false if not found. Game thread.
 bool GetBoneWorldRotationByName(void* skelMeshComp, const wchar_t* boneName, FRotator& outRot);
 
+// Hide or show one bone (and its children) of a skinned component: HideBoneByName with no physics
+// change, or UnHideBoneByName. Only the bone's skinned geometry goes away. Do not read a hidden
+// bone's transform or attach to it afterwards: the engine may stop evaluating it. False when the
+// functions do not resolve (logged once, then a no-op for the process), the name is not ready yet,
+// or the call fails. A mesh without that bone is a silent engine no-op: read it back with
+// IsBoneHiddenByName. Game thread.
+bool SetBoneHiddenByName(void* skelMeshComp, const wchar_t* boneName, bool hidden);
+
+// True when the bone is hidden; false when it is visible, missing or unresolved. Game thread.
+bool IsBoneHiddenByName(void* skelMeshComp, const wchar_t* boneName);
+
 // One bone of the evaluated pose: world position and the parent's index in the same array (-1 =
 // root).
 struct BonePoint {

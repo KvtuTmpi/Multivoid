@@ -203,6 +203,11 @@ CFG_FLAG(tv_links, "tv_links", "player", true, "VOTVCOOP_TV_LINKS",
     "player chose and sends none (restart the game after changing).")
 CFG_FLAG(nameplate, "nameplate", "player", true, nullptr,
     "Show nameplates over other players (also toggleable in the F1 menu).")
+CFG_INT(own_head_hide, "own_head_hide", "player", 3, 0, 3, nullptr,
+    "Hide your own head on your own screen while you wear a pak skin, so its hair and face do not "
+    "cover the first-person view. Other players still see your head. 0: keep the head, 1: hide it "
+    "on the main body slot, 2: on the first-person body slot, 3: on both (restart the game after "
+    "changing).")
 CFG_STRING(nick_color, "nick_color", "player", "unset", nullptr, false,
     "Your nickname color as RRGGBB hex, or unset. Pick it in-game (F1 menu color picker).")
 

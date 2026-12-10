@@ -14,6 +14,7 @@
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/engine/engine_bones.h"
 
 #include <atomic>
 #include <chrono>
@@ -25,6 +26,7 @@ namespace {
 
 namespace Pup = ue_wrap::puppet;
 namespace R = ue_wrap::reflection;
+namespace E = ue_wrap::engine;
 using clock = std::chrono::steady_clock;
 
 std::atomic<coop::net::Session*> g_session{nullptr};
@@ -53,6 +55,88 @@ void SetSkinInternal(const std::string& name) {
     g_skin = name;
     std::lock_guard<std::mutex> lk(g_uiMutex);
     g_skinUi = name;
+}
+
+// THE LOCAL PLAYER'S OWN HEAD, hidden on this screen only. A pak skin's hair and face sit in front of
+// the first-person camera; hiding the `head` bone on the LOCAL pawn's body slots clears the view, and
+// other players' puppets of this player are other actors and keep the head. Judged per slot on the
+// mesh that is actually there: the stock body, the builtin kerfur skins and a game re-dress keep
+// their heads. Which slots: ini [player] own_head_hide (bit 1 = ACharacter::Mesh, bit 2 =
+// mesh_playerVisible).
+constexpr const wchar_t* kOwnHeadBone = L"head";
+constexpr int kHeadMaxFails = 5;   // failed passes in a row on one mesh before giving up on it
+int   g_headFails = 0;
+void* g_headFailMesh = nullptr;    // the mesh the failures were counted on (compared, never read)
+void* g_headHiddenMesh = nullptr;  // the pak mesh the head was last hidden on (compared, never read)
+
+long OwnHeadSlots() {
+    static const long slots = coop::config::ResolveInt(coop::config_registry::rows::own_head_hide);
+    return slots;
+}
+
+void ResetOwnHeadState() {  // a new pawn generation
+    g_headFails = 0;
+    g_headFailMesh = nullptr;
+    g_headHiddenMesh = nullptr;
+}
+
+// Before a mesh swap: show the head by name while the OLD mesh is still on the component, so no
+// hidden bone index is carried onto a mesh whose `head` sits elsewhere. ReconcileOwnHead hides it
+// again in the same tick when the body ends up in a pak mesh.
+void ShowOwnHeadBeforeSwap(void* local) {
+    if (OwnHeadSlots() == 0) return;
+    void* comps[2] = { Pup::GetNativeBodyMeshComponent(local),
+                       Pup::GetMeshPlayerVisibleComponent(local) };
+    for (void* comp : comps) {
+        if (comp && E::IsBoneHiddenByName(comp, kOwnHeadBone))
+            E::SetBoneHiddenByName(comp, kOwnHeadBone, false);
+    }
+}
+
+void ReconcileOwnHead(void* local) {
+    const long slots = OwnHeadSlots();
+    if (slots == 0) return;
+    const bool pak = !coop::client_model::IsNativeSkin(g_appliedSkin) &&
+                     !coop::skins::BuiltinSkinPath(g_appliedSkin);
+    void* expected = pak ? coop::client_model::GetSkinMesh(g_appliedSkin) : nullptr;
+    void* comps[2] = { Pup::GetNativeBodyMeshComponent(local),
+                       Pup::GetMeshPlayerVisibleComponent(local) };
+    const long bits[2] = { 1, 2 };
+    const bool capped = g_headFailMesh && g_headFails >= kHeadMaxFails;
+    int changed = 0;
+    bool anyWant = false, failed = false, skipped = false;
+    void* wornPak = nullptr;
+    void* failMesh = nullptr;
+    for (int i = 0; i < 2; ++i) {
+        void* comp = comps[i];
+        if (!comp) continue;
+        void* cur = Pup::GetComponentSkeletalMeshAsset(comp);
+        // The expected pak mesh, or (a deferred apply) the pak mesh the head was last hidden on.
+        const bool want = pak && (slots & bits[i]) != 0 && cur &&
+                          ((expected && cur == expected) ||
+                           (g_headHiddenMesh && cur == g_headHiddenMesh));
+        if (want) { anyWant = true; wornPak = cur; }
+        if (want && capped && cur == g_headFailMesh) { skipped = true; continue; }
+        if (E::IsBoneHiddenByName(comp, kOwnHeadBone) == want) continue;
+        E::SetBoneHiddenByName(comp, kOwnHeadBone, want);
+        if (E::IsBoneHiddenByName(comp, kOwnHeadBone) == want) ++changed;
+        else if (want) { failed = true; failMesh = cur; }
+    }
+    if (failed) {
+        if (g_headFailMesh != failMesh) { g_headFailMesh = failMesh; g_headFails = 0; }
+        if (++g_headFails == kHeadMaxFails)
+            UE_LOGW("local_body: own head would not hide on skin '%s' after %d tries (no '%ls' bone, "
+                    "or the engine call failed) -- left visible on this body",
+                    g_appliedSkin.c_str(), kHeadMaxFails, kOwnHeadBone);
+    } else if (anyWant && !skipped) {
+        g_headFails = 0;
+        g_headFailMesh = nullptr;
+    }
+    if (!anyWant) g_headHiddenMesh = nullptr;
+    else if (!failed && !skipped) g_headHiddenMesh = wornPak;
+    if (changed > 0)
+        UE_LOGI("local_body: own head visibility changed on %d body slot(s) (skin '%s', mode %ld)",
+                changed, g_appliedSkin.c_str(), slots);
 }
 
 }  // namespace
@@ -113,6 +197,8 @@ void RequestSkin(const std::string& name) {
         coop::config::WriteIniValue(coop::config_registry::rows::player_skin, name.c_str());
         SetSkinInternal(name);
         g_applied = false;  // Tick re-applies to the local pawn (also un-latches a pak-missing skip)
+        g_headFails = 0;    // a new pick is judged afresh (g_headHiddenMesh is kept for a deferred apply)
+        g_headFailMesh = nullptr;
         UE_LOGI("local_body: skin -> '%s' (persisted; applying to local body + announcing)", name.c_str());
         if (coop::net::Session* s = g_session.load(std::memory_order_acquire))
             coop::player_handshake::AnnounceLocalSkin(*s, name);
@@ -146,6 +232,7 @@ void Tick() {
         g_native = nullptr;
         g_nativeIdx = -1;
         g_applied = false;
+        ResetOwnHeadState();
     }
     if (!g_native) {
         void* mesh = Pup::GetMeshPlayerVisibleAsset(local);
@@ -206,10 +293,12 @@ void Tick() {
         // converge below is what retries it. Leaving it unlatched re-entered this block at
         // pump rate -- ~500 ProcessEvent dispatches a second, plus a flushed error line per
         // component per tick when the cause was an unresolved mesh setter.
+        ShowOwnHeadBeforeSwap(local);
         coop::client_model::ApplySkinToBody(local, worn, g_native);
         g_applied = true;
         g_appliedSkin = worn;
         g_lastConverge = clock::now();
+        ReconcileOwnHead(local);
         return;
     }
 
@@ -219,6 +308,7 @@ void Tick() {
     const auto now = clock::now();
     if (now - g_lastConverge < std::chrono::seconds(1)) return;
     g_lastConverge = now;
+    ReconcileOwnHead(local);
     void* expected = coop::client_model::IsNativeSkin(g_appliedSkin)
                          ? g_native
                          : coop::client_model::GetSkinMesh(g_appliedSkin);
