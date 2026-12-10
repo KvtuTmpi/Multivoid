@@ -79,6 +79,20 @@ constexpr uint64_t kRestEpisodeMs = 10000;
 
 constexpr uint64_t kCorrMinDtMs = 20;    // a burst must not manufacture a huge corrective velocity
 constexpr uint64_t kCorrMaxDtMs = 1000;  // a long gap must not manufacture a vanishing one
+// The moving-follow arm. While the wire says the author is driving, a few centimetres of error
+// is sampling lag and drag, not a stall, and a pose cut for it is a visible pop. So a moving
+// mirror is steered by velocity alone and the hard set is kept for an error no pull will close.
+constexpr float    kFollowMinCmS       = 30.f;    // above this the author is driving; below it the stall arm still judges a settling body
+constexpr float    kFollowLeadS        = 0.025f;  // carry the wire pose half a 50 ms send interval forward
+constexpr uint64_t kFollowMinDtMs      = 50;      // the authored cadence: a burst must not raise the follow gain
+constexpr float    kFollowZDeadCm      = 3.f;     // ride height differs a little between peers; kept inside the parked band so a stop does not spend a re-place on it
+constexpr float    kFollowCutBaseCm    = 50.f;    // a quarter of the 2 m rig, well above the logged moving error
+constexpr float    kFollowCutPerSpeedS = 0.25f;   // plus a quarter second of travel
+constexpr int      kFollowCutPackets   = 3;       // packets past the limit, each a separate moment, before cutting
+constexpr float    kFollowAngGain      = 4.f;     // per second, yaw only: pitch and roll of a grounded rig come from the terrain
+constexpr float    kFollowAngDeadDeg   = 2.f;     // inside this the terrain sets the heading
+constexpr float    kFollowAngMaxDegS   = 90.f;    // bound the angular pull: it must turn the rig, never spin it
+constexpr float    kWarpAngleHardDeg   = 90.f;    // a moving mirror past this is warped at once; between the two angle limits it must persist
 
 // Ceilings for a velocity that arrives over the wire, well above anything the vehicle reaches
 // (its own speed_turbo is 3200), so a real throw or fall lands intact.
@@ -119,11 +133,32 @@ void WriteMirrorVelocity(void* actor, const FVector& lin, const FVector& ang, bo
     ue_wrap::engine::SetActorRootPhysicsVelocity(actor, lin, ang);
 }
 
+// The yaw part of the orientation error, degrees: the world-up component of the rotation that
+// takes `from` onto `to` by the shortest way, in the form an angular velocity takes.
+float YawErrorDeg(const FRotator& from, const FRotator& to) {
+    float ax = 0.f, ay = 0.f, az = 0.f, aw = 1.f;
+    float bx = 0.f, by = 0.f, bz = 0.f, bw = 1.f;
+    ue_wrap::engine::RotatorToQuat(to.Pitch, to.Yaw, to.Roll, ax, ay, az, aw);
+    ue_wrap::engine::RotatorToQuat(from.Pitch, from.Yaw, from.Roll, bx, by, bz, bw);
+    bx = -bx; by = -by; bz = -bz;   // the inverse of a unit quaternion
+    float qx = aw * bx + ax * bw + ay * bz - az * by;
+    float qy = aw * by - ax * bz + ay * bw + az * bx;
+    float qz = aw * bz + ax * by - ay * bx + az * bw;
+    float qw = aw * bw - ax * bx - ay * by - az * bz;
+    if (qw < 0.f) { qx = -qx; qy = -qy; qz = -qz; qw = -qw; }   // the short way round
+    const float s = std::sqrt(qx * qx + qy * qy + qz * qz);
+    if (!(s > 1e-6f)) return 0.f;   // inverted, so a NaN yields no pull
+    return qz * (2.f * std::atan2(s, qw) * 57.29578f / s);
+}
+// qAng is the true angle between the two poses, dAng the three rotator differences: a small
+// qAng beside a large dAng component is a rotator artefact, not a turned rig.
 void LogWire(const char* what, const AtvEntry& e, float dist,
-             const FVector& wireLin, const FVector& cur, const FVector& wirePos) {
-    UE_LOGI("[ATVC] %s dist=%.1f cur.z=%.1f wire.z=%.1f wireLin=(%.1f,%.1f,%.1f) |v|=%.1f "
-            "stall=%d", what, dist, cur.Z, wirePos.Z,
-            wireLin.X, wireLin.Y, wireLin.Z, Len(wireLin), e.stallPackets);
+             const FVector& wireLin, const FVector& cur, const FVector& wirePos,
+             float qAng, float dPitch, float dYaw, float dRoll) {
+    UE_LOGI("[ATVC] %s dist=%.1f cur.z=%.1f wire.z=%.1f wireLin=(%.1f,%.1f,%.1f) qAng=%.0f "
+            "dAng=(%.0f,%.0f,%.0f) |v|=%.1f stall=%d", what, dist, cur.Z, wirePos.Z,
+            wireLin.X, wireLin.Y, wireLin.Z, qAng, dPitch, dYaw, dRoll, Len(wireLin),
+            e.stallPackets);
 }
 
 }  // namespace
@@ -176,10 +211,14 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
 
     // Every test is inverted on purpose, MTA's own idiom: a comparison against NaN is false, so
     // written this way a NaN warps rather than feeding a corrective velocity computed from
-    // garbage. The three angles are tested separately: folding them through a max first destroys
-    // the property, since a nested-ternary max silently returns the finite operand.
-    if (snap || !(dist <= warpD) ||
-        !(dPitch <= kWarpAngleDeg) || !(dYaw <= kWarpAngleDeg) || !(dRoll <= kWarpAngleDeg)) {
+    // garbage. Orientation is judged by the one true angle between the two poses, never by three
+    // rotator differences, which are not unique per orientation; a NaN in either rotator comes
+    // out of the helper as a NaN angle, so the property holds. While the author drives, an angle
+    // between the two limits is left to the follow arm, which cuts only if it persists.
+    const float speed    = Len(wireLin);
+    const float qAng     = ue_wrap::engine::RotatorAngleDeg(curRot, wireRot);
+    const float angLimit = speed > kFollowMinCmS ? kWarpAngleHardDeg : kWarpAngleDeg;
+    if (snap || !(dist <= warpD) || !(qAng <= angLimit)) {
         // Fail closed: if the rig could not be re-placed (the teleport unresolved after a game
         // update), do not write the authority's velocity onto a body still in the wrong place; that
         // accelerates the error. Logged after the teleport succeeds; an instrument reporting an
@@ -193,7 +232,9 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
             e.lastRestPlaceMs = now;
         }
         if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
-        LogWire("WARP", e, dist, wireLin, cur, wirePos);
+        LogWire("WARP", e, dist, wireLin, cur, wirePos, qAng, dPitch, dYaw, dRoll);
+        e.stallPackets = 0;   // the rig is on the wire pose now: the count starts over
+        e.lastErrCm    = -1.f;
         // A warp cuts a body that was not settled, so the linear velocity is written too: left alone, the rig kept
         // its pre-teleport velocity and left the pose again.
         WriteMirrorVelocity(e.actor, wireLin, wireAng, /*linAtRest=*/false);
@@ -237,6 +278,64 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         return;
     }
     if (!linAtRest) e.restReplaces = 0;   // the episode ended because the author moved
+    // The author is driving: follow by velocity. The write is the wire velocity, carried a little
+    // forward, plus a pull toward the wire pose, and the same for heading. The pose is set only
+    // when the error stays past a speed-scaled limit, or the angle past its limit, for several
+    // packets that are separate moments.
+    if (speed > kFollowMinCmS) {
+        const FVector ferr{ err.X + wireLin.X * kFollowLeadS,
+                            err.Y + wireLin.Y * kFollowLeadS,
+                            err.Z + wireLin.Z * kFollowLeadS };
+        const float fdist = Len(ferr);
+        const float cutD  = kFollowCutBaseCm + kFollowCutPerSpeedS * speed;
+        if (e.lastErrCm >= 0.f) e.stallPackets = 0;   // arriving from the stall arm: its count is not ours
+        e.lastErrCm = -1.f;                            // and the stall arm starts fresh when the author slows down
+        if (!(fdist <= cutD) || !(qAng <= kWarpAngleDeg)) {   // inverted, so a NaN counts toward the cut
+            if (rawDt >= kCorrMinDtMs) ++e.stallPackets;      // a queued burst is one moment, not three
+        } else {
+            e.stallPackets = 0;
+        }
+        if (e.stallPackets >= kFollowCutPackets) {
+            e.stallPackets = 0;
+            if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
+            LogWire("CUT", e, fdist, wireLin, cur, wirePos, qAng, dPitch, dYaw, dRoll);
+            WriteMirrorVelocity(e.actor, wireLin, wireAng, /*linAtRest=*/false);
+            ++g_stallWarps;
+            UE_LOGI("atv: moving mirror %.1f cm and %.0f deg off the wire for %d packets "
+                    "(limits %.1f cm, %.0f deg at %.1f cm/s) -- cut to the authority's pose",
+                    fdist, qAng, kFollowCutPackets, cutD, kWarpAngleDeg, speed);
+            return;
+        }
+        // The gain closes kCorrGain of the error over the measured interval, floored at the
+        // authored cadence. The deadbands are subtracted, so each pull starts from zero at its
+        // edge, and the clamp bounds the error pull alone: the lead rides on the wire velocity.
+        const uint64_t fdtMs = dtMs < kFollowMinDtMs ? kFollowMinDtMs : dtMs;
+        const float fgain = kCorrGain * 1000.f / static_cast<float>(fdtMs);
+        const float zErr = err.Z >  kFollowZDeadCm ? err.Z - kFollowZDeadCm
+                         : err.Z < -kFollowZDeadCm ? err.Z + kFollowZDeadCm : 0.f;
+        const FVector pull = ClampVelocity(
+            FVector{ err.X * fgain, err.Y * fgain, zErr * fgain }, kCorrMaxCmS);
+        const float lead = 1.f + kFollowLeadS * fgain;
+        const FVector flin{ wireLin.X * lead + pull.X, wireLin.Y * lead + pull.Y,
+                            wireLin.Z + pull.Z };
+        // Heading: yaw only, the gain bounded by the interval so a slow lane cannot overshoot.
+        const float yawErr  = YawErrorDeg(curRot, wireRot);
+        const float yawOver = yawErr >  kFollowAngDeadDeg ? yawErr - kFollowAngDeadDeg
+                            : yawErr < -kFollowAngDeadDeg ? yawErr + kFollowAngDeadDeg : 0.f;
+        const float angGain = fgain < kFollowAngGain ? fgain : kFollowAngGain;
+        float turn = yawOver * angGain;
+        if (turn >  kFollowAngMaxDegS) turn =  kFollowAngMaxDegS;
+        if (turn < -kFollowAngMaxDegS) turn = -kFollowAngMaxDegS;
+        FVector fang = wireAng;
+        fang.Z += turn;
+        if (now - g_lastSampleLogMs >= kSampleLogMs) {
+            g_lastSampleLogMs = now;
+            LogWire("FOLLOW", e, fdist, wireLin, cur, wirePos, qAng, dPitch, dYaw, dRoll);
+        }
+        WriteMirrorVelocity(e.actor, flin, fang, /*linAtRest=*/false);
+        ++g_corrs;
+        return;
+    }
 
     // Is the correction working? Count packets where the error stayed outside the deadband and
     // refused to shrink; past the limit, cut instead of nudging.
@@ -252,7 +351,7 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         e.stallPackets = 0;
         e.lastErrCm = -1.f;
         if (!A::TeleportRig(e.actor, wirePos, wireRot)) return;
-        LogWire("CUT", e, dist, wireLin, cur, wirePos);
+        LogWire("CUT", e, dist, wireLin, cur, wirePos, qAng, dPitch, dYaw, dRoll);
         WriteMirrorVelocity(e.actor, wireLin, wireAng, linAtRest);
         ++g_stallWarps;
         UE_LOGI("atv: correction stalled at %.1f cm -- cut to the authority's pose "
@@ -275,13 +374,13 @@ void ApplyCorrection(AtvEntry& e, const coop::net::AtvStatePayload& p, bool snap
         }
         lin.X += corr.X; lin.Y += corr.Y; lin.Z += corr.Z;
     }
-    // Rotation gets no continuous corrective term: mapping a rotator delta onto an angular
-    // velocity is only exact for small aligned deltas, and an ATV on the ground takes its
-    // orientation from the terrain once its position and velocity agree. Orientation divergence
-    // is caught by the angle warp arm instead: one measurable mechanism, not a guessed gain.
+    // Below the follow speed rotation gets no corrective term: a slow ATV on the ground takes its
+    // orientation from the terrain once its position and velocity agree, and orientation
+    // divergence is caught by the angle warp arm. The follow arm above pulls yaw while driving.
     if (now - g_lastSampleLogMs >= kSampleLogMs) {
         g_lastSampleLogMs = now;
-        LogWire(dist > kCorrDeadbandCm ? "NUDGE" : "INBAND", e, dist, wireLin, cur, wirePos);
+        LogWire(dist > kCorrDeadbandCm ? "NUDGE" : "INBAND", e, dist, wireLin, cur, wirePos,
+                qAng, dPitch, dYaw, dRoll);
     }
     WriteMirrorVelocity(e.actor, lin, wireAng, linAtRest);
     ++g_corrs;
