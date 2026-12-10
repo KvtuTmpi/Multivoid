@@ -99,6 +99,21 @@ bool SetRelativeLocation(void* actor, const FVector& rel) {
     return Call(actor, f);
 }
 
+void* g_setRelRotFn = nullptr;
+
+// Turn an attached actor about its parent's up axis (degrees).
+bool SetRelativeYaw(void* actor, float yawDeg) {
+    void* fn = ActorFn(&g_setRelRotFn, L"K2_SetActorRelativeRotation");
+    if (!fn) return false;
+    ParamFrame f(fn);
+    if (!f.valid()) return false;
+    const float rot[3] = {0.f, yawDeg, 0.f};   // FRotator: pitch, yaw, roll
+    f.SetRaw(L"NewRelativeRotation", rot, sizeof(rot));
+    f.Set<bool>(L"bSweep", false);
+    f.Set<bool>(L"bTeleport", true);
+    return Call(actor, f);
+}
+
 int32_t g_driverPlaceOff = -2;   // ATV_C::playerHit: -2 not looked up yet, -1 not found
 
 // The volume the game's own sit places its driver at, or null.
@@ -168,7 +183,10 @@ bool SeatRider(void* rider, void* atv, int seat, bool local) {
 
 bool DropRider(void* rider, int seat, float dropCm) {
     if (!rider || !R::IsLive(rider) || seat < 0 || seat >= kSeats) return false;
-    const FVector at{kSeatOffsets[seat].X, kSeatOffsets[seat].Y, kSeatOffsets[seat].Z - dropCm};
+    // The riding pose faces the actor's right and sits back from it: turn the actor a quarter turn so the
+    // body faces the rig's front, and bring it forward by the sit-back.
+    const FVector at{kSeatOffsets[seat].X + 35.f, kSeatOffsets[seat].Y, kSeatOffsets[seat].Z - dropCm};
+    SetRelativeYaw(rider, -90.f);
     return SetRelativeLocation(rider, at);
 }
 
