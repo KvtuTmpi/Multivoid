@@ -39,9 +39,10 @@ namespace {
 namespace fs = std::filesystem;
 namespace CFG = coop::config;
 
-enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kKinds = 4 };
-const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll"};
-constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000};
+enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4, kKinds = 5 };
+const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt"};
+constexpr unsigned kRareOneIn = 12;       // a rare hurt line takes the place of a hurt clip this seldom
+constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200};
 
 constexpr int     kSampleRate = 48000;
 constexpr int     kMaxVoices = 16;
@@ -67,7 +68,7 @@ constexpr float   kTeleportNearCm = 500.0f;  // "beside": a teleport to a player
 constexpr int64_t kTeleportCooldownMs = 1500;
 constexpr int     kTeleportOwner = 0x100;    // its own voice per body, so it never cuts a spoken line
 constexpr size_t  kMaxFileBytes = 8u * 1024u * 1024u;
-constexpr size_t  kMaxClipFrames = 6u * kSampleRate;
+constexpr size_t  kMaxClipFrames = 20u * kSampleRate;
 
 int64_t NowMs() {
     using namespace std::chrono;
@@ -253,7 +254,7 @@ bool EnsureDevice() {
 // ---- the clips (game thread) ----
 struct SkinClips {
     std::vector<std::unique_ptr<std::vector<int16_t>>> k[kKinds];
-    int last[kKinds] = {-1, -1, -1, -1};
+    int last[kKinds] = {-1, -1, -1, -1, -1};
 };
 struct SkinFiles { std::vector<fs::path> k[kKinds]; };
 // Both keyed by the lowercase skin name. The index is one listing of the pak folders per session;
@@ -407,9 +408,10 @@ void LoadSkin(const std::string& key) {
             else UE_LOGW("hero_voice: a clip of '%s' is not 16-bit PCM WAV -- skipped", key.c_str());
         }
     }
-    UE_LOGI("hero_voice: skin '%s' -> %d hurt, %d death, %d jump, %d ragdoll clip(s)", key.c_str(),
+    UE_LOGI("hero_voice: skin '%s' -> %d hurt, %d death, %d jump, %d ragdoll, %d rare hurt clip(s)", key.c_str(),
             static_cast<int>(sc.k[kHurt].size()), static_cast<int>(sc.k[kDeath].size()),
-            static_cast<int>(sc.k[kJump].size()), static_cast<int>(sc.k[kRagdoll].size()));
+            static_cast<int>(sc.k[kJump].size()), static_cast<int>(sc.k[kRagdoll].size()),
+            static_cast<int>(sc.k[kRareHurt].size()));
 }
 
 // ---- the detector (game thread). Index kMaxPeers is the own body. ----
@@ -428,7 +430,7 @@ struct Body {
     float   airZ = 0;
     int64_t airAt = 0;
     int64_t lastFeedMs = 0;
-    int64_t lastMs[kKinds] = {0, 0, 0, 0};
+    int64_t lastMs[kKinds] = {0, 0, 0, 0, 0};
     bool    ragdoll = false;
     uint8_t pending = 0;  // bit per Kind
     bool    teleported = false;
@@ -729,7 +731,8 @@ void Tick() {
         if (kind == kHurt && !(pend & (1u << kHurt)) && !HasClip(i, kHurt)) continue;
         if (now - b.lastMs[kind] < kCooldownMs[kind]) continue;
         b.lastMs[kind] = now;
-        Play(i, kind);
+        const bool rare = kind == kHurt && HasClip(i, kRareHurt) && g_rng() % kRareOneIn == 0;
+        Play(i, rare ? kRareHurt : kind);
     }
 }
 
