@@ -269,6 +269,10 @@ CFG_STRING(voice_output_device, "voice.output_device", "voice", "", nullptr, fal
     "Playback device name; empty = system default. Pick it via the in-game voice panel.")
 CFG_FLOAT(voice_volume, "voice.volume", "voice", 1.0f, 0, 10, nullptr,
     "Master playback volume multiplier for incoming voice.")
+CFG_FLAG(voice_hero_enabled, "voice.hero_enabled", "voice", true, nullptr,
+    "Play a hero skin's own voice clip when its wearer is hurt, dies or jumps.")
+CFG_FLOAT(voice_hero_volume, "voice.hero_volume", "voice", 1.0f, 0, 2, nullptr,
+    "Volume multiplier for hero skin voice clips.")
 CFG_FLOAT(voice_distance_cm, "voice.distance_cm", "voice", 4800.0f, 0, 1000000, nullptr,
     L10N_MARK("Maximum voice audibility distance in centimeters (4800 = 48 m); 0 = unlimited (a whisper "
     "stays local); the host's setting in a session. A value of 1..99 is a near-mute range, the "

@@ -43,6 +43,7 @@
 #include "coop/session/session_manager.h"
 #include "coop/player/nameplate.h"
 #include "coop/player/nick_color.h"
+#include "coop/player/hero_voice.h"
 #include "coop/comms/peer_action_feed.h"
 #include "coop/player/roster.h"
 #include "coop/voice/voice_chat.h"
@@ -560,6 +561,7 @@ void Start() {
     ui::scale::SubscribeRow();
     ui::fonts::SubscribeRows();
     coop::voice_chat::SubscribeRows();
+    coop::hero_voice::SubscribeRows();
     coop::server_settings_sync::BindSession(session_runtime::Session());
     coop::server_settings_sync::SubscribeRows();
     // The interface language, chosen before the overlay's first frame and fixed for the process: the

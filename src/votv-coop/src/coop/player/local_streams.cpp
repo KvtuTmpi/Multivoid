@@ -15,6 +15,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hand_item.h"     // the hotbar hand-item axis
+#include "coop/player/hero_voice.h"    // own-body voice cues and the listener, from the same pose
 #include "coop/player/players_registry.h"
 #include "coop/player/skin_effects.h"  // own-body step FX at the wire-pose stride
 #include "coop/props/trash_channel.h"   // CtxForEid, the trash sync-time context
@@ -439,6 +440,7 @@ void Tick(coop::net::Session& session, void* local, void* controller) {
           coop::skin_effects::TickStride(
               local, ue_wrap::FVector{mine.x, mine.y, mine.z}, mine.speed,
               (mine.stateBits & coop::net::kStateBitInAir) == 0);
+          coop::hero_voice::FeedLocalPose(mine);
       }
     }
 

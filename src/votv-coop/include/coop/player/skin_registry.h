@@ -86,4 +86,8 @@ const wchar_t* BuiltinSkinPath(const std::string& name);
 // (the F1 browser); other threads use names, not the catalog.
 const std::vector<SkinEntry>& Entries(bool rescan = false);
 
+// Every LogicMods subfolder that may hold skin paks and the files beside them, multivoid/ first.
+// Filesystem only; any thread.
+std::vector<std::wstring> PakDirs();
+
 }  // namespace coop::skins

@@ -12,6 +12,7 @@
 #include "coop/comms/peer_action_feed.h"
 #include "coop/player/nameplate.h"
 #include "coop/player/nick_color.h"
+#include "coop/player/hero_voice.h"
 #include "coop/config/config.h"
 #include "ui/fonts.h"
 #include "ui/overlay_backend.h"  // Kind() -- the "Graphics API" line
@@ -93,6 +94,30 @@ void RenderChatPref() {
     ImGui::TextDisabled("%s", l10n::T("Show a chat line when another player does a shared action\n"
                                       "(e.g. deletes an email). Local preference; persists across\n"
                                       "sessions (ui.chat.peer_actions)."));
+}
+
+// Hero skin voices: the off switch and the volume. A LOCAL preference (voice.hero_enabled,
+// voice.hero_volume). The slider previews while dragged and saves once the drag is over, also
+// when the drag ended on a frame this pane did not draw.
+void RenderHeroVoicePref() {
+    static bool sVolumeDirty = false;  // render thread only
+    bool on = coop::hero_voice::Enabled();
+    if (ImGui::Checkbox(l10n::Label(l10n::T("Hero voice sounds"), "hero_voice_sounds"), &on))
+        coop::config::SetValue(::coop::config_registry::rows::voice_hero_enabled, on ? "1" : "0");
+    float vol = coop::hero_voice::Volume();
+    if (ImGui::SliderFloat(l10n::Label(l10n::T("Hero voice volume"), "hero_voice_volume"), &vol, 0.0f, 2.0f,
+                           "%.2fx", ImGuiSliderFlags_AlwaysClamp)) {
+        coop::hero_voice::PreviewVolume(vol);
+        sVolumeDirty = true;
+    }
+    if (sVolumeDirty && !ImGui::IsItemActive()) {
+        sVolumeDirty = false;
+        char text[16];
+        std::snprintf(text, sizeof(text), "%.2f", coop::hero_voice::Volume());
+        coop::config::SetValue(::coop::config_registry::rows::voice_hero_volume, text);
+    }
+    ImGui::TextDisabled("%s", l10n::T("Hurt, death and jump shouts of hero skins. Local preference\n"
+                                      "(voice.hero_enabled, voice.hero_volume)."));
 }
 
 // The local player's plate-visibility preference. SYNCED (a live NameplateChange plus the
@@ -280,6 +305,7 @@ const std::vector<Cat>& Tree() {
             { L10N_MARK("Skins"),     { { &RenderSkins, false } }, false },
             { L10N_MARK("Nameplate"), { { &RenderNameplatePref, false } }, false },
             { L10N_MARK("Chat"),      { { &RenderChatPref, false } }, false },
+            { L10N_MARK("Hero voices"), { { &RenderHeroVoicePref, false } }, false },
             { L10N_MARK("Interface"), { { &RenderFontPref, false } }, false },
         }, false },
         { L10N_MARK("Report a bug"), {
