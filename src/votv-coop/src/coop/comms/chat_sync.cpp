@@ -70,6 +70,10 @@ Speaker g_speakers[kMaxSpeakers];
 // chat line became pre-world sendable.
 bool g_seeded[coop::net::kMaxPeers] = {};
 
+// Client: this machine's copy of the budget the host keeps for it. The host drops a refused line with no answer,
+// so the typist is told here instead, and a refused retry never reaches the host to deepen the debt.
+coop::chat_rate::TalkBudget g_ownBudget;
+
 // The receipt's refusals before a line is read, the rate's two and a short payload on the host, a chat intent on a
 // client: said at the first after a quiet spell and summed per window (coop/net/refusal_tally.h), so a sender at the
 // edge's rate cannot make the log the cost.
@@ -314,6 +318,17 @@ void QueueSend(const std::string& utf8Text) {
         // payload holds a bounded number of bytes. What the lobby records is the host's gate's.
         const std::string text = TrimAndCap(utf8Text);
         if (text.empty()) return;
+        const uint64_t nowMs = coop::net::NowMs();
+        if (!coop::chat_rate::Allows(g_ownBudget, nowMs)) {
+            UE_LOGI("chat: held a line back locally (%u byte(s)) -- the host's chat rate would drop it",
+                    static_cast<unsigned>(text.size()));
+            // Plain English: this file is not on the translation gate's allowlist.
+            coop::chat_feed::Push(
+                std::string("Chat: too fast -- not sent. Wait a few seconds, then press Up to get the line back"),
+                coop::chat_feed::Keep::Transient);
+            return;
+        }
+        coop::chat_rate::Attempt(g_ownBudget, nowMs);
         // A client sends an intent and waits for the host's authored row. No local echo: the row it
         // will receive is the one with a position in the order, and a second copy now would need
         // reconciling later.
@@ -513,6 +528,7 @@ void OnSlotDisconnected(int slot) {
 void Reset() {
     coop::chat_log::Reset();
     g_refusals.Clear();
+    g_ownBudget = coop::chat_rate::TalkBudget{};
     for (bool& b : g_seeded) b = false;
     g_haveRange = false;
     g_rangeLo = g_rangeHi = 0;
