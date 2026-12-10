@@ -38,9 +38,9 @@ namespace {
 namespace fs = std::filesystem;
 namespace CFG = coop::config;
 
-enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kKinds = 3 };
-const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump"};
-constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500};
+enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kKinds = 4 };
+const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll"};
+constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000};
 
 constexpr int     kSampleRate = 48000;
 constexpr int     kMaxVoices = 16;
@@ -244,7 +244,7 @@ bool EnsureDevice() {
 // ---- the clips (game thread) ----
 struct SkinClips {
     std::vector<std::unique_ptr<std::vector<int16_t>>> k[kKinds];
-    int last[kKinds] = {-1, -1, -1};
+    int last[kKinds] = {-1, -1, -1, -1};
 };
 struct SkinFiles { std::vector<fs::path> k[kKinds]; };
 // Both keyed by the lowercase skin name. The index is one listing of the pak folders per session;
@@ -398,9 +398,9 @@ void LoadSkin(const std::string& key) {
             else UE_LOGW("hero_voice: a clip of '%s' is not 16-bit PCM WAV -- skipped", key.c_str());
         }
     }
-    UE_LOGI("hero_voice: skin '%s' -> %d hurt, %d death, %d jump clip(s)", key.c_str(),
+    UE_LOGI("hero_voice: skin '%s' -> %d hurt, %d death, %d jump, %d ragdoll clip(s)", key.c_str(),
             static_cast<int>(sc.k[kHurt].size()), static_cast<int>(sc.k[kDeath].size()),
-            static_cast<int>(sc.k[kJump].size()));
+            static_cast<int>(sc.k[kJump].size()), static_cast<int>(sc.k[kRagdoll].size()));
 }
 
 // ---- the detector (game thread). Index kMaxPeers is the own body. ----
@@ -419,7 +419,8 @@ struct Body {
     float   airZ = 0;
     int64_t airAt = 0;
     int64_t lastFeedMs = 0;
-    int64_t lastMs[kKinds] = {0, 0, 0};
+    int64_t lastMs[kKinds] = {0, 0, 0, 0};
+    bool    ragdoll = false;
     uint8_t pending = 0;  // bit per Kind
     float   x = 0, y = 0, z = 0;
 };
@@ -441,6 +442,7 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated) {
         b.seeded = true;
         b.health = h;
         b.inAir = air;
+        b.ragdoll = ragdoll;
         b.unproven = (h == 255);
         b.seededAt = now;
         b.deadSaid = (h == 0);
@@ -474,6 +476,9 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated) {
             b.fullSuspectUntil = now + kFullSuspectMs;
         }
     }
+    // Going down: the edge into the ragdoll, while alive (a death has its own cue).
+    if (ragdoll && !b.ragdoll && h > 0) b.pending |= 1u << kRagdoll;
+    b.ragdoll = ragdoll;
     if (air && !b.inAir) {
         b.jumpArmed = !ragdoll && !seated && h > 0;
         b.airZ = pose.z;
@@ -508,6 +513,14 @@ const std::string& SkinOf(int idx) {
 
 // Starts a clip. It never reads a file or opens a device: a skin not loaded yet is queued and
 // this one cue stays silent.
+// Whether the body's skin has a loaded clip of this kind.
+bool HasClip(int idx, Kind kind) {
+    const std::string key = Key(SkinOf(idx));
+    if (key.empty()) return false;
+    const auto it = g_clips.find(key);
+    return it != g_clips.end() && !it->second.k[kind].empty();
+}
+
 void Play(int idx, Kind kind) {
     const bool local = idx == kLocalIdx;
     const std::string key = Key(SkinOf(idx));
@@ -622,7 +635,12 @@ void Tick() {
         if (!pend) continue;
         b.pending = 0;
         if (!on) continue;
-        const Kind kind = (pend & (1u << kDeath)) ? kDeath : (pend & (1u << kHurt)) ? kHurt : kJump;
+        // One cue per tick: a death first, then going down (a skin without those clips falls
+        // through to its hurt clip), then a hit, then a jump.
+        const Kind kind = (pend & (1u << kDeath)) ? kDeath
+                        : ((pend & (1u << kRagdoll)) && HasClip(i, kRagdoll)) ? kRagdoll
+                        : (pend & ((1u << kHurt) | (1u << kRagdoll))) ? kHurt : kJump;
+        if (kind == kHurt && !(pend & (1u << kHurt)) && !HasClip(i, kHurt)) continue;
         if (now - b.lastMs[kind] < kCooldownMs[kind]) continue;
         b.lastMs[kind] = now;
         Play(i, kind);
