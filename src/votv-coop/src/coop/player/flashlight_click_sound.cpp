@@ -20,13 +20,14 @@ namespace R = ue_wrap::reflection;
 // (the pointer would dangle after disconnect + respawn for the same peer
 // slot). Sized to coop::players::kMaxPeers so a future bump of the central
 // constant propagates here automatically (the prior local `kMaxPeers = 4`
-// hardcode silently capped at 4 regardless). -1 = no apply yet (first
-// packet's state always differs -> click plays).
+// hardcode silently capped at 4 regardless). Starts at off: a light is off
+// until told otherwise, so the unchanged 'off' a first press sends must not
+// click. A peer whose light is already on still differs -> one click.
 //
 // ApplyToPuppet (the only caller) runs on the game thread via GT::Post
 // so plain int is safe -- no atomic needed.
-// Reset when the slot's occupant changes (PerSlotState), so a newcomer starts with no apply.
-struct LastApplied { int state = -1; };
+// Reset when the slot's occupant changes (PerSlotState), so a newcomer starts at off.
+struct LastApplied { int state = 0; bool seen = false; };
 coop::roster_ledger::PerSlotState<LastApplied> g_lastAppliedStateByPeer;
 
 }  // namespace
@@ -40,8 +41,14 @@ void PlayIfStateChanged(void* puppetActor, uint8_t peerSlot, bool newState) {
     const int curState = newState ? 1 : 0;
     bool stateChanged = false;
     if (peerSlot < coop::players::kMaxPeers) {
-        stateChanged = (g_lastAppliedStateByPeer[peerSlot].state != curState);
-        g_lastAppliedStateByPeer[peerSlot].state = curState;
+        auto& last = g_lastAppliedStateByPeer[peerSlot];
+        stateChanged = (last.state != curState);
+        if (!last.seen && !stateChanged) {
+            UE_LOGI("flashlight: first packet from slot %u is 'off' -- no click",
+                    static_cast<unsigned>(peerSlot));
+        }
+        last.seen = true;
+        last.state = curState;
     } else {
         // Out-of-range peer slot (defensive). Treat every apply as a state
         // change so we still click; the array is sized to the central
