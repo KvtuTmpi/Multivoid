@@ -96,7 +96,7 @@ uint64_t Now() { return coop::atv_sync::NowMs(); }
 // (eight numbers: driver x y z yaw, passenger x y z yaw, the passenger's added to its seat) overrides the
 // defaults while the game runs, for fitting by eye.
 struct SeatTune { float d[4]; float p[4]; };
-SeatTune g_tune{{0.f, 0.f, -kDriverSitDropCm, 0.f}, {50.f, 0.f, -kPuppetSitDropCm, 0.f}};
+SeatTune g_tune{{60.f, 0.f, -kDriverSitDropCm, 0.f}, {90.f, 0.f, -kPuppetSitDropCm, 0.f}};   // fitted in game with Kam, 12-10
 uint64_t g_tuneReadMs = 0;
 
 const SeatTune& Tune() {
