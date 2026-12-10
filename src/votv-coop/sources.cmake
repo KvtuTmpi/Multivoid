@@ -139,6 +139,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/fuse_tower_rows.cpp
     src/coop/world/fuse_tower_kind.cpp
     src/coop/interactables/atv_sync.cpp
+    src/coop/interactables/atv_engine_mirror.cpp
     src/coop/interactables/atv_trunk_sync.cpp
     src/coop/interactables/atv_fleet.cpp
     src/coop/interactables/atv_stream_gates.cpp

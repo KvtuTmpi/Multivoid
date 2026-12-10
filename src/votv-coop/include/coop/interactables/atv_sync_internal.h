@@ -13,6 +13,7 @@
 #include "coop/net/intent_bucket.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/devices/atv_condition.h"
+#include "ue_wrap/devices/atv_engine_audio.h"
 
 #include <atomic>
 #include <chrono>
@@ -81,6 +82,16 @@ struct AtvEntry {
     uint8_t  pendingSeq   = 0;       // the latest request sent and not yet answered (0 = none)
     coop::atv_authority::AtvRequest pendingAction = coop::atv_authority::AtvRequest::Sit;
     bool     isClientSpawnedMirror = false;  // an ATV mirror WE fresh-spawned (AtvSpawn)
+    // The engine sound of an ATV another peer drives (atv_engine_mirror.cpp writes these, nothing else does).
+    bool     engineOn     = false;   // this lane started the engine sound on engineActor
+    bool     engineDownLatch = false; // the ATV was down while driven: no engine until the next mount
+    void*    engineActor  = nullptr; // the actor it was started on, as an identity (the entry can repoint)
+    int32_t  engineIdx    = -1;      // its object index at the start: a successor at the same address is another actor
+    uint64_t engineMs     = 0;       // the last driven block: a stream that stops stops the sound
+    uint64_t engineLoadMs = 0;       // when the load was last written
+    uint64_t engineCheckMs = 0;      // when the loop was last asked whether it still plays
+    float    engineLoad   = -1.f;    // the last load written, 0..1 (-1 = none yet)
+    ue_wrap::atv_engine_audio::Saved engineSaved{};  // the loop's multipliers before the start
     // idle-syncer change gate
     ue_wrap::FVector  lastSyncPos{};
     ue_wrap::FRotator lastSyncRot{};
@@ -159,6 +170,18 @@ const AtvEntry* FindEntry(const std::wstring& key);
 AtvEntry* FindEntryMutable(const std::wstring& key);
 void AdoptClientMirror(const std::wstring& key, void* actor);
 void EraseEntry(const std::wstring& key);
+
+// atv_engine_mirror.cpp: the engine sound of an ATV another peer drives. DriveMirrorEngine takes every block applied
+// to a copy this machine does not write; TickMirrorEngine ends the sound when this machine writes the ATV or the
+// driven stream stops (`stallMs` is MirrorEngineStall's answer for this Tick, a gap that was this machine's own);
+// StopMirrorEngine ends it on a live actor; ReleaseMirrorEngine is for a row about to be dropped, whose actor may
+// still stand; ResetMirrorEngineClock is the session's end. Game thread.
+void DriveMirrorEngine(AtvEntry& e, const coop::net::AtvStatePayload& p, uint64_t nowMs);
+void TickMirrorEngine(AtvEntry& e, bool syncs, uint64_t nowMs, uint64_t stallMs);
+uint64_t MirrorEngineStall(uint64_t nowMs);
+void StopMirrorEngine(AtvEntry& e, bool stopCue);
+void ReleaseMirrorEngine(AtvEntry& e);
+void ResetMirrorEngineClock();
 
 // atv_runtime_mirror.cpp's surface for the rest of the lane: the arrival state of one session (the keys the host's
 // announces named, the host's pending set, the counters), dropped at a disconnect; and the host's set, applied once

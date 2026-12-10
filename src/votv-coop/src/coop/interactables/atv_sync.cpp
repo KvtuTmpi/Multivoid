@@ -324,6 +324,7 @@ void OnReliable(const coop::net::AtvStatePayload& payload, uint8_t senderPeerSlo
         NoteSyncerHealth(e, senderPeerSlot, payload.health);
         coop::atv_corrector::ApplyCorrection(e, payload, /*snap*/ false);
         coop::atv_condition_sync::ApplyPayload(e, payload, /*fromHost*/ false);
+        DriveMirrorEngine(e, payload, NowMs());
         coop::net::AtvStatePayload out = payload;
         out.syncerSlot = e.syncerSlot;
         out.occupantSlot = e.occupantSlot;
@@ -360,6 +361,7 @@ void OnReliable(const coop::net::AtvStatePayload& payload, uint8_t senderPeerSlo
     // The condition block applies after the pose, behind the same gates; every block a client receives is the
     // host's, and its presence is consumed only for the host's own copy (atv_condition_sync.h).
     coop::atv_condition_sync::ApplyPayload(e, payload, /*fromHost*/ true);
+    DriveMirrorEngine(e, payload, NowMs());
 }
 
 // The mirror half (atv_runtime_mirror.cpp) reaches the map through these (atv_sync_internal.h);
@@ -388,7 +390,10 @@ void AdoptClientMirror(const std::wstring& key, void* actor) {
 }
 
 void EraseEntry(const std::wstring& key) {
-    g_atvs.erase(key);
+    const auto it = g_atvs.find(key);
+    if (it == g_atvs.end()) return;
+    ReleaseMirrorEngine(it->second);   // a row dropped while its actor stands leaves no engine running
+    g_atvs.erase(it);
 }
 
 namespace {
@@ -571,6 +576,7 @@ void Tick() {
     }
     void* owned[coop::atv_hit_guard::kMaxOwned];
     int   ownedN = 0;
+    const uint64_t engineStallMs = MirrorEngineStall(nowMs);
 
     for (auto& kv : g_atvs) {
         AtvEntry& e = kv.second;
@@ -599,6 +605,7 @@ void Tick() {
                             coop::atv_hit_guard::kMaxOwned, kv.first.c_str()); }
             }
         }
+        TickMirrorEngine(e, syncs, nowMs, engineStallMs);
         if (!syncs) continue;   // a mirror does nothing more here; it is corrected at packet arrival
 
         const bool driving = e.localSeated || e.localCarrying;
@@ -654,6 +661,7 @@ void OnDisconnect() {
     coop::atv_hit_guard::PublishOwned(nullptr, 0);
     for (auto& kv : g_atvs) {
         const bool live = R::IsLiveByIndex(kv.second.actor, kv.second.idx);
+        if (live) StopMirrorEngine(kv.second, /*stopCue*/ false);   // a session leaves no engine running
         if (kv.second.isClientSpawnedMirror) {
             if (live) A::DestroyMirror(kv.second.actor);   // a mirror this lane spawned is a coop artifact
         }
@@ -667,6 +675,7 @@ void OnDisconnect() {
     ResetRequestSeq();
     g_lastPassMs = 0;
     g_lastHostTickMs = 0;
+    ResetMirrorEngineClock();
     g_drillMute = false;
     g_blockRefusals.Clear();
     const auto c  = coop::atv_corrector::ReadCounters();

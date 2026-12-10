@@ -182,7 +182,7 @@ size_t HubPassComplete(void*, bool isFull, uint32_t worldGen) {
     // the SP game destroys an ATV without telling this mod, so the remove follows from the scan,
     // within a pass.
     for (auto it = g_atvs.begin(); it != g_atvs.end();) {
-        const AtvEntry& row = it->second;
+        AtvEntry& row = it->second;
         const bool live = LiveInThisWorld(row.actor, row.idx);
         const bool keep = isFull ? live && A::GetKeyString(row.actor) == it->first
                                  : R::IsLiveByIndex(row.actor, row.idx);
@@ -191,6 +191,7 @@ size_t HubPassComplete(void*, bool isFull, uint32_t worldGen) {
         // world's rows still compare equal, so a destroy can reach a client still in its own world. The
         // host's re-spawn of a recurring key (a save-placed one) heals it: a flicker, not a ghost.
         if (isHost && thisWorld && row.world == thisWorld) SendAtvDestroy(it->first);
+        ReleaseMirrorEngine(row);   // a re-keyed actor still stands: its engine sound does not outlive the row
         it = g_atvs.erase(it);
     }
     // Update or add. A wire key can outlive its actor (a save-placed key is deterministic and a
