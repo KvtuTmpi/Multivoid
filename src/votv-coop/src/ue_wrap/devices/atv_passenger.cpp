@@ -183,10 +183,9 @@ bool SeatRider(void* rider, void* atv, int seat, bool local) {
 
 bool DropRider(void* rider, int seat, float dropCm) {
     if (!rider || !R::IsLive(rider) || seat < 0 || seat >= kSeats) return false;
-    // The riding pose faces the actor's right and sits back from it: turn the actor a quarter turn so the
-    // body faces the rig's front, and bring it forward by the sit-back.
-    const FVector at{kSeatOffsets[seat].X + 35.f, kSeatOffsets[seat].Y, kSeatOffsets[seat].Z - dropCm};
-    SetRelativeYaw(rider, -90.f);
+    // The riding pose sits back from the actor: square the body to the rig's front and bring it forward.
+    const FVector at{kSeatOffsets[seat].X + 50.f, kSeatOffsets[seat].Y, kSeatOffsets[seat].Z - dropCm};
+    SetRelativeYaw(rider, 0.f);   // square to the rig: the attach keeps whatever turn the body had
     return SetRelativeLocation(rider, at);
 }
 
@@ -208,7 +207,7 @@ bool SeatDriver(void* rider, void* atv) {
 }
 
 bool HoldDriver(void* rider, float dropCm, float forwardCm) {
-    return rider && R::IsLive(rider) && SetRelativeLocation(rider, FVector{forwardCm, 18.f, -dropCm});  // measured in game: X runs to the front, Y to the right
+    return rider && R::IsLive(rider) && SetRelativeLocation(rider, FVector{forwardCm, 12.f, -dropCm});  // measured in game: X runs to the front, Y to the right
 }
 
 bool ReleaseRider(void* rider, bool local, const FVector* placeAt) {
