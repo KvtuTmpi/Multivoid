@@ -190,7 +190,7 @@ bool SeatDriver(void* rider, void* atv) {
 }
 
 bool HoldDriver(void* rider, float dropCm, float forwardCm) {
-    return rider && R::IsLive(rider) && SetRelativeLocation(rider, FVector{forwardCm, 0.f, -dropCm});
+    return rider && R::IsLive(rider) && SetRelativeLocation(rider, FVector{0.f, forwardCm, -dropCm});  // the driver place's Y runs along the rig
 }
 
 bool ReleaseRider(void* rider, bool local, const FVector* placeAt) {
