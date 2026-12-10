@@ -206,6 +206,19 @@ bool SeatDriver(void* rider, void* atv) {
     return true;
 }
 
+bool PlaceRider(void* rider, float x, float y, float z, float yawDeg) {
+    if (!rider || !R::IsLive(rider)) return false;
+    SetRelativeYaw(rider, yawDeg);
+    return SetRelativeLocation(rider, FVector{x, y, z});
+}
+
+void SeatOffset(int seat, float* x, float* y, float* z) {
+    const bool ok = seat >= 0 && seat < kSeats;
+    *x = ok ? kSeatOffsets[seat].X : 0.f;
+    *y = ok ? kSeatOffsets[seat].Y : 0.f;
+    *z = ok ? kSeatOffsets[seat].Z : 0.f;
+}
+
 bool HoldDriver(void* rider, float dropCm, float forwardCm) {
     return rider && R::IsLive(rider) && SetRelativeLocation(rider, FVector{forwardCm, 12.f, -dropCm});  // measured in game: X runs to the front, Y to the right
 }

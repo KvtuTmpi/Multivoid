@@ -44,6 +44,10 @@ bool SeatDriver(void* rider, void* atv);
 
 // Put a puppet SeatDriver seated back on that place after something moved it in the world. Game thread.
 bool HoldDriver(void* rider, float dropCm = 0.f, float forwardCm = 0.f);
+// Place an attached rider at (x, y, z) of its parent, turned `yawDeg` about the parent's up axis.
+bool PlaceRider(void* rider, float x, float y, float z, float yawDeg);
+// The seat offset of passenger seat `seat` on the rig root (zeros when out of range).
+void SeatOffset(int seat, float* x, float* y, float* z);
 
 // Take `rider` off the rig: detached, then put at `placeAt` (a capsule centre; its own yaw kept) when one is given, then
 // collision on, and for a local player its movement mode back to Walking. The place comes before the collision, so the

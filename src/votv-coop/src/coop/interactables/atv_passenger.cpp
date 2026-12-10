@@ -17,6 +17,7 @@
 
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/paths.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/devices/atv.h"
@@ -28,6 +29,7 @@
 #include <windows.h>
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 
@@ -88,6 +90,44 @@ struct PuppetSeat {
 PuppetSeat g_pup[coop::players::kMaxPeers];
 
 uint64_t Now() { return coop::atv_sync::NowMs(); }
+
+// Where a seated puppet is drawn: the riding pose sits away from the actor, and the pose stream turns the actor
+// with the rider's view, so both the place and the turn are set every frame. atv_seat_tune.txt beside the exe
+// (eight numbers: driver x y z yaw, passenger x y z yaw, the passenger's added to its seat) overrides the
+// defaults while the game runs, for fitting by eye.
+struct SeatTune { float d[4]; float p[4]; };
+SeatTune g_tune{{0.f, 0.f, -kDriverSitDropCm, 0.f}, {50.f, 0.f, -kPuppetSitDropCm, 0.f}};
+uint64_t g_tuneReadMs = 0;
+
+const SeatTune& Tune() {
+    const uint64_t now = Now();
+    if (now - g_tuneReadMs < 500) return g_tune;
+    g_tuneReadMs = now;
+    const std::wstring path = ue_wrap::paths::ExeDir() + L"\atv_seat_tune.txt";
+    FILE* f = nullptr;
+    if (_wfopen_s(&f, path.c_str(), L"r") == 0 && f) {
+        float v[8];
+        if (fscanf_s(f, "%f %f %f %f %f %f %f %f", &v[0], &v[1], &v[2], &v[3], &v[4], &v[5], &v[6], &v[7]) == 8) {
+            SeatTune t;
+            for (int i = 0; i < 4; ++i) { t.d[i] = v[i]; t.p[i] = v[4 + i]; }
+            g_tune = t;
+        }
+        fclose(f);
+    }
+    return g_tune;
+}
+
+void PlaceDriverPuppet(void* actor) {
+    const SeatTune& t = Tune();
+    AP::PlaceRider(actor, t.d[0], t.d[1], t.d[2], t.d[3]);
+}
+
+void PlacePassengerPuppet(void* actor, int seat) {
+    const SeatTune& t = Tune();
+    float x, y, z;
+    AP::SeatOffset(seat, &x, &y, &z);
+    AP::PlaceRider(actor, x + t.p[0], y + t.p[1], z + t.p[2], t.p[3]);
+}
 uint8_t LocalSlot() { return coop::players::Registry::Get().LocalPeerId(); }
 
 coop::net::Session* ActiveSession() {
@@ -479,7 +519,7 @@ void TickPuppets() {
                 PuppetSeat& ps = g_pup[who];
                 if (ps.seated && ps.key == kv.first && ps.seat == i && ps.actor == actor && AP::IsRiderOf(actor, e.actor)) {
                     // The pose drive moved the body in the world this frame; the seat is its relative place.
-                    AP::DropRider(actor, i, kPuppetSitDropCm);
+                    PlacePassengerPuppet(actor, i);
                     ue_wrap::puppet::DriveOnAtv(actor, true);
                     continue;
                 }
@@ -488,7 +528,7 @@ void TickPuppets() {
                     continue;
                 }
                 rp->SetSeated(true);
-                AP::DropRider(actor, i, kPuppetSitDropCm);
+                PlacePassengerPuppet(actor, i);
                 ue_wrap::puppet::DriveOnAtv(actor, true);
                 ps.seated = true;
                 ps.key = kv.first;
@@ -506,14 +546,14 @@ void TickPuppets() {
             void* dactor = drp->GetActor();
             PuppetSeat& dps = g_pup[drv];
             if (dps.seated && dps.key == kv.first && dps.seat == kDriverSeat && dps.actor == dactor && AP::IsRiderOf(dactor, e.actor)) {
-                AP::HoldDriver(dactor, kDriverSitDropCm, kDriverSitForwardCm);
+                PlaceDriverPuppet(dactor);
                 ue_wrap::puppet::DriveOnAtv(dactor, true);
                 want[drv] = true;
                 continue;
             }
             if (!AP::SeatDriver(dactor, e.actor)) continue;
             drp->SetSeated(true);
-            AP::HoldDriver(dactor, kDriverSitDropCm, kDriverSitForwardCm);
+            PlaceDriverPuppet(dactor);
             ue_wrap::puppet::DriveOnAtv(dactor, true);
             dps.seated = true;
             dps.key = kv.first;
