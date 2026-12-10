@@ -99,4 +99,17 @@ float SlotVolume(int slot);
 void  SetThresholdDb(float db);
 void  SetGainDb(float db);
 
+// ---- the hand-held radio (Kam 12-10); game thread ----
+// What the radio item layer knows about this player's radio, handed over each tick. `tx` is the key held or the mic
+// locked open; `hearGain` is how well the player hears the set (1 in the hand or hotbar, falling with distance from
+// one left on the ground, 0 out of earshot); `staticLvl` is the battery's (0 clean .. 3 nearly dead).
+struct RadioLocal {
+    bool have = false, on = false, tx = false;
+    uint8_t channel = 1, staticLvl = 0, dim = 0;
+    float hearGain = 0.0f;
+};
+void SetRadioLocal(const RadioLocal& r);
+void PlayRadioLowBeep();
+void PlayRadioClick();   // the set's own key click, for its knob and switch
+
 }  // namespace coop::voice_chat

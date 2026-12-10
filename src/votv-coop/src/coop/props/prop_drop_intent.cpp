@@ -15,6 +15,7 @@
 #include "coop/props/join_membership_sweep.h"// RecordSelfAuthored (a player's own prop is never divergence)
 #include "coop/props/prop_lifecycle.h"      // IsPerPlayerPropClass / IsWireSuppressedPropClass (the host gate)
 #include "coop/props/prop_save_data.h"
+#include "coop/props/prop_act_request.h"
 #include "coop/props/prop_spawn_authoring.h" // BirthIsPlayerAuthored (the spawn menu / the toolgun)
 #include "coop/props/prop_drive_rules.h"    // kRestVelCmS: the floor under which a spawn is written no velocity
 #include "coop/props/prop_throw.h"          // ThrowSeqFor: the throw that launched a drained place
@@ -156,7 +157,10 @@ void OnClientFinishSpawn(void* /*context*/, void* /*srcObj*/, void* result) {
     // Was a player's own spawn verb on the stack? Asked FIRST, because it is the one question only
     // this instant can answer -- the VM's calling frame is gone by the drain -- and because it is
     // what exempts a birth from the load gates below.
-    const bool playerAuthored = coop::prop_spawn_authoring::BirthIsPlayerAuthored();
+    // A granted use replaying now counts the same: an opened MRE births its contents inside the verb, and the host
+    // only destroys the pack, so without this they exist for the opener alone (Kam 12-10).
+    const bool playerAuthored = coop::prop_spawn_authoring::BirthIsPlayerAuthored() ||
+                                coop::prop_act_request::UseReplayInFlight();
     // The end condition: quiet during the load episode and the reconcile window's load-kind
     // segments (the join and reload bracket, whose spawn churn flooded this path; the mirror mark
     // below already scopes our own applies out). A mid-session bracket does not suppress: a

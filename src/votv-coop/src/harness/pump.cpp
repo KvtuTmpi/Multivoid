@@ -2,6 +2,7 @@
 
 #include "harness/pump.h"
 
+#include "coop/items/radio_item.h"
 #include "coop/comms/chat_feed.h"
 #include "coop/props/prop_key_index.h"
 #include "coop/dev/class_lifetime_probe.h"
@@ -102,6 +103,8 @@ void PostMenuTick() {
 }
 
 void TickFrameTail() {
+    // The walkie's shop and props rows, once per process and before any world builds its lists from the tables.
+    coop::radio_item::Tick();
     // Self-clearing and cheap when idle: an empty nameplate snapshot hides the HUD at the menu.
     coop::nameplate::Update();
     coop::dev::object_overlay::Update(); coop::dev::ragdoll_bone_overlay::Update();

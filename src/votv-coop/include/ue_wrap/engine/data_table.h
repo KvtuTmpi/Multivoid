@@ -37,4 +37,15 @@ bool ColumnAsStrings(void* table, const std::wstring& member, std::vector<std::w
 // or empty.
 std::wstring MemberName(void* rowStruct, const wchar_t* prefix);
 
+// Add a row the game did not ship: `rowBytes` (`rowSize` bytes, the table's row struct, built by the caller from a
+// copy of a real row) is copied into engine memory and keyed `key`, so the game's own walks AND its by-name lookups
+// find it. Only into the RowMap's existing slack (a cooked table carries some); never grows, never rehashes. The TSet
+// layout and the name hash are checked against the table's own rows first, and any disagreement refuses. The row is
+// never freed (a table lives for the process). True also when `key` is already there. Game thread.
+// The engine's own by-name lookup (DataTableFunctionLibrary::DoesDataTableRowExist), the check that an added row is
+// reachable through the hash. False also when the call fails. Game thread.
+bool RowExists(void* table, const reflection::FName& key);
+
+bool AddRow(void* table, const reflection::FName& key, const uint8_t* rowBytes, int32_t rowSize, const char* who);
+
 }  // namespace ue_wrap::data_table

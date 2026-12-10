@@ -254,7 +254,11 @@ void Capture::ProcessFrame(const int16_t* samples) {
     const bool whisperHeld =
         keysLive && cfg_.whisperVk != 0 && (GetAsyncKeyState(cfg_.whisperVk) & 0x8000) != 0;
     bool wantActive = false;
-    if (!muted_.load(std::memory_order_relaxed) && foreground) {
+    // The radio's own key (or its locked-open mic) transmits whatever the voice mode is.
+    const bool radioTx = radioTx_.load(std::memory_order_relaxed) && foreground &&
+                         !muted_.load(std::memory_order_relaxed);
+    if (radioTx) wantActive = true;
+    if (!muted_.load(std::memory_order_relaxed) && foreground && !radioTx) {
         if (cfg_.activationMode) {
             wantActive = db >= thresholdDb_.load(std::memory_order_relaxed) || whisperHeld;
         } else {
@@ -280,6 +284,7 @@ void Capture::ProcessFrame(const int16_t* samples) {
 
     EncodedFrame f{};
     if (whisperHeld) f.flags |= coop::net::kVoiceFlagWhisper;
+    if (radioTx) f.flags |= coop::net::kVoiceFlagRadio;
     const opus_int32 n = opus_encode(static_cast<OpusEncoder*>(encoder_), buf, kFrameSamples,
                                      f.opus, coop::net::kVoiceMaxOpusBytes);
     if (n <= 0) {

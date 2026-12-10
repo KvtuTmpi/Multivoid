@@ -46,6 +46,9 @@ bool Read(State& out);
 // found an icon leaves a texture name here; one that did not leaves `null`.
 std::wstring SlotTexture(const State& s, int i);
 
+// Whether any hotbar slot holds an item whose name (the slot's slotItemName) is `itemName`. Pure field reads.
+bool HasItemNamed(const State& s, const wchar_t* itemName);
+
 // Redraw every hotbar slot through its own `upd`. Idempotent by construction (the verb draws from the slot's item
 // every time). False if the verb or the widget is unavailable, or a slot's call fails.
 bool Rebuild(const State& s);

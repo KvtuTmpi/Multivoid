@@ -119,6 +119,7 @@
 #include "coop/dev/light_drill.h"  // [dev] whether a client's switch press moves the host's group, and never its own
 #include "coop/dev/light_group_census.h"
 #include "coop/dev/lightswitch_probe.h"
+#include "coop/dev/radio_probe.h"  // READ-ONLY radio item census (env VOTVCOOP_RADIO_PROBE)
 #include "coop/dev/live_store_readout.h"  // READ-ONLY live personal store observability
 #include "coop/dev/lookat_aim_drill.h"  // hold a peer's aim on a resting prop, so the churn probe has a reading
 #include "coop/dev/lookat_churn_probe.h"  // how often the interaction UI's look-at set is rebuilt under a held aim
@@ -489,6 +490,7 @@ void TickDrills(coop::net::Session& session) {
 }
 
 void TickInventory(coop::net::Session& session) {
+    coop::dev::radio_probe::Tick();  // [dev] env-gated, read-only, logs once
     namespace PP = coop::dev::perf_probe;
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:live_store_readout"}; coop::dev::live_store_readout::Tick(); }  // READ-ONLY observability for the live personal store (GObjStack[playerContainer.Index]) by content (no-op unless live_store_readout=1)
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:inventory_pickup_drill"}; coop::dev::inventory_pickup_drill::Tick(&session); coop::dev::profile_fill_drill::Tick(&session); }  // dev drill: a client pockets one prop through the game's own verb (no-op unless its env switch is set)

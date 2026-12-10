@@ -310,6 +310,7 @@ set(VOTVCOOP_DEV_SOURCES
     src/coop/dev/leak_probe.cpp
     src/coop/dev/heap_probe.cpp
     src/coop/dev/live_store_readout.cpp
+    src/coop/dev/radio_probe.cpp
     src/coop/dev/hotbar_icon_probe.cpp
     src/coop/dev/inventory_pickup_drill.cpp
     src/coop/dev/profile_fill_drill.cpp

@@ -6,6 +6,8 @@
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/log.h"
 
+#include <cstring>
+
 namespace ue_wrap::data_table {
 namespace {
 
@@ -76,6 +78,71 @@ bool Rows(void* table, std::vector<RowRef>& out, const char* who) {
     return true;
 }
 
+// The RowMap's TSet<TPair<FName, uint8*>> around the element array, MEASURED on this build (coop/dev/radio_probe,
+// list_store and list_props): Data {ptr, Num, Max} @0; the allocation bit array's inline words @16, its heap words
+// @32, NumBits @40, MaxBits @44; FirstFreeIndex @48, NumFreeIndices @52; the hash's inline bucket @56, its heap
+// buckets @64, HashSize @72. The element's HashNextId sits @16 and its HashIndex @20.
+constexpr int32_t kSetBitsHeap = 32, kSetNumBits = 40, kSetMaxBits = 44, kSetFirstFree = 48, kSetNumFree = 52;
+constexpr int32_t kSetHashHeap = 64, kSetHashSize = 72;
+constexpr int32_t kElemNext = 16, kElemHashIdx = 20;
+
+// UE 4.27's GetTypeHash(FName) as this build computes it, MEASURED against every row of both tables (3144 of 3144):
+// the entry id plus its own shifts, plus the number.
+static uint32_t NameHash(const R::FName& n) {
+    const uint32_t ci = static_cast<uint32_t>(n.ComparisonIndex);
+    return ci + (ci >> 4) + (ci >> 16) + static_cast<uint32_t>(n.Number);
+}
+
+bool AddRow(void* table, const R::FName& key, const uint8_t* rowBytes, int32_t rowSize, const char* who) {
+    const int32_t off = RowStructOffset(table);
+    if (off < 0 || !rowBytes || rowSize <= 0) return false;
+    uint8_t* m = reinterpret_cast<uint8_t*>(table) + off + sizeof(void*);
+    auto i32 = [&](int32_t at) -> int32_t& { return *reinterpret_cast<int32_t*>(m + at); };
+    TArrayRaw& elems = *reinterpret_cast<TArrayRaw*>(m);
+    const int32_t num = elems.Num, numBits = i32(kSetNumBits), maxBits = i32(kSetMaxBits);
+    const int32_t hashSize = i32(kSetHashSize);
+    // Four inline words hold up to 128 bits; past that the words live on the heap.
+    auto* bits = maxBits > 128 ? *reinterpret_cast<uint32_t**>(m + kSetBitsHeap) : reinterpret_cast<uint32_t*>(m + 16);
+    auto* hash = hashSize > 1 ? *reinterpret_cast<int32_t**>(m + kSetHashHeap) : reinterpret_cast<int32_t*>(m + 56);
+    // The shape this writer assumes: a full, never-edited set with room for one more, a power-of-two hash.
+    if (!elems.Data || num <= 0 || num > kSaneRowCap || numBits != num || i32(kSetFirstFree) != -1 ||
+        i32(kSetNumFree) != 0 || num >= elems.Max || numBits >= maxBits || hashSize <= 0 ||
+        (hashSize & (hashSize - 1)) != 0 || !bits || !hash) {
+        UE_LOGW("%s: AddRow refused -- the RowMap is not the shape it was measured as (num=%d max=%d bits=%d/%d "
+                "free=%d/%d hash=%d)", who, num, elems.Max, numBits, maxBits, i32(kSetFirstFree), i32(kSetNumFree),
+                hashSize);
+        return false;
+    }
+    auto* data = reinterpret_cast<uint8_t*>(elems.Data);
+    // Every row's stored bucket must be what the hash says, and the key must be new.
+    for (int32_t i = 0; i < num; ++i) {
+        uint8_t* e = data + static_cast<size_t>(i) * kElemStride;
+        const R::FName& k = *reinterpret_cast<const R::FName*>(e);
+        if (static_cast<int32_t>(NameHash(k) & static_cast<uint32_t>(hashSize - 1)) !=
+            *reinterpret_cast<int32_t*>(e + kElemHashIdx)) {
+            UE_LOGW("%s: AddRow refused -- row %d's bucket disagrees with the measured name hash", who, i);
+            return false;
+        }
+        if (k.ComparisonIndex == key.ComparisonIndex && k.Number == key.Number) return true;   // already added
+    }
+    auto* row = static_cast<uint8_t*>(R::EngineAlloc(static_cast<size_t>(rowSize), 16));
+    if (!row) return false;
+    std::memcpy(row, rowBytes, static_cast<size_t>(rowSize));
+    const int32_t idx = num;
+    const int32_t bucket = static_cast<int32_t>(NameHash(key) & static_cast<uint32_t>(hashSize - 1));
+    uint8_t* e = data + static_cast<size_t>(idx) * kElemStride;
+    *reinterpret_cast<R::FName*>(e) = key;
+    *reinterpret_cast<uint8_t**>(e + kElemRowPtr) = row;
+    *reinterpret_cast<int32_t*>(e + kElemNext) = hash[bucket];
+    *reinterpret_cast<int32_t*>(e + kElemHashIdx) = bucket;
+    bits[idx / 32] |= (1u << (idx % 32));
+    i32(kSetNumBits) = numBits + 1;
+    elems.Num = num + 1;
+    hash[bucket] = idx;   // last: the row is reachable by name only once it is whole
+    UE_LOGI("%s: added row '%ls' at %d (bucket %d)", who, R::ToString(key).c_str(), idx, bucket);
+    return true;
+}
+
 bool ColumnAsStrings(void* table, const std::wstring& member, std::vector<std::wstring>& out) {
     out.clear();
     void* cdo = R::FindClassDefaultObject(L"DataTableFunctionLibrary");
@@ -101,6 +168,20 @@ bool ColumnAsStrings(void* table, const std::wstring& member, std::vector<std::w
     }
     R::EngineFree(arr.Data);
     return true;
+}
+
+bool RowExists(void* table, const R::FName& key) {
+    void* cdo = R::FindClassDefaultObject(L"DataTableFunctionLibrary");
+    void* fn = cdo ? R::FindFunction(R::ClassOf(cdo), L"DoesDataTableRowExist") : nullptr;
+    if (!cdo || !fn) return false;
+    ue_wrap::ParamFrame f(fn);
+    if (!f.valid()) return false;
+    if (!f.Set<void*>(L"Table", table)) return false;
+    if (!f.Set<R::FName>(L"RowName", key)) return false;
+    if (!ue_wrap::Call(cdo, f)) return false;
+    bool found = false;
+    if (!f.GetRaw(L"ReturnValue", &found, sizeof(found))) return false;
+    return found;
 }
 
 std::wstring MemberName(void* rowStruct, const wchar_t* prefix) {

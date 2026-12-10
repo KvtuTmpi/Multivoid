@@ -77,6 +77,17 @@ public:
     void SetSlotVolume(int slot, float v);
     float SlotVolume(int slot) const;
 
+    // ---- the hand-held radio (Kam 12-10) ----
+    enum RadioClip : int { kRadioPress = 0, kRadioRelease, kRadioLowBeep, kRadioLost, kRadioClipCount };
+    // Before Start: radio.ptt_press / ptt_release / low_battery / lost_static .wav (48 kHz mono 16-bit) from the
+    // first folder that holds each. A missing clip is silence.
+    void LoadRadioClips(const std::vector<std::wstring>& dirs);
+    // Game thread: this player's own radio as a receiver. `gain` is how well they hear it (1 in the hand or hotbar,
+    // falling with distance from one left on the ground, 0 = cannot hear it); `staticLvl` its own battery static.
+    void SetRadioListen(bool on, uint8_t channel, uint8_t dim, float gain, uint8_t staticLvl);
+    // Game thread: start a one-shot (restarts it if playing).
+    void PlayRadioClip(RadioClip clip, float gain);
+
     static std::vector<std::string> EnumerateDevices();
 
 private:
@@ -107,7 +118,15 @@ private:
         std::atomic<bool> posValid{false};
 
         std::atomic<float> volume{1.0f};
+
+        // The radio: what the last frame said (GT writes, mixer reads), the burst edge (GT only) and the
+        // filter's memory (mixer only).
+        std::atomic<bool> radio{false};
+        std::atomic<uint8_t> radioByte{0};
+        bool  radioBurst = false;
+        float fHp = 0, fHpIn = 0, fLp1 = 0, fLp2 = 0;
     };
+    bool RadioAudible(uint8_t radioByte, bool* crossDim) const;   // any thread: is that frame on my radio?
 
     void DeliverInOrder(Channel& ch, const coop::net::VoiceFramePayload& f);
     void PushPcm(Channel& ch, const int16_t* samples, int count);
@@ -118,6 +137,13 @@ private:
     std::atomic<float> listenerX_{0}, listenerY_{0}, listenerZ_{0}, listenerYaw_{0};
     std::atomic<float> masterVolume_{1.0f};
     std::atomic<float> distanceCm_{4800.0f};
+    std::atomic<bool> radioOn_{false};
+    std::atomic<uint8_t> radioChannel_{1}, radioDim_{0}, radioStatic_{0};
+    std::atomic<float> radioGain_{0.0f};
+    std::vector<int16_t> radioClips_[kRadioClipCount];        // immutable once the device runs
+    std::atomic<int64_t> radioClipPos_[kRadioClipCount];      // -1 = idle; GT arms, mixer advances
+    std::atomic<float> radioClipGain_[kRadioClipCount];
+    uint32_t radioNoise_ = 0x9E3779B9u;                       // mixer only
     int jitterThreshold_ = 3;
     int prebufferFrames_ = 5;
 

@@ -4,6 +4,8 @@
 
 #include "ue_wrap/core/log.h"
 
+#include <filesystem>
+#include <fstream>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -250,6 +252,13 @@ void Playback::DeliverInOrder(Channel& ch, const coop::net::VoiceFramePayload& f
         ch.lastSeq = -1;
         if (ch.decoder)
             opus_decoder_ctl(static_cast<OpusDecoder*>(ch.decoder), OPUS_RESET_STATE);
+        // A radio burst ends with the sender letting go of the key: the click on every radio that carried it.
+        if (ch.radioBurst) {
+            bool cross = false;
+            if (RadioAudible(ch.radioByte.load(std::memory_order_relaxed), &cross) && !cross)
+                PlayRadioClip(kRadioRelease, 0.7f);
+            ch.radioBurst = false;
+        }
         return;
     }
     if (!ch.decoder) {
@@ -293,7 +302,84 @@ void Playback::DeliverInOrder(Channel& ch, const coop::net::VoiceFramePayload& f
 
     ch.whispering.store((f.flags & coop::net::kVoiceFlagWhisper) != 0,
                         std::memory_order_relaxed);
-    ch.lastFrameMs.store(NowMs(), std::memory_order_relaxed);
+    // The radio: the frame's own word, and the key-down click at the start of a burst (a burst whose stop marker
+    // was lost ends by silence).
+    const bool isRadio = (f.flags & coop::net::kVoiceFlagRadio) != 0;
+    const int64_t nowMs = NowMs();
+    if (nowMs - ch.lastFrameMs.load(std::memory_order_relaxed) > 300) ch.radioBurst = false;
+    ch.radioByte.store(isRadio ? f.radio : 0, std::memory_order_relaxed);
+    ch.radio.store(isRadio, std::memory_order_relaxed);
+    if (isRadio && !ch.radioBurst) {
+        bool cross = false;
+        const bool audible = RadioAudible(f.radio, &cross);
+        if (audible && !cross) PlayRadioClip(kRadioPress, 0.7f);
+        UE_LOGI("voice_playback: radio burst in on ch %d (static %d, dim %d) -- %s", coop::net::RadioChannelOf(f.radio),
+                coop::net::RadioStaticOf(f.radio), coop::net::RadioDimOf(f.radio),
+                !audible ? "not heard (no set, off, or another channel)" : cross ? "heard as lost-comms static" : "heard");
+    }
+    ch.radioBurst = isRadio;
+    ch.lastFrameMs.store(nowMs, std::memory_order_relaxed);
+}
+
+// ---- the hand-held radio ----
+
+bool Playback::RadioAudible(uint8_t radioByte, bool* crossDim) const {
+    if (!radioOn_.load(std::memory_order_relaxed)) return false;
+    if (radioGain_.load(std::memory_order_relaxed) <= 0.0f) return false;
+    if (coop::net::RadioChannelOf(radioByte) != radioChannel_.load(std::memory_order_relaxed)) return false;
+    if (crossDim) *crossDim = coop::net::RadioDimOf(radioByte) != radioDim_.load(std::memory_order_relaxed);
+    return true;
+}
+
+void Playback::SetRadioListen(bool on, uint8_t channel, uint8_t dim, float gain, uint8_t staticLvl) {
+    radioOn_.store(on, std::memory_order_relaxed);
+    radioChannel_.store(channel, std::memory_order_relaxed);
+    radioDim_.store(dim, std::memory_order_relaxed);
+    radioGain_.store(gain < 0 ? 0 : (gain > 1 ? 1 : gain), std::memory_order_relaxed);
+    radioStatic_.store(staticLvl > 3 ? 3 : staticLvl, std::memory_order_relaxed);
+}
+
+void Playback::PlayRadioClip(RadioClip clip, float gain) {
+    if (clip < 0 || clip >= kRadioClipCount || clip == kRadioLost) return;
+    radioClipGain_[clip].store(gain, std::memory_order_relaxed);
+    radioClipPos_[clip].store(0, std::memory_order_release);
+}
+
+void Playback::LoadRadioClips(const std::vector<std::wstring>& dirs) {
+    if (running_) return;   // the mixer reads the clips without a lock
+    static const wchar_t* const kNames[kRadioClipCount] = {L"radio.ptt_press.wav", L"radio.ptt_release.wav",
+                                                           L"radio.low_battery.wav", L"radio.lost_static.wav"};
+    for (int c = 0; c < kRadioClipCount; ++c) {
+        radioClipPos_[c].store(-1, std::memory_order_relaxed);
+        if (!radioClips_[c].empty()) continue;
+        for (const std::wstring& dir : dirs) {
+            std::ifstream f(std::filesystem::path(dir) / kNames[c], std::ios::binary | std::ios::ate);
+            if (!f) continue;
+            const std::streamoff len = f.tellg();
+            if (len < 44 || len > 8 * 1024 * 1024) continue;
+            std::vector<uint8_t> b(static_cast<size_t>(len));
+            f.seekg(0);
+            if (!f.read(reinterpret_cast<char*>(b.data()), len)) continue;
+            // The pack's own converter writes 48 kHz mono 16-bit PCM; anything else is skipped, not resampled.
+            auto u16 = [&](size_t at) { return static_cast<uint32_t>(b[at] | (b[at + 1] << 8)); };
+            auto u32 = [&](size_t at) { return u16(at) | (u16(at + 2) << 16); };
+            if (std::memcmp(b.data(), "RIFF", 4) != 0 || std::memcmp(b.data() + 8, "WAVE", 4) != 0) continue;
+            bool fmtOk = false;
+            for (size_t at = 12; at + 8 <= b.size();) {
+                size_t sz = u32(at + 4);
+                if (sz > b.size() - at - 8) sz = b.size() - at - 8;
+                if (std::memcmp(b.data() + at, "fmt ", 4) == 0 && sz >= 16)
+                    fmtOk = u16(at + 8) == 1 && u16(at + 10) == 1 && u32(at + 12) == 48000 && u16(at + 22) == 16;
+                if (std::memcmp(b.data() + at, "data", 4) == 0 && fmtOk) {
+                    radioClips_[c].resize(sz / 2);
+                    std::memcpy(radioClips_[c].data(), b.data() + at + 8, radioClips_[c].size() * 2);
+                    break;
+                }
+                at += 8 + sz + (sz & 1);
+            }
+            if (!radioClips_[c].empty()) break;
+        }
+    }
 }
 
 void Playback::PushPcm(Channel& ch, const int16_t* samples, int count) {
@@ -323,6 +409,7 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
     const float master = masterVolume_.load(std::memory_order_relaxed);
     // The session's range (0 = unlimited), read once per block; never resolved here.
     const float range = distanceCm_.load(std::memory_order_relaxed);
+    bool lostComms = false;
 
     for (int slot = 0; slot < coop::players::kMaxPeers; ++slot) {
         Channel& ch = channels_[slot];
@@ -380,6 +467,31 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
             gainL = g * volL;
             gainR = g * volR;
         }
+        // The radio path: a frame sent over a radio, heard on this player's own, wherever the speaker stands. It
+        // takes over only where it is louder than the speaker's plain voice, so someone beside you still sounds
+        // like themselves.
+        bool viaRadio = false;
+        float noiseAmp = 0.0f, voiceCut = 1.0f;
+        if (ch.radio.load(std::memory_order_relaxed)) {
+            const uint8_t rb = ch.radioByte.load(std::memory_order_relaxed);
+            bool cross = false;
+            if (RadioAudible(rb, &cross)) {
+                if (cross) {
+                    lostComms = true;
+                } else {
+                    const float rg = radioGain_.load(std::memory_order_relaxed);
+                    if (rg > (gainL > gainR ? gainL : gainR)) {
+                        viaRadio = true;
+                        gainL = gainR = rg;
+                        const uint8_t mine = radioStatic_.load(std::memory_order_relaxed);
+                        const uint8_t st = coop::net::RadioStaticOf(rb) > mine ? coop::net::RadioStaticOf(rb) : mine;
+                        static const float kNoise[4] = {0.012f, 0.06f, 0.14f, 0.28f};
+                        noiseAmp = kNoise[st];
+                        voiceCut = 1.0f - 0.2f * static_cast<float>(st);
+                    }
+                }
+            }
+        }
         const float vol = master * ch.volume.load(std::memory_order_relaxed);
         gainL *= vol;
         gainR *= vol;
@@ -387,14 +499,56 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
         const uint32_t take =
             avail < frameCount ? static_cast<uint32_t>(avail) : frameCount;
         for (uint32_t i = 0; i < take; ++i) {
-            const float s =
+            float s =
                 static_cast<float>(ch.ring[(read + i) % Channel::kRingSamples]) / 32768.0f;
+            if (viaRadio) {
+                // A small speaker: 400 Hz high-pass, 2.8 kHz low-pass twice, overdriven, with battery hiss.
+                const float hp = 0.9502f * (ch.fHp + s - ch.fHpIn);
+                ch.fHpIn = s;
+                ch.fHp = hp;
+                ch.fLp1 += 0.307f * (hp - ch.fLp1);
+                ch.fLp2 += 0.307f * (ch.fLp1 - ch.fLp2);
+                float d = ch.fLp2 * 3.0f;
+                d = d / (1.0f + std::fabs(d)) * 1.3f * voiceCut;
+                radioNoise_ ^= radioNoise_ << 13; radioNoise_ ^= radioNoise_ >> 17; radioNoise_ ^= radioNoise_ << 5;
+                s = d + noiseAmp * (static_cast<float>(radioNoise_ & 0xFFFF) / 32768.0f - 1.0f);
+            }
             out[2 * i + 0] += s * gainL;
             out[2 * i + 1] += s * gainR;
         }
         ch.ringRead.store(read + take, std::memory_order_release);
         // (take < frameCount leaves silence for the tail -- the underrun
         // re-prime triggers on the next callback when avail hits 0.)
+    }
+
+    // The radio's own sounds: the one-shots, and the lost-comms static looped while a burst on this channel comes
+    // from another dimension.
+    for (int c = 0; c < kRadioClipCount; ++c) {
+        const std::vector<int16_t>& clip = radioClips_[c];
+        if (clip.empty()) continue;
+        int64_t pos = radioClipPos_[c].load(std::memory_order_acquire);
+        const int64_t loaded = pos;
+        float g = master;
+        if (c == kRadioLost) {
+            if (!lostComms) { radioClipPos_[c].store(-1, std::memory_order_relaxed); continue; }
+            if (pos < 0) pos = 0;
+            g *= 0.5f * radioGain_.load(std::memory_order_relaxed);
+        } else {
+            if (pos < 0) continue;
+            g *= radioClipGain_[c].load(std::memory_order_relaxed);
+        }
+        for (uint32_t i = 0; i < frameCount; ++i) {
+            if (pos >= static_cast<int64_t>(clip.size())) {
+                if (c != kRadioLost) { pos = -1; break; }
+                pos = 0;
+            }
+            const float s = static_cast<float>(clip[static_cast<size_t>(pos++)]) / 32768.0f * g;
+            out[2 * i + 0] += s;
+            out[2 * i + 1] += s;
+        }
+        // A one-shot the game thread re-armed during this block keeps its restart.
+        int64_t expect = loaded;
+        radioClipPos_[c].compare_exchange_strong(expect, pos, std::memory_order_release, std::memory_order_relaxed);
     }
 
     // Soft clip.

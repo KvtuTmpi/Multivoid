@@ -162,6 +162,17 @@ bool Read(State& out) {
     return true;
 }
 
+bool HasItemNamed(const State& s, const wchar_t* itemName) {
+    if (!g_off.ok || !s.ui || !itemName || !R::IsLive(s.ui)) return false;
+    for (int i = 0; i < s.slots; ++i) {
+        void* const slot = SlotAt(s.ui, i);
+        if (!slot) continue;
+        const R::FName& item = *reinterpret_cast<const R::FName*>(static_cast<uint8_t*>(slot) + g_off.slotItemName);
+        if (item.ComparisonIndex != 0 && R::NameEquals(item, itemName)) return true;
+    }
+    return false;
+}
+
 std::wstring SlotTexture(const State& s, int i) {
     if (!g_off.ok || !s.ui || i < 0 || i >= s.slots || !R::IsLive(s.ui)) return std::wstring();
     void* const slot = SlotAt(s.ui, i);

@@ -65,6 +65,7 @@ public:
     float MicLevelDb() const { return levelDb_.load(std::memory_order_relaxed); }
     void  SetMuted(bool m) { muted_.store(m, std::memory_order_relaxed); }
     bool  Muted() const { return muted_.load(std::memory_order_relaxed); }
+    void  SetRadioTx(bool on) { radioTx_.store(on, std::memory_order_relaxed); }
 
     // Live-tunable from the voice panel (atomics; the callback reads per frame).
     void SetGainDb(float db) { gainDb_.store(db, std::memory_order_relaxed); }
@@ -109,6 +110,7 @@ private:
     std::atomic<bool>  transmitting_{false};
     std::atomic<bool>  whispering_{false};
     std::atomic<bool>  muted_{false};
+    std::atomic<bool>  radioTx_{false};   // the hand-held radio is keyed: transmit, flagged kVoiceFlagRadio
     std::atomic<float> levelDb_{-127.0f};
     std::atomic<float> gainDb_{0.0f};
     std::atomic<float> thresholdDb_{-50.0f};

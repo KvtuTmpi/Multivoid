@@ -1797,9 +1797,21 @@ static_assert(sizeof(DeskCursorPosePacket) == 28, "DeskCursorPosePacket must be 
 inline constexpr int kVoiceMaxOpusBytes = 200;  // encoder hard cap (48 kbps VOIP ~ 120 B typical)
 inline constexpr uint8_t kVoiceFlagWhisper = 0x01;
 inline constexpr uint8_t kVoiceFlagStop    = 0x02;
+// Sent over a hand-held radio (Kam 12-10). The frame is still the speaker's one stream: a listener in earshot hears
+// it as plain proximity voice, and a listener whose own radio is on and on the same channel hears it map-wide,
+// radio-filtered. `radio` then carries the channel (bits 0-2, 1..5), the sender's battery static (bits 3-4, 0 = clean
+// .. 3 = nearly dead) and the sender's dimension (bits 5-7); 0 on any other frame.
+inline constexpr uint8_t kVoiceFlagRadio   = 0x04;
+inline constexpr int kRadioChannels = 5;
+inline constexpr uint8_t RadioByte(uint8_t channel, uint8_t staticLvl, uint8_t dim) {
+    return static_cast<uint8_t>((channel & 7) | ((staticLvl & 3) << 3) | ((dim & 7) << 5));
+}
+inline constexpr uint8_t RadioChannelOf(uint8_t b) { return b & 7; }
+inline constexpr uint8_t RadioStaticOf(uint8_t b) { return (b >> 3) & 3; }
+inline constexpr uint8_t RadioDimOf(uint8_t b) { return (b >> 5) & 7; }
 struct VoiceFramePayload {
     uint8_t  flags;     // kVoiceFlag*
-    uint8_t  _pad;
+    uint8_t  radio;     // RadioByte() on a kVoiceFlagRadio frame, else 0
     uint16_t opusLen;   // 0 for the stop marker
     uint32_t seq;       // per-sender voice seq (NOT the header seq)
     uint8_t  opus[kVoiceMaxOpusBytes];

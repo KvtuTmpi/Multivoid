@@ -162,6 +162,8 @@ set(VOTVCOOP_SOURCES
     src/coop/items/coingun_collect.cpp
     src/coop/items/point_sack_intent.cpp
     src/coop/items/order_sync.cpp
+    src/coop/items/radio_item.cpp
+    src/coop/items/radio_walkie.cpp
     src/coop/items/order_queue_sync.cpp
     src/coop/world/firefly_sync.cpp
     src/coop/world/spawn_authority.cpp

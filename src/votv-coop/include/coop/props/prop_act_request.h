@@ -35,6 +35,9 @@ void OnReply(const coop::net::PropActReplyPayload& p);
 // The destroy seam asks, before its keyed-interactable gate: is `actor` the target of the replay running now? Sets the
 // latch's destroyed flag on a match.
 bool NoteSeamDestroy(void* actor);
+// Is a granted USE (food, MRE, pills, soap) being replayed on this thread right now? What the verb births inside it
+// (an opened MRE's contents) is this player's own making, which the drop-intent lane then carries to the host.
+bool UseReplayInFlight();
 
 namespace internal {   // pure: prop_act_selftest drives it
 enum class ReplyAction : uint8_t { Stale, Refused, BadReason, Granted };

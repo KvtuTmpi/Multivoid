@@ -679,6 +679,10 @@ void OnReply(const coop::net::PropActReplyPayload& p) {
     }
 }
 
+bool UseReplayInFlight() {
+    return g_latch.target != nullptr && (g_rec.row == kFood || g_rec.row == kMre || g_rec.row == kPills || g_rec.row == kSoap);
+}
+
 bool NoteSeamDestroy(void* actor) {
     if (!g_latch.target || actor != g_latch.target) return false;
     g_latch.destroyed = true;

@@ -6,6 +6,7 @@
 #include "coop/net/session.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
+#include "coop/player/skin_registry.h"   // PakDirs: the radio clips sit beside the skins
 #include "coop/voice/voice_capture.h"
 #include "coop/voice/voice_playback.h"
 
@@ -61,6 +62,10 @@ struct WireState {
     bool known = false;
 };
 WireState g_peerState[coop::net::kMaxPeers];
+
+// The radio item layer's last word, and the key edge for the local click.
+RadioLocal g_radio;
+bool g_radioTxWas = false;
 
 // Our last-broadcast state (edge detector).
 bool g_sentMuted = false;
@@ -127,6 +132,7 @@ void StartDevices() {
     pc.jitterThreshold = static_cast<int>(CFG::ResolveInt(coop::config_registry::rows::voice_jitter_threshold));
     pc.prebufferFrames = static_cast<int>(CFG::ResolveInt(coop::config_registry::rows::voice_prebuffer_frames));
 
+    g_playback.LoadRadioClips(coop::skins::PakDirs());
     g_playbackOk = g_playback.Start(pc);
     g_captureOk = g_capture.Start(cc);
     UE_LOGI("voice_chat: devices (capture=%s playback=%s loopback=%d tone=%d)",
@@ -260,6 +266,18 @@ void Tick() {
         g_muteKeyWasDown = down;
     }
 
+    // The radio: key the mic, tune the receiver, and click on this player's own key edges.
+    {
+        const bool live = g_radio.have && g_radio.on;
+        const bool tx = live && g_radio.tx && !g_capture.Muted();
+        g_capture.SetRadioTx(tx);
+        g_playback.SetRadioListen(live, g_radio.channel, g_radio.dim, g_radio.hearGain, g_radio.staticLvl);
+        if (tx != g_radioTxWas)
+            g_playback.PlayRadioClip(tx ? coop::voice::Playback::kRadioPress : coop::voice::Playback::kRadioRelease,
+                                     0.7f);
+        g_radioTxWas = tx;
+    }
+
     // Tone mode synthesizes on the game thread.
     g_capture.TickTone();
 
@@ -271,6 +289,13 @@ void Tick() {
     while (g_capture.PopFrame(ef)) {
         coop::net::VoiceFramePayload f{};
         f.flags = ef.flags;
+        // A frame the capture thread keyed just as the radio went off or dead goes out as plain voice.
+        if ((f.flags & coop::net::kVoiceFlagRadio) != 0) {
+            if (g_radio.have && g_radio.on)
+                f.radio = coop::net::RadioByte(g_radio.channel, g_radio.staticLvl, g_radio.dim);
+            else
+                f.flags &= static_cast<uint8_t>(~coop::net::kVoiceFlagRadio);
+        }
         f.opusLen = ef.len;
         f.seq = g_sendSeq++;
         if (ef.len) std::memcpy(f.opus, ef.opus, ef.len);
@@ -374,7 +399,14 @@ void OnDisconnectSlot(int slot) {
     g_peerState[slot] = WireState{};
 }
 
+void SetRadioLocal(const RadioLocal& r) { g_radio = r; }
+void PlayRadioLowBeep() { g_playback.PlayRadioClip(coop::voice::Playback::kRadioLowBeep, 0.6f); }
+void PlayRadioClick() { g_playback.PlayRadioClip(coop::voice::Playback::kRadioRelease, 0.5f); }
+
 void OnDisconnect() {
+    g_radio = RadioLocal{};
+    g_radioTxWas = false;
+    g_capture.SetRadioTx(false);
     g_capture.Stop();
     g_playback.Stop();
     // A session's volumes end with it (Stop returns early when playback never ran, so it cannot be the place).

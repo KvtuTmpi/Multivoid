@@ -4,6 +4,7 @@
 
 #include "coop/comms/chat_feed.h"
 #include "coop/dev/object_overlay.h"
+#include "coop/items/radio_walkie.h"
 #include "coop/dev/ragdoll_bone_overlay.h"
 #include "coop/player/nameplate.h"
 #include "coop/text/utf8_codec.h"
@@ -290,7 +291,8 @@ bool IsActive() {
            coop::chat_feed::RevealActive() ||
            coop::dev::object_overlay::IsEnabled() ||
            coop::dev::ragdoll_bone_overlay::IsEnabled() ||
-           coop::voice_chat::Enabled();  // the local mic indicator works before a join too
+           coop::voice_chat::Enabled() ||  // the local mic indicator works before a join too
+           coop::radio_walkie::GetHud().show;
 }
 
 // The local voice indicator: a compact bottom-left icon (talking, whispering, muted,
@@ -349,12 +351,32 @@ void DrawRagdollBones() {
     }
 }
 
+// The walkie readout, bottom left above the voice icon: channel, power, battery, and TX or mic lock.
+void DrawWalkie() {
+    const coop::radio_walkie::Hud h = coop::radio_walkie::GetHud();
+    if (!h.show) return;
+    char txt[64];
+    if (!h.on) std::snprintf(txt, sizeof txt, "RADIO  CH %d  OFF", h.channel);
+    else if (h.percent == 0) std::snprintf(txt, sizeof txt, "RADIO  CH %d  DEAD", h.channel);
+    else std::snprintf(txt, sizeof txt, "RADIO  CH %d  %d%%%s%s%s", h.channel, h.percent, h.ground ? "  (near)" : "",
+                       h.lock ? "  LOCK" : "", h.tx ? "  TX" : "");
+    const ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* font = ImGui::GetFont();
+    const ImU32 col = !h.on || h.percent == 0 ? IM_COL32(160, 160, 160, 220)
+                      : h.tx                  ? IM_COL32(255, 90, 80, 240)
+                      : h.low                 ? IM_COL32(255, 190, 80, 240)
+                                              : IM_COL32(140, 230, 140, 235);
+    TextOutlined(dl, font, S(15.f), ImVec2(S(170.f), io.DisplaySize.y - S(62.f)), col, IM_COL32(0, 0, 0, 200), txt);
+}
+
 void Render() {
     DrawObjectOverlay();   // first: debug labels sit UNDER the player nameplates
     DrawRagdollBones();    // skeleton lines under the nameplates too
     DrawNameplates();
     ui::chat_view::Draw();  // the feed + the T-activated history reveal (ui/chat_view.h)
     DrawLocalVoiceIcon();
+    DrawWalkie();
 }
 
 }  // namespace ui::hud
