@@ -681,6 +681,17 @@ void OnReply(const coop::net::ContainerActReplyPayload& p) {
     }
 }
 
+bool Unsettled(void* bagWidget) {
+    if (!bagWidget) return false;
+    for (const Pending& open : g_puts)
+        if (open.kind == PutKind::Drag && open.source.Raw() == bagWidget && open.source.Alive()) return true;
+    for (const ParkedPut& parked : g_parkedPuts)
+        if (parked.p.source.Raw() == bagWidget && parked.p.source.Alive()) return true;
+    for (const Take& t : g_takes)
+        if (t.copy.Raw() == bagWidget && t.copy.Alive()) return true;
+    return false;
+}
+
 void OnDisconnect() {
     g_puts.clear();
     g_parkedPuts.clear();

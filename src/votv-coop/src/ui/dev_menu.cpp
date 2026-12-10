@@ -13,6 +13,7 @@
 #include "coop/player/nameplate.h"
 #include "coop/player/nick_color.h"
 #include "coop/player/hero_voice.h"
+#include "coop/items/classic_inventory.h"
 #include "coop/config/config.h"
 #include "ui/fonts.h"
 #include "ui/overlay_backend.h"  // Kind() -- the "Graphics API" line
@@ -118,6 +119,17 @@ void RenderHeroVoicePref() {
     }
     ImGui::TextDisabled("%s", l10n::T("Hurt, death and jump shouts of hero skins. Local preference\n"
                                       "(voice.hero_enabled, voice.hero_volume)."));
+}
+
+// The classic inventory list: a plain list drawn over the game's grid inventory screen. A LOCAL
+// preference (ui.classic_inventory, default off); the list itself is ui/classic_inventory.
+void RenderClassicInventoryPref() {
+    bool on = coop::classic_inventory::Enabled();
+    if (ImGui::Checkbox(l10n::Label(l10n::T("Classic inventory list"), "classic_inventory_list"), &on))
+        coop::config::SetValue(::coop::config_registry::rows::ui_classic_inventory, on ? "1" : "0");
+    ImGui::TextDisabled("%s", l10n::T("Show the inventory as a plain list over the game's grid.\n"
+                                      "Click an item to move it to or from an open container.\n"
+                                      "Local preference (ui.classic_inventory)."));
 }
 
 // The local player's plate-visibility preference. SYNCED (a live NameplateChange plus the
@@ -306,6 +318,7 @@ const std::vector<Cat>& Tree() {
             { L10N_MARK("Nameplate"), { { &RenderNameplatePref, false } }, false },
             { L10N_MARK("Chat"),      { { &RenderChatPref, false } }, false },
             { L10N_MARK("Hero voices"), { { &RenderHeroVoicePref, false } }, false },
+            { L10N_MARK("Inventory"), { { &RenderClassicInventoryPref, false } }, false },
             { L10N_MARK("Interface"), { { &RenderFontPref, false } }, false },
         }, false },
         { L10N_MARK("Report a bug"), {

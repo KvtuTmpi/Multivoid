@@ -81,6 +81,7 @@ ALLOWLIST = [
     "src/ui/cheat_player_picker.cpp",
     "src/ui/cheat_world_pane.cpp",
     "src/ui/chat_input.cpp",
+    "src/ui/classic_inventory.cpp",
     "src/ui/config_review_panel.cpp",
     "src/ui/console.cpp",
     "src/ui/dev_menu.cpp",

@@ -219,6 +219,8 @@ CFG_FLAG(ui_netstats, "ui.netstats", "ui", false, nullptr,
     "Show the network statistics overlay.")
 CFG_FLAG(ui_chat_peer_actions, "ui.chat.peer_actions", "ui", true, nullptr,
     "Show peer action lines (joins, pickups, device use) in the chat feed.")
+CFG_FLAG(ui_classic_inventory, "ui.classic_inventory", "ui", false, nullptr,
+    "Show the inventory as a plain list over the game's grid screen.")
 CFG_STRING(ui_language, "ui.language", "ui", "auto", "VOTVCOOP_UI_LANGUAGE", false,
     "The language of the mod's own interface: auto follows the Windows display language, or name "
     "a locale such as zh_CN. A language without a catalogue shows English. Takes effect at the "

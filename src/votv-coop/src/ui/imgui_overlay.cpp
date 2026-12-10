@@ -27,6 +27,7 @@
 #include "ui/console.h"
 #include "ui/hud.h"
 #include "ui/net_stats_panel.h"
+#include "ui/classic_inventory.h"
 #include "ui/chat_input.h"
 #include "ui/atlas_watch.h"
 #include "ui/overlay_diag.h"
@@ -99,6 +100,13 @@ inline bool ConfigReviewOpen()  { return ui::config_review_panel::IsOpen(); }
 // VOTV's native pause menu is up (a render-thread-safe atomic in multiplayer_menu); the passive HUD
 // and the chat never draw over it.
 inline bool PauseMenuOpen() { return coop::multiplayer_menu::IsPauseMenuOpen(); }
+// The classic inventory list: drawn over the game's own inventory screen, a pointer-only surface.
+// In the render gate only, never in AnyOpen or CaptureActive: the keys that close the game's
+// screen must keep reaching the game.
+inline bool ClassicShown() {
+    return g_imguiReady.load(std::memory_order_acquire) && ui::classic_inventory::IsShown() &&
+           !PauseMenuOpen();
+}
 inline bool AnyOpen()     { return MenuOpen() || ScoreOpen() || BrowserOpen() || PickerOpen() ||
                                    LoadingOpen() || ConsoleOpen() || ChatOpen() || VoiceOpen() ||
                                    EndReasonOpen() || BootWarningOpen() || GameBuildOpen() || ConfigReviewOpen(); }
@@ -212,6 +220,8 @@ void RenderFrameGuarded(const overlay_backend::FrameTarget& t) {
         // The network-stats overlay (F1 > Network > Stats, off by default): passive, suppressed
         // under the pause menu, independent of hud::IsActive() (a solo host sees it too).
         if (ui::net_stats_panel::Enabled() && !PauseMenuOpen()) ui::net_stats_panel::Render();
+        // The classic inventory list, under every surface below.
+        if (ClassicShown()) ui::classic_inventory::Render();
 
         if (MenuOpen())    ui::dev_menu::Render();
         if (ScoreOpen())   ui::scoreboard::Render();
@@ -278,6 +288,7 @@ void RenderFrameGuarded(const overlay_backend::FrameTarget& t) {
         // chat open at the fault every gated hotkey would stay dead. Close the field and publish
         // keys-live, the frame's normal end state.
         ui::chat_input::Close();
+        ui::classic_inventory::DisableAfterFault();  // the same re-fault guard
         ui::input_focus::SetOverlayCapturingText(false);
         coop::input::input_owner::PublishOverlayOwnsText(false);
     }
@@ -322,7 +333,7 @@ void OverlayFrame(const overlay_backend::FrameTarget& t) {
     // fading (it must keep drawing for its 0.4 s fade after the loading panel drops). The curtain
     // is in the render gate only, not AnyOpen, which also gates input and the cursor.
     if (g_imguiReady.load(std::memory_order_acquire) &&
-        (AnyOpen() || ui::hud::IsActive() || coop::join_curtain::IsActive())) {
+        (AnyOpen() || ui::hud::IsActive() || coop::join_curtain::IsActive() || ClassicShown())) {
         overlay_backend::EnsureTarget(t);  // recreate the render target after a resize
         RenderFrameGuarded(t);
     }
@@ -358,6 +369,7 @@ bool HandleWindowMessage(void* hwndRaw, unsigned msg, uintptr_t wParam, intptr_t
     // Losing focus drops the scoreboard: a background window never receives the tilde WM_KEYUP, so
     // a hold-to-peek would stick open. Falls through to the game.
     if (msg == WM_KILLFOCUS) g_scoreboard.store(false, std::memory_order_relaxed);
+    if (msg == WM_KILLFOCUS) ui::classic_inventory::DropMouse();
     // F1 toggles the menu; the key is consumed. State, not the ShowCursor counter, drives the
     // cursor: VOTV shows the OS cursor during play, and the SetCursorPos no-op lets it track.
     if (msg == WM_KEYDOWN && wParam == VK_F1 && imguiUp &&
@@ -427,7 +439,19 @@ bool HandleWindowMessage(void* hwndRaw, unsigned msg, uintptr_t wParam, intptr_t
         if (CaptureActive() || release)
             ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
 
+        // The classic inventory list takes the mouse buttons and the wheel inside its own
+        // rectangle and nothing else: no cursor swap, no recentre no-op, every key to the game.
+        if (!CaptureActive() && (ClassicShown() || ui::classic_inventory::MouseHeld())) {
+            const int route = ui::classic_inventory::RouteMouse(hwnd, msg, lParam, ClassicShown());
+            if (route != 0) ImGui_ImplWin32_WndProcHandler(hwnd, msg, wParam, lParam);
+            if (route == 2) {
+                result = 0;
+                return true;
+            }
+        }
+
         if (CaptureActive()) {
+            ui::classic_inventory::DropMouse();  // a capturing surface owns the buttons now
             // Force-hide the OS cursor over the client area (ImGui draws its own): SetCursor(NULL)
             // wins regardless of UE4's ShowCursor count, and TRUE halts further WM_SETCURSOR
             // processing.

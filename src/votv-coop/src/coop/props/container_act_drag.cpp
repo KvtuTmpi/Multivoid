@@ -65,13 +65,34 @@ bool ReadHashes(void* inventory, std::vector<II::Item>& recs, std::vector<uint64
     return true;
 }
 
+// The caller's storage for addItemAdvanced's success_volume, or null when the frame carries none. The screen keeps
+// that flag in its event graph's frame, which lives as long as the screen, and a cancelled call writes nothing: left
+// alone, the flag still says what the last call that ran said.
+uint8_t* SuccessOut(const sg::Call& c) {
+    static R::ParamOffset sOk{L"success_volume"};
+    const int32_t off = sOk.Of(c.function);
+    return off >= 0 ? sg::OutParamPtr(c, off) : nullptr;
+}
+
+// Cancel a drop so that the screen reads it as one that did not fit.
+sg::Verdict Refuse(const sg::Call& c) {
+    if (uint8_t* const ok = SuccessOut(c)) *ok = 0;
+    return sg::Verdict::Cancel;
+}
+
 // The screen's drop of an item widget's entry on the canvas of a shared inventory. Everything else that files an entry in
 // an inventory (a world prop absorbed by a container, the vacuum, the loot a container spawns) is not a player's drop and
 // runs natively, as does any inventory that is not shared.
 sg::Verdict PreAddAdvanced(const sg::Call& c) {
     if (InReplay()) return sg::Verdict::Run;
     coop::net::Session* const s = LinkedSession();
-    if (!s || s->role() == coop::net::Role::Host) return sg::Verdict::Run;
+    if (!s) return sg::Verdict::Run;
+    if (s->role() == coop::net::Role::Host) {
+        // The host's own drop beside a client's hold, judged as the hold-and-run seat judges it. A drop that is not
+        // the screen's, or whose success flag cannot be cleared, is left to run.
+        if (!c.object || c.callerObject != cv::Screen() || !SuccessOut(c)) return sg::Verdict::Run;
+        return HostPre(ci::OwnerOf(c.object)) == sg::Verdict::Run ? sg::Verdict::Run : Refuse(c);
+    }
     void* const inv = c.object;
     void* const screen = cv::Screen();
     if (!inv || !screen || c.callerObject != screen) return sg::Verdict::Run;
@@ -81,7 +102,7 @@ sg::Verdict PreAddAdvanced(const sg::Call& c) {
         return sg::Verdict::Run;
     case Target::NotReady:
         ShowNotReady();
-        return sg::Verdict::Cancel;
+        return Refuse(c);
     case Target::Shared:
         break;
     }
@@ -101,11 +122,11 @@ sg::Verdict PreAddAdvanced(const sg::Call& c) {
     cv::WidgetEntry held;
     if (!source || !cv::ReadWidget(source, held) || (held.owner != inv && held.owner != cv::PlayerComponent())) {
         ShowBadReason();
-        return sg::Verdict::Cancel;
+        return Refuse(c);
     }
     // An entry dropped back on the canvas it lies on is a move within the inventory, which the host does not carry: the
     // widget stays where it was.
-    if (held.owner == inv) return sg::Verdict::Cancel;
+    if (held.owner == inv) return Refuse(c);
     if (c.locals[setOff] != 0) {
         float position[2] = {};
         float rotation = 0.f;
@@ -115,7 +136,8 @@ sg::Verdict PreAddAdvanced(const sg::Call& c) {
         entry.posY = position[1];
         entry.rotation = rotation;
     }
-    return AskPutRecord(PutKind::Drag, eid, inv, entry, source);
+    AskPutRecord(PutKind::Drag, eid, inv, entry, source);   // cancels whatever came of it
+    return Refuse(c);
 }
 
 void NotReplayed(const Pending& p, const char* why) {
@@ -145,7 +167,9 @@ void ReplayDrag(const Pending& p) {
     }
     void* const source = p.source.Get();
     cv::WidgetEntry held;
-    if (!source || !cv::ReadWidget(source, held) || held.owner != cv::PlayerComponent()) {
+    // A widget taken out of the bag (an earlier grant, a take given back) stays alive with its owner and entry until
+    // the collector runs: the bag's own array says whether the entry is still there.
+    if (!source || !cv::ReadWidget(source, held) || held.owner != cv::PlayerComponent() || !cv::StillStored(source)) {
         NotReplayed(p, "the item left the bag");
         return;
     }

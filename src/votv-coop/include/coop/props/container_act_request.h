@@ -39,6 +39,10 @@ void OnReply(const coop::net::ContainerActReplyPayload& p);
 // True while a granted act's replay runs on this peer; the verb watch reads it. Game thread.
 bool InReplay();
 
+// Whether the bag's item widget `bagWidget` is an entry the host has not settled: the source of a drag put that is
+// asked or parked, or the copy of a take that waits for its answer. Game thread.
+bool Unsettled(void* bagWidget);
+
 namespace internal {   // pure: the selftest drives it
 enum class ReplyAction : uint8_t { Stale, Refused, BadReason, Granted };
 

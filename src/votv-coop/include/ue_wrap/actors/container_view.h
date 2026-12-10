@@ -68,8 +68,41 @@ bool ReadWidget(void* widget, WidgetEntry& out);
 // amount, wherever it lies), or one of the mass selection's; null when there is none. `CopyOf` with no component to exclude.
 void* SourceOf(const ue_wrap::inventory_item::Item& item);
 
+// Whether `widget`'s entry is still the one its owner component stores at the widget's index (the same class, name,
+// tag, keys and amount). A widget taken out of its inventory stays alive, with its owner, entry and index, until the
+// collector runs, and its index may be another entry's by then.
+bool StillStored(void* widget);
+
 // Take the copy back out of the bag: the widget's own removeItem (which blanks its entry in its owner and removes
-// the widget) and, when the screen is dragging it, the screen's dropDragged. False when removeItem does not resolve.
+// the widget) and, when the screen is dragging it, the screen's dropDragged. False, and nothing done, when the
+// widget's entry is no longer stored (StillStored) or removeItem does not resolve.
 bool Discard(void* copy);
+
+// ---- The screen driven without the mouse (the classic list, coop/items/classic_inventory). ----
+
+// Whether the screen is open (its inventoryActive), with or without a container beside the bag.
+bool IsOpen();
+
+// Whether the screen holds a drag (currentlyDragging), a mass selection or a box selection.
+bool IsDragging();
+
+// The item widget the open screen shows for entry `index` of `inventory`: the one its display canvas holds at that
+// index (itemsAttached), when it is live, owned by `inventory` and carries that index. Null otherwise.
+void* WidgetAt(void* inventory, int32_t index);
+
+// The size of the canvas the open container is shown on (its canvasSize). False when it does not resolve.
+bool ViewedCanvasSize(float& width, float& height);
+
+// DropOnViewed with the pointer taken out of it: for the one call the screen's slot and arm hovers, its
+// right-button flag and its cursor speed are cleared, so the drop goes to the container's canvas and nowhere else,
+// and itemCursorOffset is set so the entry lands at (x, y) on that canvas. False, and nothing done, when a field or a
+// verb does not resolve or the screen already holds a drag.
+bool PutOnViewed(void* bagItem, float x, float y);
+
+// Take the whole entry of a container's item widget into the bag as a mouse press on it does (the screen's own
+// beginDrag, with its right-button and stack-split flags held clear), then end the drag where the copy lies
+// (dropDragged). False when a field or a verb does not resolve, the screen already holds a drag, or no drag began
+// (no room in the bag, or the take was refused); the container's own entry is the caller's to read.
+bool TakeFromViewed(void* containerItem);
 
 }  // namespace ue_wrap::container_view
