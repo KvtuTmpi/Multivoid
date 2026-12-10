@@ -119,13 +119,17 @@ uint32_t Hash(const std::wstring& k) {
 
 void LiveMachines(std::vector<void*>& out) {
     out.clear();
-    void* cls = ue_wrap::object_index::ClassByName(L"prop_vending_C");
     void* world = ue_wrap::world_identity::CurrentWorld();
-    if (!cls || !world) return;
+    if (!world) return;
     std::vector<void*> found;
-    ue_wrap::object_index::ForEachInstance(cls, [](void* ctx, void* obj, int32_t) {
-        if (obj) static_cast<std::vector<void*>*>(ctx)->push_back(obj);
-    }, &found);
+    // The index lists exact classes only, and the soda machine is a subclass that inherits every body.
+    for (const wchar_t* name : {L"prop_vending_C", L"prop_vending_soda_C"}) {
+        void* cls = ue_wrap::object_index::ClassByName(name);
+        if (!cls) continue;
+        ue_wrap::object_index::ForEachInstance(cls, [](void* ctx, void* obj, int32_t) {
+            if (obj) static_cast<std::vector<void*>*>(ctx)->push_back(obj);
+        }, &found);
+    }
     for (void* obj : found)
         if (R::IsLive(obj) && !R::NameStartsWith(R::NameOf(obj), L"Default__") && ue_wrap::world_identity::WorldOf(obj) == world &&
             !KeyOf(obj).empty())
