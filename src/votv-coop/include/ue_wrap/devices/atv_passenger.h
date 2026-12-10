@@ -35,6 +35,14 @@ bool SeatRider(void* rider, void* atv, int seat, bool local);
 // Move an already seated `rider` to seat `seat` (the host moved it to another seat). False as SeatRider.
 bool MoveRider(void* rider, void* atv, int seat);
 
+// A remote driver's puppet on the ATV's own driver place: attached to the volume the game's sit puts its driver at.
+// Its collision is left as it is, as the game leaves its own driver's. False, with nothing left half-done, when that
+// volume does not resolve or the attach did not dispatch. ReleaseRider takes it off. Game thread.
+bool SeatDriver(void* rider, void* atv);
+
+// Put a puppet SeatDriver seated back on that place after something moved it in the world. Game thread.
+bool HoldDriver(void* rider);
+
 // Take `rider` off the rig: detached, then put at `placeAt` (a capsule centre; its own yaw kept) when one is given, then
 // collision on, and for a local player its movement mode back to Walking. The place comes before the collision, so the
 // move cannot be refused for the body overlapping what it is put beside. Called for a rider whose ATV may be gone.

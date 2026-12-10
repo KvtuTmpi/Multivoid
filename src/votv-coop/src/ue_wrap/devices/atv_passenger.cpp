@@ -99,15 +99,30 @@ bool SetRelativeLocation(void* actor, const FVector& rel) {
     return Call(actor, f);
 }
 
-// K2_AttachToComponent to `atv`'s root body: the location snapped to it, the rider's own facing and scale kept.
-bool AttachToRoot(void* rider, void* atv) {
-    void* root = E::RootComponentOf(atv);
+int32_t g_driverPlaceOff = -2;   // ATV_C::playerHit: -2 not looked up yet, -1 not found
+
+// The volume the game's own sit places its driver at, or null.
+void* DriverPlace(void* atv) {
+    if (g_driverPlaceOff == -2) {
+        g_driverPlaceOff = R::FindPropertyOffset(R::ClassOf(atv), L"playerHit");
+        if (g_driverPlaceOff < 0) {
+            g_driverPlaceOff = -1;
+            UE_LOGW("atv_passenger: the ATV's playerHit did not resolve -- a remote driver's puppet follows the pose stream");
+        }
+    }
+    if (g_driverPlaceOff < 0) return nullptr;
+    void* place = *reinterpret_cast<void* const*>(reinterpret_cast<const char*>(atv) + g_driverPlaceOff);
+    return place && R::IsLive(place) ? place : nullptr;
+}
+
+// K2_AttachToComponent to `parent`: the location snapped to it, the rider's own facing and scale kept.
+bool AttachTo(void* rider, void* parent) {
     void* fn = ActorFn(&g_attachFn, L"K2_AttachToComponent");
-    if (!root || !fn) return false;
+    if (!parent || !fn) return false;
     ParamFrame f(fn);
     if (!f.valid()) return false;
     R::FName none{};
-    f.Set<void*>(L"Parent", root);
+    f.Set<void*>(L"Parent", parent);
     f.SetRaw(L"SocketName", &none, sizeof(none));
     f.Set<uint8_t>(L"LocationRule", uint8_t{2});   // EAttachmentRule::SnapToTarget
     f.Set<uint8_t>(L"RotationRule", uint8_t{1});   // KeepWorld: the rider keeps its own facing
@@ -142,7 +157,7 @@ bool SeatRider(void* rider, void* atv, int seat, bool local) {
     // Collision off first, so the attach's own snap cannot shove the rig; a local player's movement stops with it.
     E::SetActorEnableCollision(rider, false);
     if (local) SetMovementMode(rider, kMoveNone);
-    if (!AttachToRoot(rider, atv) || !SetRelativeLocation(rider, kSeatOffsets[seat])) {
+    if (!AttachTo(rider, E::RootComponentOf(atv)) || !SetRelativeLocation(rider, kSeatOffsets[seat])) {
         E::DetachActorFromParent(rider);
         E::SetActorEnableCollision(rider, true);
         if (local) SetMovementMode(rider, kMoveWalking);
@@ -154,6 +169,22 @@ bool SeatRider(void* rider, void* atv, int seat, bool local) {
 bool MoveRider(void* rider, void* atv, int seat) {
     if (!rider || !atv || !R::IsLive(rider) || !R::IsLive(atv) || seat < 0 || seat >= kSeats) return false;
     return SetRelativeLocation(rider, kSeatOffsets[seat]);
+}
+
+bool SeatDriver(void* rider, void* atv) {
+    if (!rider || !atv || !R::IsLive(rider) || !R::IsLive(atv)) return false;
+    void* place = DriverPlace(atv);
+    if (!place) return false;
+    // Collision stays on: a driving peer must stay hittable, as the game's own driver is.
+    if (!AttachTo(rider, place) || !SetRelativeLocation(rider, FVector{})) {
+        E::DetachActorFromParent(rider);
+        return false;
+    }
+    return true;
+}
+
+bool HoldDriver(void* rider) {
+    return rider && R::IsLive(rider) && SetRelativeLocation(rider, FVector{});
 }
 
 bool ReleaseRider(void* rider, bool local, const FVector* placeAt) {

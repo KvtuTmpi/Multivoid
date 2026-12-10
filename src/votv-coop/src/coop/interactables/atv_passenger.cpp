@@ -51,6 +51,7 @@ constexpr uint64_t kUseDebounceMs = 450;   // the use key's press and release ar
 constexpr uint64_t kJumpGraceMs = 400;     // the key that boarded is not the key that leaves
 constexpr uint64_t kMismatchMs = 1500;     // the table seats this player and its own body does not, this long: it leaves
 constexpr size_t kMaxPending = 16;
+constexpr int kDriverSeat = kSeats;        // a puppet's seat value for the game's own driver seat
 
 // This machine's own body. One seat at a time: the player is a passenger of at most one ATV.
 struct Local {
@@ -489,6 +490,28 @@ void TickPuppets() {
                 UE_LOGI("atv_passenger: slot %u's puppet sits at seat %d of '%ls' on this machine's copy", static_cast<unsigned>(who),
                         i, kv.first.c_str());
             }
+            // The driver's puppet is held on the game's own driver place too: the pose stream's smoothing window
+            // would draw it trailing behind the rig at speed.
+            const uint8_t drv = e.occupantSlot;
+            if (drv == kFree || drv == me || drv >= coop::players::kMaxPeers || want[drv]) continue;
+            coop::RemotePlayer* drp = reg.Puppet(drv);
+            if (!drp || !drp->valid() || drp->IsRagdollDisplayed() || !R::IsLive(drp->GetActor())) continue;
+            void* dactor = drp->GetActor();
+            PuppetSeat& dps = g_pup[drv];
+            if (dps.seated && dps.key == kv.first && dps.seat == kDriverSeat && dps.actor == dactor && AP::IsRiderOf(dactor, e.actor)) {
+                AP::HoldDriver(dactor);
+                want[drv] = true;
+                continue;
+            }
+            if (!AP::SeatDriver(dactor, e.actor)) continue;
+            drp->SetSeated(true);
+            dps.seated = true;
+            dps.key = kv.first;
+            dps.seat = kDriverSeat;
+            dps.actor = dactor;
+            want[drv] = true;
+            UE_LOGI("atv_passenger: slot %u's puppet sits at the driver's place of '%ls' on this machine's copy",
+                    static_cast<unsigned>(drv), kv.first.c_str());
         }
     }
     for (uint8_t slot = 0; slot < coop::players::kMaxPeers; ++slot) {
@@ -496,7 +519,9 @@ void TickPuppets() {
         if (!ps.seated || want[slot]) continue;
         coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(slot);
         if (rp && rp->valid() && rp->GetActor() == ps.actor) {
-            AP::ReleaseRider(ps.actor, false);
+            // A ragdolled puppet already hangs from its flop body: a detach now would strand it.
+            if (rp->IsRagdollDisplayed()) E::SetActorEnableCollision(ps.actor, true);
+            else AP::ReleaseRider(ps.actor, false);
             rp->SetSeated(false);
         }
         UE_LOGI("atv_passenger: slot %u's puppet leaves seat %d of '%ls' -- it follows the pose stream again",
