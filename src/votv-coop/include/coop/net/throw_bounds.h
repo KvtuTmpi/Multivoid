@@ -87,6 +87,13 @@ inline constexpr uint32_t kThrowSilenceMs = 114;
 // fitted to the row stream; a resting prop hangs nowhere, so its silence is left to the pass's generic rule. A body the
 // engine has settled reads well under it; a prop in flight reads hundreds of cm/s.
 inline constexpr float    kThrowRestCmS = 10.f;
+// kThrowSilenceMs was measured with no jitter or loss, so a real link widens it by the slot's round trip, floor
+// 250 ms. `rttMs` is Session::rttMsForSlot; -1 (no sample yet) gives the floor.
+inline constexpr uint32_t kThrowSilenceFloorMs = 250;
+inline uint32_t ThrowSilenceMs(int rttMs) {
+    const uint32_t t = kThrowSilenceMs + static_cast<uint32_t>(rttMs > 0 ? rttMs : 0);
+    return t < kThrowSilenceFloorMs ? kThrowSilenceFloorMs : t;
+}
 // Design values, counts rather than measurements. 8: the throws one player can have in flight before a grant, at the
 // fastest throw rate. 4: the elected flights one client syncs at once.
 inline constexpr int      kMaxPendingThrows = 8;

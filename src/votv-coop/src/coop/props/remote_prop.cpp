@@ -138,6 +138,11 @@ void Tick(coop::net::Session& session) {
                 // The pose is the new lerp target; AdvanceLerp moves the actor toward it each tick.
                 BeginLerpToPose(drive, ue_wrap::FVector{pose.x, pose.y, pose.z},
                                 ue_wrap::FRotator{pose.pitch, pose.yaw, pose.roll}, nowMs);
+                // A drive started this tick stamps a later clock read, so the gap is guarded against wrap.
+                const uint64_t gapMs = nowMs > drive.lastApplyMs ? nowMs - drive.lastApplyMs : 0;
+                if (!drive.isTrashMirror && gapMs > 500)
+                    UE_LOGI("remote_prop: slot %d held prop kept frozen through a %llu ms pose gap (no implicit release)",
+                            slot, static_cast<unsigned long long>(gapMs));
                 drive.lastApplyMs = nowMs;
                 coop::dev::swinger_drill::NotePropPose(slot, pose, drive.actor, drive.mesh);
                 // The first 3 and every 60th target per slot.
@@ -158,10 +163,13 @@ void Tick(coop::net::Session& session) {
         // The interpolation advances every tick, pose or no pose: a smooth follow between sends,
         // and a stream gap freezes at the last target.
         AdvanceLerp(drive, nowMs);
-        // The stream-stop release, for a held item that is not a trash mirror: 500 ms of silence is a release.
+        // The stream-stop release, for a held item that is not a trash mirror: 3 s of silence is a release.
+        // A holder's save or load hitch stalls the stream for over half a second, so a shorter bound dropped
+        // the item out of their hands; it stays frozen at the last pose until then.
         // A trash mirror freezes through a gap and releases only on the reliable edge (a throw, a
         // ToPile convert, a disconnect), so a hitch mid-walk no longer drops the carried pile.
-        if (drive.actor && !drive.isTrashMirror && (nowMs - drive.lastApplyMs) > 500) {
+        constexpr uint64_t kStreamStopMs = 3000;
+        if (drive.actor && !drive.isTrashMirror && (nowMs - drive.lastApplyMs) > kStreamStopMs) {
             UE_LOGI("remote_prop: slot %d implicit release (%llu ms since last PropPose)",
                     slot, static_cast<unsigned long long>(nowMs - drive.lastApplyMs));
             void* liveA = drive.LiveActor();

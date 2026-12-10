@@ -397,8 +397,14 @@ static void Tick(coop::net::Session& s) {
             // syncer on its pulse (CUnoccupiedVehicleSync.cpp:171-260); a claim's row keeps the pass's 5 s rule.
             const float v2 = d.admitVel.X * d.admitVel.X + d.admitVel.Y * d.admitVel.Y + d.admitVel.Z * d.admitVel.Z;
             const float rest = coop::net::throw_bounds::kThrowRestCmS;
+            // The bound follows the thrower's link, so internet jitter is not read as a thrower gone.
+            const int rttMs = s.rttMsForSlot(d.syncer);
+            const uint32_t silenceMs = coop::net::throw_bounds::ThrowSilenceMs(rttMs);
             if (d.elected && d.admittedEver && v2 > rest * rest &&
-                now - d.admitMs >= coop::net::throw_bounds::kThrowSilenceMs) {
+                now - d.admitMs >= silenceMs) {
+                UE_LOGI("[PROP-DRIVE] HOST eid=%u thrower slot %u silent %llu ms, past the link-scaled bound %u ms (rtt %d ms)",
+                        d.eid, static_cast<unsigned>(d.syncer), static_cast<unsigned long long>(now - d.admitMs),
+                        static_cast<unsigned>(silenceMs), rttMs);
                 coop::prop_syncer_host::EndClientRow(d, coop::prop_syncer_host::Ending::Silence);
                 continue;
             }
