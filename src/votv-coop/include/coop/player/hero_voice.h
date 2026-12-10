@@ -11,6 +11,7 @@ namespace coop::hero_voice {
 
 void SubscribeRows();                                     // boot, once
 void FeedLocalPose(const coop::net::PoseSnapshot& pose);  // game thread: the own body and the listener
+void NoteLocalTeleport();                                // any thread: this player was just placed by a teleport
 void Tick();                                              // game thread: warms clips, plays recorded cues
 
 bool  Enabled();               // any thread

@@ -62,8 +62,10 @@ constexpr int64_t kPoseGapMs = 2000;         // a body silent this long starts o
 constexpr int64_t kSessionGapMs = 5000;      // no Tick this long: the session ended
 // The arrival sound: a body that moves this far between two poses a moment apart was teleported,
 // and when it lands beside another player the sound plays where it landed.
-constexpr float   kTeleportJumpCm = 1000.0f;
+constexpr float   kTeleportJumpCm = 250.0f;
+constexpr float   kTeleportSpeedCmS = 6000.0f; // faster than anything that moves by itself
 constexpr int64_t kTeleportGapMs = 500;      // poses further apart than this are a stall, not a jump
+constexpr int64_t kTeleportSettleMs = 150;   // an own teleport waits for the pose that shows where it landed
 constexpr float   kTeleportNearCm = 500.0f;  // "beside": a teleport to a player lands a metre behind them
 constexpr int64_t kTeleportCooldownMs = 1500;
 constexpr int     kTeleportOwner = 0x100;    // its own voice per body, so it never cuts a spoken line
@@ -448,7 +450,10 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated, int64_t unp
     if (b.seeded && now - b.lastFeedMs > kPoseGapMs) b = Body{};  // a leave, a rebuilt puppet, a long stall
     if (b.seeded && now - b.lastFeedMs < kTeleportGapMs) {
         const float jx = pose.x - b.x, jy = pose.y - b.y, jz = pose.z - b.z;
-        if (jx * jx + jy * jy + jz * jz > kTeleportJumpCm * kTeleportJumpCm) b.teleported = true;
+        const float j2 = jx * jx + jy * jy + jz * jz;
+        const float dtS = static_cast<float>(now - b.lastFeedMs > 1 ? now - b.lastFeedMs : 1) / 1000.0f;
+        const float reach = kTeleportSpeedCmS * dtS;
+        if (j2 > kTeleportJumpCm * kTeleportJumpCm && j2 > reach * reach) b.teleported = true;
     }
     b.lastFeedMs = now;
     const bool air = (pose.stateBits & coop::net::kStateBitInAir) != 0;
@@ -583,6 +588,7 @@ void Play(int idx, Kind kind) {
 
 // teleport.wav in a pak folder: one clip for every player, looked for once per session.
 std::unique_ptr<std::vector<int16_t>> g_teleportClip;
+std::atomic<int64_t> g_localTeleportAt{0};  // an own teleport was applied at this time; 0 none
 bool g_teleportTried = false;
 void LoadTeleportClip() {
     g_teleportTried = true;
@@ -679,6 +685,8 @@ void FeedLocalPose(const coop::net::PoseSnapshot& pose) {
     Feed(g_body[kLocalIdx], pose, false, kUnprovenLocalMs);
 }
 
+void NoteLocalTeleport() { g_localTeleportAt.store(NowMs(), std::memory_order_relaxed); }
+
 void Tick() {
     UE_ASSERT_GAME_THREAD("hero_voice::Tick");
     const int64_t now = NowMs();
@@ -715,6 +723,13 @@ void Tick() {
     }
     for (int i = 0; i <= kLocalIdx; ++i) {
         Body& b = g_body[i];
+        if (i == kLocalIdx) {
+            const int64_t at = g_localTeleportAt.load(std::memory_order_relaxed);
+            if (at != 0 && now - at >= kTeleportSettleMs) {
+                g_localTeleportAt.store(0, std::memory_order_relaxed);
+                b.teleported = true;
+            }
+        }
         if (b.teleported) {
             b.teleported = false;
             if (on) PlayTeleport(i, now);

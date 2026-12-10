@@ -3,6 +3,7 @@
 
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
+#include "coop/player/hero_voice.h"
 #include "coop/player/players_registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
@@ -112,6 +113,7 @@ bool ApplyLocally(const ApplyArgs& args) {
     UE_LOGI("teleport_client: applied (local=%p path=%s loc=(%.0f,%.0f,%.0f) rot=(p=%.1f y=%.1f r=%.1f))",
             local, fn ? (moved ? "teleportWObackrooms" : "fallback") : "fallback-noFn",
             args.locX, args.locY, args.locZ, args.rotPitch, args.rotYaw, args.rotRoll);
+    coop::hero_voice::NoteLocalTeleport();
     return moved;
 }
 
