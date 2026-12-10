@@ -11,6 +11,7 @@
 #include "coop/player/skin_registry.h"
 #include "coop/session/player_handshake.h"
 
+#include "ue_wrap/actors/vitals.h"
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
 
@@ -53,7 +54,8 @@ constexpr float   kJumpRiseMaxCm = 150.0f;   // more than a jump: a lift, a laun
 constexpr float   kJumpSpeedMaxCmS = 1200.0f;
 constexpr int64_t kJumpWindowMs = 200;
 constexpr int64_t kFullSuspectMs = 3000;     // a jump to 255 may be a missed vitals read
-constexpr int64_t kUnprovenMs = 30000;       // a first-pose 255 may be the value sent before the save resolves
+constexpr int64_t kUnprovenMs = 10000;       // a first-pose 255 may be the value sent before the save resolves
+constexpr int64_t kUnprovenLocalMs = 3000;   // the own body is fed only after a real read: a short settle
 constexpr int64_t kAliveProofMs = 1500;      // health above zero this long ends a death
 constexpr int64_t kPoseGapMs = 2000;         // a body silent this long starts over
 constexpr int64_t kSessionGapMs = 5000;      // no Tick this long: the session ended
@@ -438,7 +440,7 @@ std::string g_lastSkin[coop::players::kMaxPeers + 1];
 bool    g_installed = false;
 int64_t g_lastTickMs = 0;
 
-void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated) {
+void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated, int64_t unprovenMs) {
     if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z)) return;
     const int64_t now = NowMs();
     if (b.seeded && now - b.lastFeedMs > kPoseGapMs) b = Body{};  // a leave, a rebuilt puppet, a long stall
@@ -465,7 +467,7 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated) {
     b.health = h;
     // A sender packs 255 until its save resolves, so the first drop from a first-pose 255 is the
     // real value arriving, not a hit.
-    const bool placeholder = was == 255 && b.unproven && now - b.seededAt < kUnprovenMs;
+    const bool placeholder = was == 255 && b.unproven && now - b.seededAt < unprovenMs;
     if (h == 0) {
         b.aliveAt = 0;
         if (was != 0) {
@@ -516,7 +518,7 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated) {
 void OnPuppetPose(uint8_t slot, const coop::net::PoseSnapshot& pose) {
     if (slot >= coop::players::kMaxPeers) return;
     coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(slot);
-    Feed(g_body[slot], pose, rp && rp->IsSeated());
+    Feed(g_body[slot], pose, rp && rp->IsSeated(), kUnprovenMs);
 }
 
 const std::string& SkinOf(int idx) {
@@ -663,7 +665,16 @@ void FeedLocalPose(const coop::net::PoseSnapshot& pose) {
     g_ly.store(pose.y, std::memory_order_relaxed);
     g_lz.store(pose.z, std::memory_order_relaxed);
     g_lyaw.store(pose.yaw, std::memory_order_relaxed);
-    Feed(g_body[kLocalIdx], pose, false);
+    // The pose packs 255 while the vitals do not read; seeding from that would mute the first real hit.
+    float hp = 0.f;
+    if (!ue_wrap::vitals::Read(ue_wrap::vitals::Field::Health, &hp)) return;
+    static bool sSaid = false;
+    if (!sSaid) {
+        sSaid = true;
+        UE_LOGI("hero_voice: own body fed after a real vitals read (h=%u)",
+                static_cast<unsigned>(pose.healthFrac));
+    }
+    Feed(g_body[kLocalIdx], pose, false, kUnprovenLocalMs);
 }
 
 void Tick() {
