@@ -166,6 +166,12 @@ bool SeatRider(void* rider, void* atv, int seat, bool local) {
     return true;
 }
 
+bool DropRider(void* rider, int seat, float dropCm) {
+    if (!rider || !R::IsLive(rider) || seat < 0 || seat >= kSeats) return false;
+    const FVector at{kSeatOffsets[seat].X, kSeatOffsets[seat].Y, kSeatOffsets[seat].Z - dropCm};
+    return SetRelativeLocation(rider, at);
+}
+
 bool MoveRider(void* rider, void* atv, int seat) {
     if (!rider || !atv || !R::IsLive(rider) || !R::IsLive(atv) || seat < 0 || seat >= kSeats) return false;
     return SetRelativeLocation(rider, kSeatOffsets[seat]);

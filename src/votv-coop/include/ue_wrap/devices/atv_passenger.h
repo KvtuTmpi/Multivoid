@@ -34,6 +34,8 @@ bool SeatRider(void* rider, void* atv, int seat, bool local);
 
 // Move an already seated `rider` to seat `seat` (the host moved it to another seat). False as SeatRider.
 bool MoveRider(void* rider, void* atv, int seat);
+// Place a seated puppet at its seat lowered by `dropCm`: the riding pose lifts the drawn body above the actor.
+bool DropRider(void* rider, int seat, float dropCm);
 
 // A remote driver's puppet on the ATV's own driver place: attached to the volume the game's sit puts its driver at.
 // Its collision is left as it is, as the game leaves its own driver's. False, with nothing left half-done, when that
