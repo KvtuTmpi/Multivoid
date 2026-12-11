@@ -5,7 +5,12 @@
 
 #include "ue_wrap/core/reflection.h"
 
+#include "ue_wrap/core/game_thread.h"     // IsDefinitelyOffGameThread (the off-thread census)
+#include "ue_wrap/core/hot_path_guard.h"  // CallerRva / CurrentThreadId
+#include "ue_wrap/core/log.h"
+
 #include <atomic>
+#include <intrin.h>  // _ReturnAddress
 
 namespace ue_wrap::reflection {
 
@@ -94,6 +99,18 @@ bool CallFunction(void* object, void* function, void* params) {
     using ProcessEventFn = void(__fastcall*)(void* self, void* function, void* params);
     const auto processEvent = reinterpret_cast<ProcessEventFn>(ProcessEventAddr());
     if (!processEvent || !object || !function) return false;
+    // Off-thread census (12-11): a ProcessEvent our code issues from any thread but the game's races
+    // the engine (PhysX's simulate among it) with no lock. Every lane is meant to post to the game
+    // thread; a dispatch that did not is said, with its caller, the first few times, and then still
+    // runs as before. Log only: never a break, since a dev drill's own thread is not a crash.
+    if (ue_wrap::game_thread::IsDefinitelyOffGameThread()) {
+        static std::atomic<int> s_offThreadCalls{0};
+        if (s_offThreadCalls.fetch_add(1, std::memory_order_relaxed) < 16)
+            UE_LOGW("reflection::CallFunction: dispatch OFF the game thread (thread %lu, fn %p, object %p, caller "
+                    "rva 0x%llx) -- an engine call racing the game thread",
+                    ue_wrap::hot_path::CurrentThreadId(), function, object,
+                    ue_wrap::hot_path::CallerRva(_ReturnAddress()));
+    }
     g_coopCalls.fetch_add(1, std::memory_order_relaxed);
     if (g_callCensusOn.load(std::memory_order_relaxed)) NoteCoopCall(function);
     CallFrame frame{object, function, false};

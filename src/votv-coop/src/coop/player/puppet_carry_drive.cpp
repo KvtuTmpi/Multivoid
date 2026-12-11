@@ -137,6 +137,15 @@ void Tick(coop::net::Session& s) {
         // settle can COMMIT the ToPile. Only a clump gone with NO pending settle is a genuine loss: release
         // the hold there so the eid is re-grabbable, or g_heldBy strands it un-grabbable.
         if (!R::IsLiveByIndex(it->clump, it->clumpIdx)) {
+            // The puppet's physics handle still names the dead clump unless something let go (12-11):
+            // let go here, handle only (the trash hold below is a separate question). The release
+            // compares the puppet's grabbing_actor with the pointer and never reads the clump.
+            if (!it->flying) {
+                coop::RemotePlayer* holder = coop::players::Registry::Get().Puppet(it->slot);
+                if (holder && holder->valid() && E::ReleaseMainPlayerGrabIfHolding(holder->GetActor(), it->clump))
+                    UE_LOGI("[PUPPET-DRIVE] eid=%u slot=%u -- the puppet's handle still held the gone clump -> released",
+                            it->eid, it->slot);
+            }
             // This row's clump is gone; the ENTITY may not be. A broom or a hand that took the pile
             // a throw landed as, in the very tick its land committed, re-opens E's carry on a new
             // clump (the latch reads open again, so guard 1 passes): a release here would retire a

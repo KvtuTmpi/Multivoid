@@ -20,6 +20,7 @@
 #include "coop/props/join_membership_sweep.h" // HasLoadTailQuiesced (steady-state vs load-tail gate for the defer)
 #include "coop/creatures/kerfur_entity.h"     // ForgetKerfurPropMirror (mirror-teardown choke-point)
 #include "coop/player/players_registry.h"     // players::Registry::Get().Local() (TryApplyDestroy)
+#include "coop/player/remote_player.h"         // ReleaseAnyHandOn: a puppet's handle
 #include "coop/props/prop_echo_suppress.h"    // MarkIncomingDestroy
 #include "coop/props/prop_element_tracker.h"
 #include "coop/props/prop_key_index.h"  // the key branch
@@ -139,6 +140,9 @@ void DestroyResolvedLocalActor_(void* actor, const std::wstring& keyW,
     // If this peer's local player is grabbing the doomed actor, tear the grab down cleanly first
     // (a no-op when not grabbed).
     ue_wrap::engine::ReleaseMainPlayerGrabIfHolding(localPlayer, actor);
+    // And any puppet's handle (12-11): a host-side puppet's physics handle holding a body that is
+    // destroyed under it keeps its joint to a torn-down body until the blueprint's delegate runs.
+    ReleaseAnyHandOn(actor);
     // Mark before the engine call, so our destroy observer sees it and skips the broadcast (an
     // echo).
     coop::prop_echo_suppress::MarkIncomingDestroy(actor);
@@ -339,7 +343,21 @@ void ConsumeLocalActor(void* actor) {
     // the root keeps it alive, a live orphan. The same release the authoritative destroy path
     // does; a no-op on an unpinned game native.
     coop::trash_mirror::Unpin(actor);
+    ReleaseAnyHandOn(actor);
     R::CallFunction(actor, g_destroyActorFn, nullptr);
+}
+
+void ReleaseAnyHandOn(void* actor) {
+    UE_ASSERT_GAME_THREAD("remote_prop::ReleaseAnyHandOn");
+    if (!actor) return;
+    auto& reg = coop::players::Registry::Get();
+    if (void* local = reg.Local()) ue_wrap::engine::ReleaseMainPlayerGrabIfHolding(local, actor);
+    for (uint8_t slot = 1; slot < coop::players::kMaxPeers; ++slot) {
+        coop::RemotePlayer* rp = reg.Puppet(slot);
+        if (rp && rp->valid() && ue_wrap::engine::ReleaseMainPlayerGrabIfHolding(rp->GetActor(), actor))
+            UE_LOGI("remote_prop::ReleaseAnyHandOn: slot %u's puppet let go of %p before its destroy",
+                    static_cast<unsigned>(slot), actor);
+    }
 }
 
 // The echo-suppressed retire of the old rendering after a convert rebind (declared in
@@ -349,6 +367,7 @@ void DestroyEchoSuppressed(void* actor) {
     if (!actor) return;
     ClearAnyDriveFor(actor);
     if (ResolveDestroyFn()) {
+        ReleaseAnyHandOn(actor);
         coop::prop_echo_suppress::MarkIncomingDestroy(actor);
         R::CallFunction(actor, g_destroyActorFn, nullptr);
     } else {

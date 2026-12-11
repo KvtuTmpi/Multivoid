@@ -15,6 +15,7 @@
 #include "ue_wrap/engine/engine.h"
 
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/hot_path_guard.h"  // UE_ASSERT_GAME_THREAD (DestroyActor)
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/world/world_singleton.h"
@@ -195,7 +196,11 @@ PawnInertResult MakePawnInert(void* deferredPawn) {
 }
 
 bool DestroyActor(void* actor) {
-    if (!actor || !ResolvePawnFns()) return false;
+    UE_ASSERT_GAME_THREAD("engine::DestroyActor (K2_DestroyActor)");
+    // A second destroy of an actor already pending kill (or unreachable) is refused here (12-11):
+    // the engine's own DestroyActor would return early, but the ProcessEvent into a dying actor is
+    // ours to skip. Callers pass a pointer they validated this slice, so the object read is mapped.
+    if (!actor || !R::IsLive(actor) || !ResolvePawnFns()) return false;
     ParamFrame f(g_destroyActorFn);  // K2_DestroyActor: no params
     return Call(actor, f);
 }

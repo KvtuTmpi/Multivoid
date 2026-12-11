@@ -366,6 +366,14 @@ if (MSVC)
     # name by grepping the linker map -- no IDA needed. The .map lands in
     # build/ (gitignored); link-time cost is trivial.
     target_link_options(votv-coop PRIVATE /MAP)
+    # Release PDB (12-11): a host crash inside PhysX with no symbolized main.dll
+    # frame could not rule the mod in or out. /Zi + /DEBUG write main.pdb next to
+    # main.dll and an RSDS record into it so dumps symbolize with line info.
+    # /DEBUG turns /OPT:REF and /OPT:ICF OFF by default, so they are restated:
+    # the code layout stays what a plain Release link produced. /MP implies /FS.
+    target_compile_options(votv-coop PRIVATE $<$<CONFIG:Release>:/Zi>)
+    target_link_options(votv-coop PRIVATE 
+        $<$<CONFIG:Release>:/DEBUG:FULL> $<$<CONFIG:Release>:/OPT:REF> $<$<CONFIG:Release>:/OPT:ICF>)
 
     # MinHook must match the mod's static CRT or the link fails.
     set_property(TARGET minhook PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")

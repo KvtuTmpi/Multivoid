@@ -170,6 +170,12 @@ DestroyApply DestroyJudged(const coop::net::PropDestroyPayload& payload, int sen
 // implementation. Game thread only; a no-op for null.
 void ClearAnyDriveFor(void* actor);
 
+// Every hand that holds `actor` through a physics handle lets go of it: the local player's and each
+// puppet's (a host-side puppet carries a clump on its own handle). Called right before a destroy, so
+// no handle keeps a joint to a body that is being torn down. Compares the hands' grabbing_actor slots
+// with the pointer only, so `actor` itself is never read. Game thread; a no-op for null.
+void ReleaseAnyHandOn(void* actor);
+
 // The hold a slot's drive of `actor` belongs to ends here, closed, and its drive clears with no
 // physics touch: something took the prop out of the holder's hand (a drive slot's insert), so a pose
 // of that hold still in flight must not pull it back. Game thread; a no-op when nothing drives it.

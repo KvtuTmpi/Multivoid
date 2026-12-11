@@ -182,6 +182,10 @@ void Retire(coop::element::ElementId eid, bool authoritative) {
         // being destroyed.
         coop::remote_prop::ClearAnyDriveFor(actor);
         coop::trash_clump_pose_stream::ClearDriveForEid(eid);
+        // And every hand's physics handle (12-11): a clump in the local hand or a puppet's is let go
+        // before its destroy, as the keyed destroy path does, so no handle keeps a joint to a body
+        // being torn down. A no-op when nobody holds it.
+        coop::remote_prop::ReleaseAnyHandOn(actor);
         // Ours to destroy always; the client's own save-loaded pile only on the host's word.
         destroyed = DestroyIfOurs(actor);
         if (!destroyed && authoritative) {
