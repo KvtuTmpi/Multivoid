@@ -23,6 +23,10 @@
 // kept in the same week file. The edges (Kam 12-11 "this level of thought"): the swing is perfect_cell's attack watch
 // (shared) and its client request op (kCellOpHit's shape, kVegOpHit); the shove is perfect_cell's HitPlayer punch
 // (player_hit::Deliver for a client's body), with no damage. Story priority: hero_voice::SetStory, every tick.
+// The substitute (Kam 12-11, Piccolo + Krillin on his 2nd visit): this whole visit reused -- its phases, flight, sounds,
+// radar, box (thrown from Krillin's hand), meets and line player -- with a second copy beside the first; their pak is
+// pk_event's (buu_event's Kakarot rip/build pipeline); the cue is majin_buu's StoryEvent (its own event id), the lines
+// chatter.tsv's PK_* rows, once per save through majin_buu's story_once, heard map-wide with the wait's kYellWorldCm.
 
 #include "coop/world/vegeta_drop.h"
 
@@ -48,6 +52,7 @@
 #include "coop/world/explosion_sync.h"
 #include "coop/world/perfect_cell.h"
 #include "coop/world/majin_buu.h"
+#include "coop/world/story_once.h"
 
 #include "ue_wrap/actors/container_inventory.h"
 #include "ue_wrap/actors/notebook.h"
@@ -118,6 +123,25 @@ const ClipDef kClipDefs[kClips] = {
     {L"ScouterLoop", 2.4f, true},    {L"Hand", 2.0f, false},
 };
 
+// ---- the substitute (Kam 12-11): Piccolo + Krillin do his second visit of a save (the pk pak, mounted at
+// /Game/Mods/VOTVCoop/pk/, pk_event's build: the same 14 clip names per character) ----
+// The copies' kinds: 0 Vegeta, 1 Piccolo, 2 Krillin (a visit shows Vegeta alone, or Piccolo with Krillin beside him).
+enum Kind : uint8_t { kKindVegeta = 0, kKindPiccolo, kKindKrillin, kKinds };
+constexpr const wchar_t* kKindMesh[kKinds] = {kMeshPath, L"/Game/Mods/VOTVCoop/pk/SK_Piccolo.SK_Piccolo",
+                                              L"/Game/Mods/VOTVCoop/pk/SK_Krillin.SK_Krillin"};
+constexpr const wchar_t* kKindAnimDir[kKinds] = {kAnimDir, L"/Game/Mods/VOTVCoop/pk/", L"/Game/Mods/VOTVCoop/pk/"};
+constexpr const wchar_t* kKindAnimPrefix[kKinds] = {L"A_Vegeta_", L"A_Piccolo_", L"A_Krillin_"};
+// Piccolo's and Krillin's lengths from pk_event/out/ue_anims.json (30 fps), in kClipDefs' order (Vegeta's: kClipDefs).
+constexpr float kPkClipSec[2][kClips] = {
+    {1.667f, 2.0f, 1.3f, 1.3f, 0.533f, 1.967f, 0.5f, 4.333f, 1.667f, 3.333f, 1.167f, 2.667f, 3.167f, 1.333f},
+    {2.667f, 1.933f, 1.3f, 1.3f, 1.0f, 1.933f, 0.5f, 3.667f, 1.933f, 3.067f, 1.167f, 0.433f, 2.667f, 2.0f},
+};
+constexpr float kKindHeightCm[kKinds] = {187.4f, 231.4f, 128.3f};   // native cm (Vegeta's kHeightCm; pk: turban in)
+constexpr float kKindChestCm[kKinds] = {140.f, 170.f, 95.f};        // a line's place over the feet (kChestAboveFeet)
+constexpr float kPkSideCm = 160.f;        // Krillin stands this far to Piccolo's right (his own frame), flying too
+constexpr float kPkBackCm = 40.f;         // ...and this far behind
+static_assert(kClips <= 16, "the PK cue packs two clip ids in one byte");
+
 // ---- the places (UE cm; map_snapshots/actors_all_1117) ----
 // The drone bay: droneSellBox_5 (droneSellLocation_C) at (-2200, -695, 6250), the drone's orders land on it (orderLoc
 // 500 cm over it), beside garage_2. The live actor is looked up at the start, and the spot follows it.
@@ -128,6 +152,8 @@ constexpr float kLandOffX = 350.f, kLandOffY = 0.f;    // he lands 3.5 m east of
 constexpr float kChestAboveFeet = 140.f;               // his line's place (a 1.64 m body)
 constexpr float kYawOffset = -90.f;                    // Cell's pipeline: the actor turns -90 so his forward is its yaw
 constexpr float kHeightCm = 187.4f;                    // native cm, scale 1.0
+static_assert(kKindHeightCm[kKindVegeta] == kHeightCm && kKindChestCm[kKindVegeta] == kChestAboveFeet,
+              "Vegeta's row of the kinds' tables is his own");
 
 // ---- the timeline ----
 // He comes from 300 m out so the base radar (70000 uu reach) tracks him in for a while before he lands, and leaves the
@@ -491,6 +517,83 @@ const char* const kSceneIds[] = {"VEG_FIRST",  "VEG_DROP", "VEG_WAIT", "VEG_ARRI
                                  "CELL_SECRET", "CELL_SECRET_REPLY"};
 static_assert(sizeof(kSceneIds) / sizeof(kSceneIds[0]) == N::kVegSceneLast + 1u, "a scene id per kVegScene*");
 
+// ---- the substitute's scenes (Kam 12-11, chatter.tsv's PK_*; hero_chatter_v2 "pk" Fish scenes) ----
+// Inside this file a PK scene is kScPkBase + N::kPkScene* (so one Step / PlayLine serves both visits); the wire carries
+// N::kPkScene* in the StoryEvent cue. Built-in lines (the subtitle and the speaker when this peer's chatter.tsv has no
+// row) by role: PICCOLO at his copy, KRILLIN at his, GOKU / JACK / MIKU / LINK at that player's body.
+constexpr uint8_t kScPkBase = 0x40;
+bool IsPkScene(uint8_t s) { return s >= kScPkBase && s <= kScPkBase + N::kPkSceneLast; }
+constexpr uint8_t PkSc(uint8_t pkScene) { return static_cast<uint8_t>(kScPkBase + pkScene); }
+const char* const kPkSceneIds[] = {"PK_ARRIVE",    "PK_MEET_JACK",    "PK_MEET_MIKU",   "PK_MEET_LINK",
+                                   "PK_MEET_ANY",  "PK_SUB_GOKU_D10", "PK_SUB_DELIVERY"};
+static_assert(sizeof(kPkSceneIds) / sizeof(kPkSceneIds[0]) == N::kPkSceneLast + 1u, "a scene id per kPkScene*");
+// coop::story_once keys (Kam 12-11 "first time only"): each PK scene is said once per save.
+const char* const kPkOnceKeys[] = {"pk_arrive",   "pk_meet_jack", "pk_meet_miku",   "pk_meet_link",
+                                   "pk_meet_any", "pk_goku",      "pk_delivery"};
+static_assert(sizeof(kPkOnceKeys) / sizeof(kPkOnceKeys[0]) == N::kPkSceneLast + 1u, "a once key per kPkScene*");
+const ScriptLine kPkArrive[] = {
+    {false, "Hellooo? Delivery! We've got your food out here!", "KRILLIN"},
+    {false, "Supplies are here. Come and get them.", "PICCOLO"},
+    {false, "Guys? Anybody? It's getting cold! ...Well, the food is.", "KRILLIN"},
+};
+const ScriptLine kPkMeetJack[] = {
+    {false, "Well, well. You're definitely not Vegeta. Short guy, and... the big green guy. Cute.", "JACK"},
+    {false, "Hey! I'm not short, I'm... compact! And who even are you?", "KRILLIN"},
+    {false, "It doesn't matter. Go get Goku. The box is for him.", "PICCOLO"},
+};
+const ScriptLine kPkMeetMiku[] = {
+    {false, "Oh! You're not Vegeta! Hi hi! Are you his friends?", "MIKU"},
+    {false, "Uh, sort of? Friends is a strong word with Vegeta. Hi!", "KRILLIN"},
+    {false, "Could you go find Goku for us? This delivery is for him.", "PICCOLO"},
+};
+const ScriptLine kPkMeetLink[] = {
+    {false, "Hm?!", "LINK"},
+    {false, "Uh... hi? You're not Vegeta. Do you, uh... talk?", "KRILLIN"},
+    {false, "Hm.", "LINK"},
+    {false, "He doesn't need to. Go get Goku, kid. Quickly.", "PICCOLO"},
+};
+const ScriptLine kPkMeetAny[] = {
+    {false, "Oh, hey! You're not Vegeta... and you're definitely not Goku.", "KRILLIN"},
+    {false, "Go find Goku for us. Tell him his supplies are here.", "PICCOLO"},
+};
+const ScriptLine kPkGoku[] = {
+    {false, "Krillin! Piccolo! What are you guys doing all the way out here?", "GOKU"},
+    {false, "Delivery service! Vegeta was supposed to bring this, but, uh... he bailed.", "KRILLIN"},
+    {false, "He said he had more important things to do. Training, probably. Or sulking.", "PICCOLO"},
+    {false, "Ha! Yeah, that sounds like Vegeta. Thanks for covering for him!", "GOKU"},
+    {false, "So, Goku... is this really where you're training? It's kinda creepy out here.", "KRILLIN"},
+    {false, "It's great! Quiet, lots of space, and the food's not bad!", "GOKU"},
+    {false, "Of course that's the first thing he mentions.", "PICCOLO"},
+    {false, "Wait, did you check what's in it first?! Goku, some of this stuff is glowing!", "KRILLIN"},
+    {false, "Well... I mean, it's not Chi-Chi's cooking. But it's food!", "GOKU"},
+    {false, "Don't get too comfortable, Goku. The Cell Games are coming. Cell won't wait for anyone.", "PICCOLO"},
+    {false, "I know. I'll be ready. Don't worry, Piccolo.", "GOKU"},
+    {false, "Easy for you to say. I'm just here to drop off boxes and not die.", "KRILLIN"},
+    {false, "Hmph. You're stronger than you think, Krillin. Don't sell yourself short.", "PICCOLO"},
+    {false, "Whoa... Piccolo, was that a compliment? Goku, did you hear that?!", "KRILLIN"},
+    {false, "Ha! Piccolo's gotten way nicer, huh?", "GOKU"},
+    {false, "Don't push it.", "PICCOLO"},
+    {false, "Hey, Goku... have you felt anything weird out here? Like, strange power levels or something?", "KRILLIN"},
+    {false, "Hmm, kinda! There's some odd stuff in the woods at night. But nothing I can't handle!", "GOKU"},
+    {false, "Be careful anyway. Not everything strange is something you can punch.", "PICCOLO"},
+    {false, "Hehe, you sound just like Kami.", "GOKU"},
+    {false, "...I suppose I do.", "PICCOLO"},
+    {false, "The box is by the door. Eat something. Come on, Krillin.", "PICCOLO"},
+    {false, "Thanks, guys! Tell Vegeta he still owes me a fight!", "GOKU"},
+    {false, "Sure thing, See ya later Goku!", "KRILLIN"},
+};
+const ScriptLine kPkDelivery[] = {
+    {false, "Uh, hi! Special delivery! Heh... yeah, we're not Vegeta.", "KRILLIN"},
+    {false, "Vegeta didn't show. Someone had to make sure you got your supplies.", "PICCOLO"},
+    {false, "He said something about 'a prince doesn't deliver groceries.' Then he flew off to train. Classic.", "KRILLIN"},
+    {false, "His pride won't feed you. Here, take the box. Everything you need should be in there.", "PICCOLO"},
+    {false, "Psst, don't tell Vegeta we were nicer about it. He'll get jealous.", "KRILLIN"},
+    {false, "Stay safe out here. If anything strange shows up... call for us. Come on, Krillin.", "PICCOLO"},
+};
+constexpr int kPkArriveLines = static_cast<int>(sizeof(kPkArrive) / sizeof(kPkArrive[0]));
+constexpr int kPkGokuBoxLine = 2;       // Krillin's "Delivery service!": he hands the box over
+constexpr int kPkDeliveryBoxLine = 4;   // Piccolo's "Here, take the box.": Krillin sets it down
+
 bool IsMeetHero(uint8_t scene) {
     return scene == N::kVegSceneMeetJack || scene == N::kVegSceneMeetMiku || scene == N::kVegSceneMeetLink;
 }
@@ -498,6 +601,7 @@ int HeroIndex(uint8_t scene) { return static_cast<int>(scene) - static_cast<int>
 
 // The chatter.tsv scene id of `scene` (a meet hero's: its arc's, VEG_MEET_JACK_03).
 std::string SceneId(uint8_t scene, uint8_t arc) {
+    if (IsPkScene(scene)) return kPkSceneIds[scene - kScPkBase];
     if (scene > N::kVegSceneLast) return std::string();
     if (!IsMeetHero(scene)) return kSceneIds[scene];
     char id[40];
@@ -507,6 +611,7 @@ std::string SceneId(uint8_t scene, uint8_t arc) {
 
 // This peer's chatter.tsv row of the line: a meet hero's arc 1 also under the first export's title (VEG_MEET_JACK).
 bool FindRow(uint8_t scene, uint8_t arc, int order, coop::hero_chatter::EventLine& row) {
+    if (IsPkScene(scene)) return coop::hero_chatter::FindEventLine(SceneId(scene, 0), order, row);
     if (scene > N::kVegSceneLast) return false;
     if (coop::hero_chatter::FindEventLine(SceneId(scene, arc), order, row)) return true;
     return IsMeetHero(scene) && arc == 1 && coop::hero_chatter::FindEventLine(kSceneIds[scene], order, row);
@@ -534,6 +639,13 @@ const ScriptLine* ScriptOf(uint8_t scene, uint8_t arc, int order) {
     case N::kVegSceneEdge: return in(kEdge, kEdgeLines);
     case N::kVegSceneCellSecret: return in(kCellSecret, kCellSecretLines);
     case N::kVegSceneCellSecretReply: return in(kCellSecretReply, kCellSecretReplyLines);
+    case PkSc(N::kPkSceneArrive): return in(kPkArrive, kPkArriveLines);
+    case PkSc(N::kPkSceneMeetJack): return in(kPkMeetJack, static_cast<int>(sizeof(kPkMeetJack) / sizeof(kPkMeetJack[0])));
+    case PkSc(N::kPkSceneMeetMiku): return in(kPkMeetMiku, static_cast<int>(sizeof(kPkMeetMiku) / sizeof(kPkMeetMiku[0])));
+    case PkSc(N::kPkSceneMeetLink): return in(kPkMeetLink, static_cast<int>(sizeof(kPkMeetLink) / sizeof(kPkMeetLink[0])));
+    case PkSc(N::kPkSceneMeetAny): return in(kPkMeetAny, static_cast<int>(sizeof(kPkMeetAny) / sizeof(kPkMeetAny[0])));
+    case PkSc(N::kPkSceneGoku): return in(kPkGoku, static_cast<int>(sizeof(kPkGoku) / sizeof(kPkGoku[0])));
+    case PkSc(N::kPkSceneDelivery): return in(kPkDelivery, static_cast<int>(sizeof(kPkDelivery) / sizeof(kPkDelivery[0])));
     default: return nullptr;
     }
 }
@@ -554,9 +666,14 @@ std::string RoleOf(uint8_t scene, uint8_t arc, int order) {
     coop::hero_chatter::EventLine row;
     if (FindRow(scene, arc, order, row) && !row.role.empty()) return row.role;
     const ScriptLine* sl = ScriptOf(scene, arc, order);
-    if (!sl || sl->vegeta) return "VEGETA";
+    if (!sl) return IsPkScene(scene) ? "PICCOLO" : "VEGETA";
+    if (sl->vegeta) return "VEGETA";
     return sl->role ? sl->role : "GOKU";
 }
+
+// A visitor's own speaker byte: Vegeta / Piccolo (kVegSpeakerVegeta == kStorySpeakerVisitor) or Krillin.
+bool IsVisitorSpeaker(uint8_t sp) { return sp == N::kVegSpeakerVegeta || sp == N::kPkSpeakerKrillin; }
+static_assert(N::kVegSpeakerVegeta == N::kStorySpeakerVisitor, "Vegeta's and a story visitor's speaker byte agree");
 
 // The subtitle's name for a role.
 std::string SpeakerName(const std::string& role) {
@@ -631,13 +748,29 @@ struct Copy {
     bool flyOn = false;           // his flight loop plays here
     float flyGain = 0.f;          // its eased level
     int64_t flyRetryAt = 0;       // NowMs(): the next try of a loop that did not start
+    // the substitute (Kam 12-11): the main copy is Piccolo, the second Krillin beside him (his place from Piccolo's)
+    bool pk = false;
+    void* actor2 = nullptr;
+    int32_t actor2Idx = -1;
+    void* comp2 = nullptr;
+    float feetOffset2 = 0.f;
+    uint8_t clip2 = kFlyLoop;     // Krillin's clip (clipSeq is shared: a non-looping clip restarts on a bump)
+    uint8_t shownClip2 = 0xFF, shownSeq2 = 0;
+    uint8_t voiceOf = N::kVegSpeakerVegeta;   // whose copy the placed line follows (Piccolo / Krillin)
 };
 Copy g_c;
-ue_wrap::GcPin g_meshPin;
-ue_wrap::GcPin g_animPins[kClips];
-void* g_anims[kClips] = {};
-int32_t g_animIdx[kClips] = {};
-bool g_animsLoaded = false;
+ue_wrap::GcPin g_meshPin[kKinds];
+ue_wrap::GcPin g_animPins[kKinds][kClips];
+void* g_anims[kKinds][kClips] = {};
+int32_t g_animIdx[kKinds][kClips] = {};
+bool g_animsLoaded[kKinds] = {};
+
+uint8_t MainKind() { return g_c.pk ? kKindPiccolo : kKindVegeta; }
+float ClipSec(uint8_t kind, uint8_t clip) {
+    if (clip >= kClips) return 0.f;
+    return kind == kKindVegeta || kind >= kKinds ? kClipDefs[clip].seconds : kPkClipSec[kind - 1][clip];
+}
+int64_t ClipMs(uint8_t kind, uint8_t clip) { return static_cast<int64_t>(ClipSec(kind, clip) * 1000.f); }
 
 int64_t EventMs() { return g_c.active ? NowMs() - g_c.startAt : 0; }
 
@@ -703,6 +836,11 @@ struct Run {
     int64_t handAt = 0;           // event ms his Hand clip starts for the shot (0: started or none)
     Pt impact{};
     bool impactSafe = false;      // >25 m from every player when picked (rechecked at the impact)
+    // the substitute (Kam 12-11)
+    int pkArriveSaid = 0;         // PK_ARRIVE lines said (1..3)
+    bool pkArriveOn = false;      // PK_ARRIVE may be said this visit (not spent in this save)
+    int pkGokuPending = -1;       // a Goku came mid-meet: his talk once the meet is said out
+    uint8_t pkTalker = 0;         // who says the running line (kStorySpeakerVisitor / kPkSpeakerKrillin / a slot)
 };
 Run g_r;
 
@@ -745,6 +883,11 @@ uint32_t g_noteMask = 0;          // kNotes 2..N (bits 1..N-1) sent since the ba
 int g_meetCount[3] = {};          // Jack / Miku / Link: their arcs' meets so far in this save (the next is count + 1)
 int g_meetLast[3] = {};           // the last arc each had (for the 06..10 repeats; this session alone)
 int g_cellSecrets = 0;            // the Cell secret's tellings in this save (0: the next is CELL_SECRET 1-2, else 3-4)
+bool g_pkDone = false;            // the substitute (Piccolo + Krillin) came in this save (week file 'p')
+int g_pkTestEnv = -1;             // VOTVCOOP_PK_TEST=1
+bool g_pkTestDone = true;
+int64_t g_pkTestAt = 0;           // NowMs(): the test visit is due (~20 s after the world came in)
+constexpr int64_t kPkTestDelayMs = 20000;
 int64_t g_nextPoll = 0;
 int g_testEnv = -1;
 bool g_testDone = true;
@@ -875,26 +1018,28 @@ Pt DroneBay() {
 // ---- the copy ----
 
 bool ActorLive() { return g_c.actor && R::IsLiveByIndex(g_c.actor, g_c.actorIdx); }
+bool Actor2Live() { return g_c.actor2 && R::IsLiveByIndex(g_c.actor2, g_c.actor2Idx); }
 
-void LoadAnims() {
-    if (g_animsLoaded) return;
-    g_animsLoaded = true;
+void LoadAnims(uint8_t kind) {
+    if (kind >= kKinds || g_animsLoaded[kind]) return;
+    g_animsLoaded[kind] = true;
     int ok = 0;
     for (int i = 0; i < kClips; ++i) {
-        const std::wstring n = std::wstring(L"A_Vegeta_") + kClipDefs[i].name;
-        const std::wstring path = std::wstring(kAnimDir) + n + L"." + n;
+        const std::wstring n = std::wstring(kKindAnimPrefix[kind]) + kClipDefs[i].name;
+        const std::wstring path = std::wstring(kKindAnimDir[kind]) + n + L"." + n;
         void* a = ue_wrap::asset_load::LoadObjectByPath(path.c_str());
         if (a && R::IsLive(a)) {
-            g_animPins[i].Pin(a);
-            g_anims[i] = a;
-            g_animIdx[i] = R::InternalIndexOf(a);
+            g_animPins[kind][i].Pin(a);
+            g_anims[kind][i] = a;
+            g_animIdx[kind][i] = R::InternalIndexOf(a);
             ++ok;
         } else {
-            g_anims[i] = nullptr;
+            g_anims[kind][i] = nullptr;
             UE_LOGW("vegeta_drop: clip %ls did not load", path.c_str());
         }
     }
-    UE_LOGI("vegeta_drop: %d of %d animation clips loaded from the pak", ok, static_cast<int>(kClips));
+    UE_LOGI("vegeta_drop: %d of %d %ls animation clips loaded from the pak", ok, static_cast<int>(kClips),
+            kKindAnimPrefix[kind]);
 }
 
 void* SkelComp(void* actor) {
@@ -904,10 +1049,13 @@ void* SkelComp(void* actor) {
     return c && R::IsLive(c) ? c : nullptr;
 }
 
-bool PlayClip(uint8_t clip) {
-    if (clip >= kClips || !g_c.comp || !ActorLive()) return false;
-    void* anim = g_anims[clip];
-    if (!anim || !R::IsLiveByIndex(anim, g_animIdx[clip])) return false;
+// `second`: Krillin's copy (the PK visit), else the main one (Vegeta / Piccolo).
+bool PlayClip(uint8_t clip, bool second = false) {
+    void* comp = second ? g_c.comp2 : g_c.comp;
+    const uint8_t kind = second ? kKindKrillin : MainKind();
+    if (clip >= kClips || !comp || !(second ? Actor2Live() : ActorLive())) return false;
+    void* anim = g_anims[kind][clip];
+    if (!anim || !R::IsLiveByIndex(anim, g_animIdx[kind][clip])) return false;
     static void* s_fn = nullptr;
     if (!s_fn)
         if (void* cls = R::FindClass(L"SkeletalMeshComponent")) s_fn = R::FindFunction(cls, L"PlayAnimation");
@@ -915,13 +1063,35 @@ bool PlayClip(uint8_t clip) {
     ue_wrap::ParamFrame f(s_fn);
     if (!f.valid() || !f.Set<void*>(L"NewAnimToPlay", anim)) return false;
     f.Set<bool>(L"bLooping", kClipDefs[clip].loop);
-    return ue_wrap::Call(g_c.comp, f);
+    return ue_wrap::Call(comp, f);
+}
+
+// Krillin's feet: to Piccolo's right and a little behind, in Piccolo's own frame (`yaw` his forward), at his height.
+Pt KrillinAt(const Pt& feet, float yaw) {
+    const float r = yaw * 3.14159265f / 180.f;
+    const float fx = std::cos(r), fy = std::sin(r);   // forward
+    const float rx = -fy, ry = fx;                    // right (UE: +Y is right of +X)
+    return Pt{feet.x + rx * kPkSideCm - fx * kPkBackCm, feet.y + ry * kPkSideCm - fy * kPkBackCm, feet.z};
+}
+
+// The feet of the copy that says a visitor line (`speaker`: Krillin's byte, else the main copy).
+Pt VisitorFeet(uint8_t speaker) {
+    return g_c.pk && speaker == N::kPkSpeakerKrillin ? KrillinAt(g_c.pos, g_c.yaw) : g_c.pos;
+}
+float VisitorChest(uint8_t speaker) {
+    return kKindChestCm[g_c.pk ? (speaker == N::kPkSpeakerKrillin ? kKindKrillin : kKindPiccolo) : kKindVegeta];
 }
 
 void PlaceActor(const Pt& feet, float yaw) {
-    if (!ActorLive()) return;
-    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + g_c.feetOffset});
-    E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+    if (ActorLive()) {
+        E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + g_c.feetOffset});
+        E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+    }
+    if (g_c.pk && Actor2Live()) {
+        const Pt k = KrillinAt(feet, yaw);
+        E::SetActorLocation(g_c.actor2, ue_wrap::FVector{k.x, k.y, k.z + g_c.feetOffset2});
+        E::SetActorRotation(g_c.actor2, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+    }
 }
 
 // ---- the radar blip (both roles: every peer's radar sweeps its own gamemode's radarObjects, so each copy carries one) ----
@@ -1011,54 +1181,79 @@ void RemoveRadarBlip(void* actor) {
     if (gm && OnRadarList(gm, actor)) CallRadarList(gm, L"removeRadar", L"Item", actor);
 }
 
+// One copy of `kind` at `feet` (a SkeletalMeshActor wearing its pak mesh, collision off); false when its mesh did not
+// load (the pak is missing: `meshMissing`) or the actor was not made.
+bool SpawnOne(uint8_t kind, const Pt& feet, void*& outActor, int32_t& outIdx, void*& outComp, float& outFeet,
+              bool& meshMissing) {
+    meshMissing = false;
+    void* mesh = ue_wrap::asset_load::LoadObjectByPath(kKindMesh[kind]);
+    if (!mesh || R::ClassNameOf(mesh) != L"SkeletalMesh") {
+        meshMissing = true;
+        UE_LOGW("vegeta_drop: the mesh %ls did not load (%ls) -- its pak is missing; that copy runs unseen", kKindMesh[kind],
+                mesh ? R::ClassNameOf(mesh).c_str() : L"not found");
+        return false;
+    }
+    g_meshPin[kind].Pin(mesh);
+    void* cls = R::FindClass(L"SkeletalMeshActor");
+    void* actor = cls ? E::SpawnActor(cls, ue_wrap::FVector{feet.x, feet.y, feet.z}) : nullptr;
+    void* comp = actor ? SkelComp(actor) : nullptr;
+    if (!actor || !comp || !E::SetSkeletalMesh(comp, mesh)) {
+        UE_LOGW("vegeta_drop: the %ls copy was not made (class %p actor %p component %p)", kKindMesh[kind], cls, actor,
+                comp);
+        if (actor) E::DestroyActor(actor);
+        return false;
+    }
+    outActor = actor;
+    outIdx = R::InternalIndexOf(actor);
+    outComp = comp;
+    E::SetActorEnableCollision(actor, false);   // a visitor: no player is blocked by his bounds
+    E::SetActorScale3D(actor, ue_wrap::FVector{1.f, 1.f, 1.f});
+    ue_wrap::FVector o{}, ext{};
+    outFeet = 0.f;
+    const Pt at = PlaceOf(actor);
+    if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) outFeet = at.z - (o.Z - ext.Z);
+    UE_LOGI("vegeta_drop: the %ls copy stands (%p), bounds %.0f cm tall (native %.0f), feet %.0f cm under its origin",
+            kKindMesh[kind], actor, 2.f * ext.Z, kKindHeightCm[kind], outFeet);
+    LoadAnims(kind);
+    return true;
+}
+
 void SpawnCopy(const Pt& feet) {
     if (ActorLive() || g_c.spawnTried) return;
     const int64_t now = NowMs();
     if (now < g_c.nextSpawnAt) return;
     g_c.nextSpawnAt = now + 2000;
-    void* mesh = ue_wrap::asset_load::LoadObjectByPath(kMeshPath);
-    if (!mesh || R::ClassNameOf(mesh) != L"SkeletalMesh") {
-        g_c.spawnTried = true;
-        UE_LOGW("vegeta_drop: his mesh %ls did not load (%ls) -- the vegeta pak is missing; the visit runs unseen",
-                kMeshPath, mesh ? R::ClassNameOf(mesh).c_str() : L"not found");
+    bool missing = false;
+    void* actor = nullptr;
+    if (!SpawnOne(MainKind(), feet, g_c.actor, g_c.actorIdx, g_c.comp, g_c.feetOffset, missing)) {
+        if (missing) g_c.spawnTried = true;
         return;
     }
-    g_meshPin.Pin(mesh);
-    void* cls = R::FindClass(L"SkeletalMeshActor");
-    void* actor = cls ? E::SpawnActor(cls, ue_wrap::FVector{feet.x, feet.y, feet.z}) : nullptr;
-    void* comp = actor ? SkelComp(actor) : nullptr;
-    if (!actor || !comp || !E::SetSkeletalMesh(comp, mesh)) {
-        UE_LOGW("vegeta_drop: his copy was not made (class %p actor %p component %p)", cls, actor, comp);
-        if (actor) E::DestroyActor(actor);
-        return;
-    }
-    g_c.actor = actor;
-    g_c.actorIdx = R::InternalIndexOf(actor);
-    g_c.comp = comp;
-    E::SetActorEnableCollision(actor, false);   // a visitor: no player is blocked by his bounds
-    E::SetActorScale3D(actor, ue_wrap::FVector{1.f, 1.f, 1.f});
-    ue_wrap::FVector o{}, ext{};
-    g_c.feetOffset = 0.f;
-    const Pt at = PlaceOf(actor);
-    if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) g_c.feetOffset = at.z - (o.Z - ext.Z);
-    UE_LOGI("vegeta_drop: his copy stands (%p), bounds %.0f cm tall (native %.0f), feet %.0f cm under its origin",
-            actor, 2.f * ext.Z, kHeightCm, g_c.feetOffset);
-    LoadAnims();
+    actor = g_c.actor;
     g_c.shownClip = 0xFF;
+    if (g_c.pk && !Actor2Live()) {   // Krillin beside him (his own pak mesh; a miss leaves Piccolo alone)
+        bool missing2 = false;
+        g_c.actor2 = nullptr;
+        if (!SpawnOne(kKindKrillin, KrillinAt(feet, g_c.yaw), g_c.actor2, g_c.actor2Idx, g_c.comp2, g_c.feetOffset2,
+                      missing2))
+            g_c.actor2 = nullptr;
+        g_c.shownClip2 = 0xFF;
+    }
     PlaceActor(feet, g_c.yaw);
     AddRadarBlip(actor, false);   // Kam 12-11: no base alarm for him, just the blip and an anomaly notice
     if (void* local = coop::players::Registry::Get().Local())
         ue_wrap::votv_lib::AddHint(L"Anomaly detected: unknown flying object on radar", 2, local);
 }
 
-void BeginLocal(const Pt& feet, uint32_t eventMs) {
+void BeginLocal(const Pt& feet, uint32_t eventMs, bool pk = false) {
     if (g_c.active) return;
     g_c = Copy{};
     g_c.active = true;
+    g_c.pk = pk;
     g_c.startAt = NowMs() - static_cast<int64_t>(eventMs);
     g_c.pos = g_c.target = feet;
     SpawnCopy(feet);
-    UE_LOGI("vegeta_drop: the visit began here at %u ms of its clock", eventMs);
+    UE_LOGI("vegeta_drop: the %s visit began here at %u ms of its clock", pk ? "Piccolo + Krillin" : "Vegeta", eventMs);
 }
 
 void EndLocal(const char* why) {
@@ -1068,6 +1263,7 @@ void EndLocal(const char* why) {
         RemoveRadarBlip(g_c.actor);   // the component's own OnDestroyed handler removes it too
         E::DestroyActor(g_c.actor);
     }
+    if (Actor2Live()) E::DestroyActor(g_c.actor2);
     UE_LOGI("vegeta_drop: the visit ended here (%s)", why);
     if (g_c.placedVoice) HV::ChatStopAt();   // his line must not go on at his last spot with no him there
     if (g_c.flyOn) HV::WorldStop(kFlyChannel);
@@ -1099,7 +1295,8 @@ void YellLevel(uint8_t scene, int order, float& gain, float& rangeCm) {
 // `arc`: a meet hero scene's (its VEG_MEET_<HERO>_<NN>). A line with neither text nor clip here is not said (0).
 // VEG_MEET_CUT first cuts whatever story line plays (a Goku came mid-meet).
 int PlayLine(uint8_t scene, uint8_t arc, int order, uint8_t speaker) {
-    if (scene > N::kVegSceneLast) return 0;
+    const bool pkScene = IsPkScene(scene);
+    if (scene > N::kVegSceneLast && !pkScene) return 0;
     if (scene == N::kVegSceneMeetCut) {
         HV::ChatStopStory();
         g_c.placedVoice = false;
@@ -1107,8 +1304,12 @@ int PlayLine(uint8_t scene, uint8_t arc, int order, uint8_t speaker) {
     const ScriptLine* sl = ScriptOf(scene, arc, order);
     coop::hero_chatter::EventLine row;
     const bool haveRow = FindRow(scene, arc, order, row);
-    const bool vegeta = speaker == N::kVegSpeakerVegeta;
-    const std::string role = vegeta ? std::string("VEGETA") : RoleOf(scene, arc, order);
+    // A visitor's own line (Vegeta's, or Piccolo's / Krillin's on the PK visit) plays at his copy.
+    const bool vegeta = IsVisitorSpeaker(speaker);
+    const std::string role = !vegeta                                ? RoleOf(scene, arc, order)
+                             : !pkScene                             ? std::string("VEGETA")
+                             : speaker == N::kPkSpeakerKrillin      ? std::string("KRILLIN")
+                                                                    : std::string("PICCOLO");
     // A player's line whose role reads VEGETA (a stale chatter.tsv): still named for who stands there.
     const std::string who = SpeakerName(!vegeta && role == "VEGETA" ? std::string("GOKU") : role);
     std::string text = haveRow && !row.text.empty() ? row.text : (sl ? sl->text : "");
@@ -1117,8 +1318,9 @@ int PlayLine(uint8_t scene, uint8_t arc, int order, uint8_t speaker) {
     bool played = false;
     auto& reg = coop::players::Registry::Get();
     const bool localSpeaker = !vegeta && speaker == reg.LocalPeerId();
-    Pt at = g_c.pos;
-    at.z += kChestAboveFeet;
+    const Pt feet = vegeta ? VisitorFeet(speaker) : g_c.pos;
+    Pt at = feet;
+    at.z += vegeta ? VisitorChest(speaker) : kChestAboveFeet;
     if (!vegeta && !BodyAt(speaker, at)) at = Pt{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet};
     if (haveRow && row.hasClip) {
         const int clipMs = HV::ChatLoad(row.file, row.path);
@@ -1126,13 +1328,15 @@ int PlayLine(uint8_t scene, uint8_t arc, int order, uint8_t speaker) {
             if (ms <= 0) ms = clipMs;
             float gain = 1.f, range = 0.f;
             if (vegeta) YellLevel(scene, order, gain, range);
+            if (vegeta && pkScene) range = kYellWorldCm;   // Kam 12-11 "Voices heard throughout the map"
             played = vegeta ? HV::ChatPlayAt(row.file, at.x, at.y, at.z, gain, range)
                             : HV::ChatPlay(row.file, speaker, localSpeaker, true);   // a story line
             g_c.placedVoice = vegeta && played;
+            if (g_c.placedVoice) g_c.voiceOf = speaker;
         }
     }
     if (ms <= 0) ms = std::clamp(static_cast<int>(text.size()) * 60 + 800, 1800, 9000);
-    bool near = localSpeaker && !text.empty();
+    bool near = (localSpeaker || pkScene) && !text.empty();   // a PK scene's subtitles: the whole map, as its voices
     if (!near && !text.empty()) {
         void* me = reg.Local();
         float yg = 1.f, yr = 0.f;
@@ -1170,14 +1374,35 @@ void TickCopy(int64_t dtMs, bool host) {
         const float dy = std::fmod(g_c.targetYaw - g_c.yaw + 540.f, 360.f) - 180.f;
         g_c.yaw += dy * k;
     }
+    if (g_c.pk && !Actor2Live() && g_c.actor2) {   // Krillin gone under us: made again with Piccolo's next spawn
+        g_c.actor2 = nullptr;
+        g_c.comp2 = nullptr;
+    }
     PlaceActor(g_c.pos, g_c.yaw);
-    if (g_c.clip != g_c.shownClip || g_c.clipSeq != g_c.shownSeq) {
+    // The PK visit shares one seq between the two: a bump restarts only a clip that does not loop.
+    const bool seqRestarts = !g_c.pk || (g_c.clip < kClips && !kClipDefs[g_c.clip].loop);
+    if (g_c.clip != g_c.shownClip || (g_c.clipSeq != g_c.shownSeq && seqRestarts)) {
         if (PlayClip(g_c.clip) || !ActorLive()) {
             g_c.shownClip = g_c.clip;
             g_c.shownSeq = g_c.clipSeq;
         }
+    } else {
+        g_c.shownSeq = g_c.clipSeq;
     }
-    if (g_c.placedVoice) HV::ChatMoveAt(g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet);
+    // Krillin: his clip changed, or a bump of the shared seq restarts a clip that does not loop (Hand).
+    if (g_c.pk && (g_c.clip2 != g_c.shownClip2 ||
+                   (g_c.clipSeq != g_c.shownSeq2 && g_c.clip2 < kClips && !kClipDefs[g_c.clip2].loop))) {
+        if (PlayClip(g_c.clip2, true) || !Actor2Live()) {
+            g_c.shownClip2 = g_c.clip2;
+            g_c.shownSeq2 = g_c.clipSeq;
+        }
+    } else if (g_c.pk) {
+        g_c.shownSeq2 = g_c.clipSeq;
+    }
+    if (g_c.placedVoice) {
+        const Pt f = VisitorFeet(g_c.voiceOf);
+        HV::ChatMoveAt(f.x, f.y, f.z + VisitorChest(g_c.voiceOf));
+    }
 }
 
 // His sounds (both roles), from the phase this peer has: the flight loop at him while he flies or hovers, the landing
@@ -1255,7 +1480,8 @@ N::VegetaEventPayload PoseNow(uint8_t op) {
     N::VegetaEventPayload p{};
     p.op = op;
     p.phase = g_c.phase;
-    p.clip = g_c.clip;
+    // The PK visit: Piccolo's clip in the low 4 bits, Krillin's in the high 4 (the StoryEvent cue's `clip`).
+    p.clip = g_c.pk ? static_cast<uint8_t>((g_c.clip & 0x0F) | ((g_c.clip2 & 0x0F) << 4)) : g_c.clip;
     p.clipSeq = g_c.clipSeq;
     p.eventMs = static_cast<uint32_t>(std::max<int64_t>(0, EventMs()));
     p.x = g_c.pos.x;
@@ -1265,15 +1491,61 @@ N::VegetaEventPayload PoseNow(uint8_t op) {
     return p;
 }
 
+// The PK visit's cue rides StoryEvent (kStoryEventPk; Majin Buu's kind, the enum's last free byte): the same fields, a
+// PK scene as its N::kPkScene* (the meet arc unused). Its ops are Start / Pose / Line / End (kStoryOp* == kVegOp*).
+static_assert(N::kStoryOpStart == N::kVegOpStart && N::kStoryOpPose == N::kVegOpPose &&
+                  N::kStoryOpLine == N::kVegOpLine && N::kStoryOpEnd == N::kVegOpEnd,
+              "the PK cue's ops are Vegeta's");
+N::StoryEventPayload ToStory(const N::VegetaEventPayload& v) {
+    N::StoryEventPayload s{};
+    s.event = N::kStoryEventPk;
+    s.op = v.op;
+    s.phase = v.phase;
+    s.clip = v.clip;
+    s.clipSeq = v.clipSeq;
+    s.scene = IsPkScene(v.scene) ? static_cast<uint8_t>(v.scene - kScPkBase) : 0;
+    s.order = v.order;
+    s.speaker = v.speaker;
+    s.eventMs = v.eventMs;
+    s.x = v.x;
+    s.y = v.y;
+    s.z = v.z;
+    s.yaw = v.yaw;
+    return s;
+}
+
 void Send(const N::VegetaEventPayload& p, int onlySlot = -1) {
     auto* s = Sess();
     if (!s || !s->connected()) return;
+    if (g_c.pk && p.op != N::kVegOpSecret) {
+        const N::StoryEventPayload sp = ToStory(p);
+        if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::StoryEvent, &sp, sizeof(sp));
+        else s->SendReliable(N::ReliableKind::StoryEvent, &sp, sizeof(sp));
+        return;
+    }
     if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::VegetaEvent, &p, sizeof(p));
     else s->SendReliable(N::ReliableKind::VegetaEvent, &p, sizeof(p));
 }
 
+// The main copy's clip (Vegeta / Piccolo); on the PK visit Krillin mirrors it (flight, landing, take-off) unless
+// SetClip2 sets his own after.
 void SetClip(uint8_t clip, bool restart = false) {
-    if (clip == g_c.clip && !restart) return;
+    if (clip == g_c.clip && !restart && (!g_c.pk || g_c.clip2 == clip)) return;
+    g_c.clip = clip;
+    if (g_c.pk) g_c.clip2 = clip;
+    ++g_c.clipSeq;
+    g_c.lastPoseAt = 0;
+}
+// Krillin's own clip (the PK visit).
+void SetClip2(uint8_t clip, bool restart = false) {
+    if (!g_c.pk || (clip == g_c.clip2 && !restart)) return;
+    g_c.clip2 = clip;
+    ++g_c.clipSeq;
+    g_c.lastPoseAt = 0;
+}
+// Piccolo's own clip, Krillin left as he is (the PK visit).
+void SetClipMain(uint8_t clip) {
+    if (clip == g_c.clip) return;
     g_c.clip = clip;
     ++g_c.clipSeq;
     g_c.lastPoseAt = 0;
@@ -1438,24 +1710,26 @@ void HostThrowBox(ThrowHow how) {
         UE_LOGW("vegeta_drop: the gamemode's spawnPropThroughGamemode is not there -- no food this time");
         return;
     }
-    // The aim: a spot short of the Goku he came for when he is near, else the pad; on the ground there.
+    // The aim: a spot short of the Goku he came for when he is near, else the pad; on the ground there. The PK visit:
+    // from Krillin's hand.
+    const Pt me = g_c.pk ? KrillinAt(g_c.pos, g_c.yaw) : g_c.pos;
     Pt aim = g_r.bay;
     bool atGoku = false;
     Pt goku{};
-    if (how != kThrowHard && g_r.gokuSlot >= 0 && BodyAt(g_r.gokuSlot, goku) && Dist2D(g_c.pos, goku) <= kGokuAimMaxCm &&
-        Dist2D(g_c.pos, goku) > kShortOfGokuCm + 50.f) {
-        const float gd = Dist2D(g_c.pos, goku);
-        aim = Pt{goku.x - (goku.x - g_c.pos.x) / gd * kShortOfGokuCm, goku.y - (goku.y - g_c.pos.y) / gd * kShortOfGokuCm,
+    if (how != kThrowHard && g_r.gokuSlot >= 0 && BodyAt(g_r.gokuSlot, goku) && Dist2D(me, goku) <= kGokuAimMaxCm &&
+        Dist2D(me, goku) > kShortOfGokuCm + 50.f) {
+        const float gd = Dist2D(me, goku);
+        aim = Pt{goku.x - (goku.x - me.x) / gd * kShortOfGokuCm, goku.y - (goku.y - me.y) / gd * kShortOfGokuCm,
                  goku.z};
         atGoku = true;
     }
     float gz = 0.f;
     if (GroundZ(aim, gz)) aim.z = gz;
-    else if (!atGoku) aim.z = g_c.pos.z;
-    float dx = aim.x - g_c.pos.x, dy = aim.y - g_c.pos.y;
+    else if (!atGoku) aim.z = me.z;
+    float dx = aim.x - me.x, dy = aim.y - me.y;
     const float len = std::sqrt(dx * dx + dy * dy);
     if (len > 1.f) { dx /= len; dy /= len; } else { dx = 1.f; dy = 0.f; }
-    const Pt hand{g_c.pos.x + dx * kHandFwdCm, g_c.pos.y + dy * kHandFwdCm, g_c.pos.z + kHandUpCm};
+    const Pt hand{me.x + dx * kHandFwdCm, me.y + dy * kHandFwdCm, me.z + kHandUpCm};
     const ue_wrap::FVector at{hand.x, hand.y, hand.z};
     void* box = nullptr;
     const wchar_t* boxRow = L"";
@@ -1487,12 +1761,13 @@ void HostThrowBox(ThrowHow how) {
         else if (inv) E::SetActorLocation(item, beside);   // refused: out of the box's way, at the aim
     }
     const ue_wrap::FVector noteBeside{aim.x + dy * 40.f * 3.f, aim.y - dx * 40.f * 3.f, aim.z + 60.f};
-    const bool noted = FileNote(gamemode, fn, inv, itemAt, noteBeside, g_r.note);
+    // The PK visit's box has no note of Chi-Chi's (Kam's scene: "it's not Chi-Chi's cooking").
+    const bool noted = !g_c.pk && FileNote(gamemode, fn, inv, itemAt, noteBeside, g_r.note);
     bool delivered = noted;
-    if (!noted) {
+    if (!noted && !g_c.pk) {
         // The fallback: the note as a chat line on the host, when the host stands near.
-        void* me = coop::players::Registry::Get().Local();
-        if (me && R::IsLive(me) && Dist3D(PlaceOf(me), aim) <= kHearCm) {
+        void* host = coop::players::Registry::Get().Local();
+        if (host && R::IsLive(host) && Dist3D(PlaceOf(host), aim) <= kHearCm) {
             coop::chat_feed::Push(std::string(box ? "A note in the box: " : "Chi-Chi's note: ") +
                                       coop::text::ToUtf8(kNotes[g_r.note]),
                                   coop::chat_feed::Keep::Transient);
@@ -1715,7 +1990,7 @@ void HostFire() {
 // ---- the week file (perfect_cell's, its own file) ----
 // <mod data dir>/vegeta_drop_weeks.txt: one "<save slot, UTF-8>\tw<week>\tv<visits>\tu<used mask>\td<day>\tn<notes sent>
 // \ta<arrive mask>\tg<last reply + 1>\tk<last no-show pair + 1>\tJ<Jack meets>\tM<Miku meets>\tL<Link meets>
-// \tc<Cell secrets told>" line a save (n: kNotes 2.. as bits 1..; u: the snark
+// \tc<Cell secrets told>\tp<1: Piccolo + Krillin came>" line a save (n: kNotes 2.. as bits 1..; u: the snark
 // bag, VEG_DROP2 as bits 8..; a field an older line lacks reads as none), keyed on save_transfer::HostSlot. A New Game
 // with no slot yet is kept in memory only.
 std::wstring WeeksFile() {
@@ -1747,6 +2022,7 @@ void LoadSaveState() {
     g_lastAngry = -1;
     for (int& c : g_meetCount) c = 0;
     g_cellSecrets = 0;
+    g_pkDone = false;
     const std::wstring& slot = coop::save_transfer::HostSlot();
     if (slot.empty()) return;
     const std::string key = coop::text::ToUtf8(slot) + "\t";
@@ -1774,6 +2050,7 @@ void LoadSaveState() {
                 else if (f[0] == 'M') g_meetCount[1] = static_cast<int>(std::clamp(v, 0L, 9999L));
                 else if (f[0] == 'L') g_meetCount[2] = static_cast<int>(std::clamp(v, 0L, 9999L));
                 else if (f[0] == 'c') g_cellSecrets = static_cast<int>(std::clamp(v, 0L, 9999L));
+                else if (f[0] == 'p') g_pkDone = v != 0;
             }
             at = t + 1;
         }
@@ -1798,7 +2075,7 @@ void StoreSaveState() {
              std::to_string(g_arriveMask) + "\tg" + std::to_string(g_lastReply + 1) + "\tk" +
              std::to_string(g_lastAngry + 1) + "\tJ" + std::to_string(g_meetCount[0]) + "\tM" +
              std::to_string(g_meetCount[1]) + "\tL" + std::to_string(g_meetCount[2]) + "\tc" +
-             std::to_string(g_cellSecrets) + "\n";
+             std::to_string(g_cellSecrets) + "\tp" + (g_pkDone ? "1" : "0") + "\n";
     const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
                                                                  coop::atomic_file::Mode::Replace,
                                                                  coop::atomic_file::Sync::ToDisk);
@@ -1821,6 +2098,8 @@ void TrackWorld(int64_t now) {
     g_worldSerial = serial;
     if (IsHost()) LoadSaveState();
     g_testDone = false;
+    g_pkTestDone = false;
+    g_pkTestAt = now + kPkTestDelayMs;
 }
 
 // ---- the host's run ----
@@ -1904,7 +2183,7 @@ void PickNote(uint8_t scene, bool persist) {
     g_r.markNote = persist;   // HostThrowBox marks and saves it once the box (or the chat fallback) delivered it
 }
 
-void HostStart(const Player& goku, uint8_t scene, const char* why, bool persist) {
+void HostStart(const Player& goku, uint8_t scene, const char* why, bool persist, bool pk = false) {
     if (g_c.active) return;
     g_r = Run{};
     g_r.scene = scene;
@@ -1923,14 +2202,21 @@ void HostStart(const Player& goku, uint8_t scene, const char* why, bool persist)
     g_r.from = Pt{g_r.land.x + ax * kFlyInFromCm, g_r.land.y + ay * kFlyInFromCm, g_r.land.z + kFlyInUpCm};
     g_r.hover = Pt{g_r.land.x, g_r.land.y, g_r.land.z + kHoverUpCm};
     g_r.persist = persist;   // the steps are built when a Goku comes to him (BuildSteps then marks its line)
-    PickNote(scene, persist);
-    BeginLocal(g_r.from, 0);
+    if (pk) {   // the substitute: no note of Chi-Chi's, the throw a visit-2 one would be (never thrown: handed over)
+        g_r.visitNo = g_visits + 1;
+        g_r.note = 0;
+        g_r.markNote = false;
+    } else {
+        PickNote(scene, persist);
+    }
+    BeginLocal(g_r.from, 0, pk);
     g_c.yaw = YawTo(g_r.from, g_r.hover);
     SetPhase(kPhFlyIn);
     SetClip(kFlyLoop, true);
     Send(PoseNow(N::kVegOpStart));
-    UE_LOGI("vegeta_drop: Vegeta comes (%s) for slot %d, visit %d, note %d -- %s once a Goku comes to him; bay (%.0f, %.0f, %.0f), landing (%.0f, %.0f, "
-            "%.0f)%s", why, goku.slot, g_r.visitNo, g_r.note + 1, kSceneIds[scene], g_r.bay.x, g_r.bay.y, g_r.bay.z, g_r.land.x,
+    UE_LOGI("vegeta_drop: %s (%s) for slot %d, visit %d, note %d -- %s once a Goku comes to him; bay (%.0f, %.0f, %.0f), landing (%.0f, %.0f, "
+            "%.0f)%s", pk ? "Piccolo + Krillin come instead of Vegeta" : "Vegeta comes", why, goku.slot, g_r.visitNo,
+            g_r.note + 1, pk ? "PK_SUB_GOKU_D10" : kSceneIds[scene], g_r.bay.x, g_r.bay.y, g_r.bay.z, g_r.land.x,
             g_r.land.y, g_r.land.z, ground ? "" : " (no ground found: the pad's height)");
 }
 
@@ -2130,7 +2416,7 @@ bool EdgeTick(int64_t ms, int64_t lineFree) {
 // HOST: a player's swing struck him (the host's own, or a client's kVegOpHit). 1st: VEG_EDGE 3, 2nd: 4, 3rd and on: he
 // knocks them back (perfect_cell's punch, no damage: never a kill) with VEG_EDGE 5.
 void HostStruck(int slot, const char* who) {
-    if (!g_c.active || slot < 0 || slot >= coop::players::kMaxPeers || g_r.cellSeen) return;
+    if (!g_c.active || g_c.pk || slot < 0 || slot >= coop::players::kMaxPeers || g_r.cellSeen) return;
     if (g_c.phase != kPhWait && g_c.phase != kPhTalk) return;   // only while he stands and talks
     Pt was{};   // a client's word is checked against its puppet here (the pose lags: twice the reach)
     if (!BodyAt(slot, was) || Dist3D(was, Pt{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet}) > 2.f * kSwingReachCm)
@@ -2265,7 +2551,7 @@ bool CellCame(int64_t ms) {
     UE_LOGI("vegeta_drop: Perfect Cell came -- VEG_EDGE 7, and he leaves now");
     HV::ChatStopStory();
     g_c.placedVoice = false;
-    HostLine(Step{N::kVegSceneEdge, kEdgeCell, N::kVegSpeakerVegeta, false});
+    if (!g_c.pk) HostLine(Step{N::kVegSceneEdge, kEdgeCell, N::kVegSpeakerVegeta, false});
     SetPhase(kPhFloatUp);
     g_r.upFrom = g_c.pos;
     SetClip(kFloatUp, true);
@@ -2309,18 +2595,283 @@ void ArriveTalk(int64_t ms, int slot, float distCm) {
             g_r.steps.size() - g_r.next);
 }
 
+// ---- the substitute's run (HOST; Kam 12-11): Piccolo + Krillin do the visit. Vegeta's phases (fly in, descend, the
+// wait, the talk, float up, fly off) with their own lines: PK_ARRIVE over the wait, the PK_MEET_* meets (Vegeta's
+// rules: the closest first, once per player per visit, kMeetCooldownMs between two; a Goku who comes mid-meet waits for
+// it to be said out), a Goku within kGokuArriveCm: PK_SUB_GOKU_D10 (Krillin hands the box over on line 2); nobody by the
+// wait's end: PK_SUB_DELIVERY (the box set down on line 4). Each scene once per save (story_once); a test visit (not
+// persisted) says them all. No edge lines, no throw at the pad, no blast. ----
+
+// A PK scene may be said: a real visit asks story_once; a test visit always may (and marks nothing).
+bool PkMay(uint8_t pkScene) { return !g_r.persist || !coop::story_once::Done(kPkOnceKeys[pkScene]); }
+void PkMark(uint8_t pkScene) {
+    if (g_r.persist) coop::story_once::Mark(kPkOnceKeys[pkScene]);
+}
+
+// The lines of a PK scene here: chatter.tsv's (orders 1.. in a row), else the built-in.
+int PkSceneLines(uint8_t sc) {
+    int n = 0;
+    coop::hero_chatter::EventLine row;
+    while (n < 64 && FindRow(sc, 0, n + 1, row)) ++n;
+    if (n > 0) return n;
+    while (n < 64 && ScriptOf(sc, 0, n + 1)) ++n;
+    return n;
+}
+
+// The speaker byte for a PK line's role (-1: nobody here says it).
+int PkSpeaker(const std::string& role, int gokuSlot, int metSlot) {
+    if (role == "PICCOLO") return N::kStorySpeakerVisitor;
+    if (role == "KRILLIN") return N::kPkSpeakerKrillin;
+    if (role == "GOKU") return gokuSlot;
+    if (role == "JACK" || role == "MIKU" || role == "LINK") return metSlot;
+    return -1;
+}
+
+// A PK scene's steps in order, by role (a line nobody here can say is left out); line `boxLine` carries the box.
+std::vector<Step> PkSteps(uint8_t pkScene, int gokuSlot, int metSlot, int boxLine) {
+    std::vector<Step> out;
+    const uint8_t sc = PkSc(pkScene);
+    const int n = PkSceneLines(sc);
+    for (int o = 1; o <= n; ++o) {
+        const int sp = PkSpeaker(RoleOf(sc, 0, o), gokuSlot, metSlot);
+        if (sp < 0) continue;
+        out.push_back({sc, static_cast<uint8_t>(o), static_cast<uint8_t>(sp), o == boxLine});
+    }
+    return out;
+}
+
+// The two copies for a line: the one who says it talks, the other stands (a player's line: both stand). Krillin's
+// Hand (the box) plays out first.
+void PkTalkClips(uint8_t speaker, int64_t ms, int len) {
+    SetClipMain(speaker == N::kStorySpeakerVisitor && len > 0 ? kTalkLoop : kStandV01Loop);
+    if (g_r.clipBackAt == 0) SetClip2(speaker == N::kPkSpeakerKrillin && len > 0 ? kTalkLoop : kStandV01Loop);
+    g_r.pkTalker = speaker;
+    g_r.vegetaTalking = IsVisitorSpeaker(speaker) && len > 0;
+    g_r.talkUntil = ms + len;
+}
+
+// A PK line now (its clips with it); its length in ms.
+int PkLine(const Step& st, int64_t ms) {
+    const int len = HostLine(st);
+    PkTalkClips(st.speaker, ms, len);
+    return len;
+}
+
+// Krillin's Hand: the box leaves his hand kBoxAtMs in.
+void PkHand(int64_t ms) {
+    SetClip2(kHand, true);
+    g_r.clipBackAt = ms + ClipMs(kKindKrillin, kHand);
+    g_r.boxAt = ms + kBoxAtMs;
+}
+
+// The talk's end of a line: both stand again (Krillin once his Hand is done).
+void PkTalkDone(int64_t ms) {
+    if (g_r.clipBackAt != 0 && ms >= g_r.clipBackAt) {
+        g_r.clipBackAt = 0;
+        const bool his = g_r.vegetaTalking && g_r.pkTalker == N::kPkSpeakerKrillin && ms < g_r.talkUntil;
+        SetClip2(his ? kTalkLoop : kStandV01Loop, true);
+    }
+    if (g_r.vegetaTalking && ms >= g_r.talkUntil) {
+        g_r.vegetaTalking = false;
+        SetClipMain(kStandV01Loop);
+        if (g_r.clipBackAt == 0) SetClip2(kStandV01Loop);
+    }
+}
+
+// A non-Goku player near one of them, not met yet this visit: the meet begins (its first line on the next tick). Jack,
+// Miku and Link their own scene (spent: PK_MEET_ANY), anyone else PK_MEET_ANY; a spent scene: met, no lines.
+void PkMaybeStartMeet(int64_t ms) {
+    if (g_r.meetSlot >= 0 || ms < g_r.waitLineEnd || ms < g_r.meetFreeAt || ms < g_r.lineEndAt) return;
+    const Pt kri = KrillinAt(g_c.pos, g_c.yaw);
+    const Other* pick = nullptr;
+    float pd = 1e30f;
+    const std::vector<Other> others = LiveOthers();
+    for (const Other& o : others) {   // the closest one not met yet
+        if (o.slot < 0 || o.slot >= 32 || (g_r.metMask & (1u << o.slot))) continue;
+        const float d = std::min(Dist2D(o.at, g_c.pos), Dist2D(o.at, kri));
+        if (d > kMeetCm || std::fabs(o.at.z - g_c.pos.z) > kMeetDzCm || d >= pd) continue;
+        pd = d;
+        pick = &o;
+    }
+    if (!pick) return;
+    g_r.metMask |= 1u << pick->slot;
+    const uint8_t vs = MeetSceneOf(pick->skin);
+    uint8_t ps = vs == N::kVegSceneMeetJack   ? N::kPkSceneMeetJack
+                 : vs == N::kVegSceneMeetMiku ? N::kPkSceneMeetMiku
+                 : vs == N::kVegSceneMeetLink ? N::kPkSceneMeetLink
+                                              : N::kPkSceneMeetAny;
+    if (ps != N::kPkSceneMeetAny && !PkMay(ps)) ps = N::kPkSceneMeetAny;
+    if (!PkMay(ps)) {
+        UE_LOGI("vegeta_drop: slot %d ('%s') came up to Piccolo + Krillin -- %s already said in this save, no meet",
+                pick->slot, pick->skin.c_str(), kPkSceneIds[ps]);
+        return;
+    }
+    std::vector<Step> steps = PkSteps(ps, -1, pick->slot, 0);
+    if (steps.empty()) return;
+    PkMark(ps);
+    g_r.meetSlot = pick->slot;
+    g_r.meetStartAt = ms;
+    g_r.meetNext = 0;
+    g_r.meetSteps = std::move(steps);
+    UE_LOGI("vegeta_drop: slot %d ('%s') came up to Piccolo + Krillin (%.1f m) -- %s, %zu line(s)", pick->slot,
+            pick->skin.c_str(), pd / 100.f, kPkSceneIds[ps], g_r.meetSteps.size());
+}
+
+// The meet's next line when it is due; true while the meet runs.
+bool PkTickMeet(int64_t ms) {
+    if (g_r.meetSlot < 0) return false;
+    if (ms < g_r.waitLineEnd + kLineGapMs) return true;
+    if (g_r.meetNext >= g_r.meetSteps.size()) {
+        EndMeet(ms, "said in full");
+        return false;
+    }
+    Pt them{};
+    if (!BodyAt(g_r.meetSlot, them)) {
+        EndMeet(ms, "the player is not here");
+        return false;
+    }
+    const Step st = g_r.meetSteps[g_r.meetNext++];
+    g_r.waitLineEnd = ms + PkLine(st, ms);
+    return true;
+}
+
+// A Goku came to them: PK_SUB_GOKU_D10 (spent in this save: the box alone, then they go).
+void PkArriveTalk(int64_t ms, int slot, float distCm) {
+    g_r.gokuSlot = slot;
+    g_r.pkGokuPending = -1;
+    g_r.steps.clear();
+    g_r.next = 0;
+    if (PkMay(N::kPkSceneGoku)) {
+        g_r.steps = PkSteps(N::kPkSceneGoku, slot, -1, kPkGokuBoxLine);
+        PkMark(N::kPkSceneGoku);
+    }
+    g_r.talkBuilt = true;
+    SetPhase(kPhTalk);
+    g_r.talkSince = ms;
+    g_r.nextLineAt = std::max(ms + kLineGapMs, g_r.waitLineEnd + kLineGapMs);
+    UE_LOGI("vegeta_drop: slot %d came to Piccolo + Krillin (%.1f m) after %.0f s -- PK_SUB_GOKU_D10, %zu line(s)", slot,
+            distCm / 100.f, static_cast<double>(ms - g_r.waitStart) / 1000.0, g_r.steps.size());
+}
+
+// Nobody came by the wait's end: PK_SUB_DELIVERY (spent: the box alone), then they go.
+void PkDeliver(int64_t ms) {
+    g_r.gokuSlot = -1;
+    g_r.steps.clear();
+    g_r.next = 0;
+    if (PkMay(N::kPkSceneDelivery)) {
+        g_r.steps = PkSteps(N::kPkSceneDelivery, -1, -1, kPkDeliveryBoxLine);
+        PkMark(N::kPkSceneDelivery);
+    }
+    g_r.talkBuilt = true;
+    SetPhase(kPhTalk);
+    g_r.talkSince = ms;
+    g_r.nextLineAt = std::max(ms + kLineGapMs, g_r.waitLineEnd + kLineGapMs);
+    UE_LOGI("vegeta_drop: no Goku came to Piccolo + Krillin in %.0f s -- PK_SUB_DELIVERY, %zu line(s)",
+            static_cast<double>(ms - g_r.waitStart) / 1000.0, g_r.steps.size());
+}
+
+void PkWaitTick(int64_t ms) {
+    const int64_t now = NowMs();
+    if (now >= g_r.nextArriveCheck) {
+        g_r.nextArriveCheck = now + kArriveCheckMs;
+        const std::vector<Player> gokus = LiveGokus();
+        const Player* nearest = nullptr;
+        float nd = 1e30f;
+        for (const Player& p : gokus) {
+            const float d = Dist2D(p.at, g_c.pos);
+            if (d < nd) { nd = d; nearest = &p; }
+        }
+        if (nearest) g_r.gokuSlot = nearest->slot;   // they face the nearest Goku
+        if (nearest && nd <= kGokuArriveCm && std::fabs(nearest->at.z - g_c.pos.z) <= kGokuArriveDzCm) {
+            if (g_r.meetSlot < 0 && ms >= g_r.waitLineEnd) {
+                PkArriveTalk(ms, nearest->slot, nd);
+                return;
+            }
+            if (g_r.pkGokuPending < 0)
+                UE_LOGI("vegeta_drop: a Goku (slot %d) came mid-%s -- his talk once it is said", nearest->slot,
+                        g_r.meetSlot >= 0 ? "meet" : "line");
+            g_r.pkGokuPending = nearest->slot;
+        }
+        if (g_r.pkGokuPending < 0) PkMaybeStartMeet(ms);
+    }
+    if (float my = 0.f; MeetFaceYaw(my)) g_c.yaw = my;
+    else g_c.yaw = WaitFaceYaw();
+    PkTalkDone(ms);
+    if (PkTickMeet(ms)) return;
+    if (g_r.pkGokuPending >= 0) {
+        if (ms < g_r.waitLineEnd + kLineGapMs) return;
+        Pt at{};
+        if (BodyAt(g_r.pkGokuPending, at)) PkArriveTalk(ms, g_r.pkGokuPending, Dist2D(at, g_c.pos));
+        else g_r.pkGokuPending = -1;
+        return;
+    }
+    // PK_ARRIVE: line k at a third of the wait each (the meets pause the wait's clock), never over a line.
+    if (g_r.pkArriveOn && g_r.pkArriveSaid < kPkArriveLines) {
+        const int k = g_r.pkArriveSaid + 1;
+        const int64_t due = g_r.waitStart + static_cast<int64_t>(k - 1) * g_r.waitLen / kPkArriveLines;
+        if (ms >= due && ms >= g_r.waitLineEnd + kWaitLineGapMs && ms >= g_r.lineEndAt + kLineGapMs) {
+            const uint8_t sc = PkSc(N::kPkSceneArrive);
+            const int sp = PkSpeaker(RoleOf(sc, 0, k), -1, -1);
+            g_r.pkArriveSaid = k;
+            if (k == 1) PkMark(N::kPkSceneArrive);
+            if (sp >= 0) g_r.waitLineEnd = ms + PkLine(Step{sc, static_cast<uint8_t>(k), static_cast<uint8_t>(sp), false}, ms);
+        }
+        return;
+    }
+    if (ms >= std::max(g_r.waitStart + g_r.waitLen, g_r.waitLineEnd + kWaitLineGapMs)) PkDeliver(ms);
+}
+
+void PkTalkTick(int64_t ms) {
+    g_c.yaw = FaceYaw();
+    if (g_r.boxAt != 0 && ms >= g_r.boxAt && !g_r.boxDone) {
+        g_r.boxDone = true;
+        g_r.boxAt = 0;
+        HostThrowBox(kThrowGentle);   // to the Goku who came (else set down at the pad)
+    }
+    PkTalkDone(ms);
+    if (g_r.next < g_r.steps.size()) {
+        if (ms < g_r.nextLineAt) return;
+        const Step st = g_r.steps[g_r.next++];
+        Pt at{};
+        if (!IsVisitorSpeaker(st.speaker) && !BodyAt(st.speaker, at)) {   // the Goku left: his line is skipped
+            UE_LOGI("vegeta_drop: %s line %u skipped -- slot %u is not here", SceneId(st.scene, 0).c_str(),
+                    static_cast<unsigned>(st.order), static_cast<unsigned>(st.speaker));
+            return;
+        }
+        const int len = PkLine(st, ms);
+        g_r.nextLineAt = ms + len + kLineGapMs;
+        if (st.box && !g_r.boxDone && g_r.boxAt == 0) PkHand(ms);
+        if (g_r.next >= g_r.steps.size()) g_r.talkEndAt = g_r.nextLineAt;
+        return;
+    }
+    // All said (or none): the box if it never went down, then a moment and they go.
+    if (!g_r.boxDone && g_r.boxAt == 0) {
+        PkHand(ms);
+        g_r.talkEndAt = std::max(g_r.talkEndAt, ms + ClipMs(kKindKrillin, kHand));
+        return;
+    }
+    if (g_r.boxAt != 0 || g_r.clipBackAt != 0) return;
+    if (ms >= std::max({g_r.talkEndAt, g_r.nextLineAt, g_r.lineEndAt + kLineGapMs}) + kAfterMs) {
+        SetPhase(kPhFloatUp);
+        g_r.upFrom = g_c.pos;
+        SetClip(kFloatUp, true);
+    }
+}
+
 void HostRun(int64_t dtMs) {
     const int64_t ms = EventMs();
     const int64_t inPhase = ms - g_r.phaseAt;
-    if (ms > kMaxVisitMs && (g_c.phase < kPhFloatUp || g_c.phase == kPhWait || g_c.phase == kPhAngry)) {
-        UE_LOGW("vegeta_drop: the visit ran past %lld s -- he leaves", static_cast<long long>(kMaxVisitMs / 1000));
+    // The PK visit's Goku talk alone is ~2.5 min (24 lines) after up to 2 min of wait and its meets: 3 min more.
+    const int64_t maxVisitMs = g_c.pk ? kMaxVisitMs + 3 * 60 * 1000 : kMaxVisitMs;
+    if (ms > maxVisitMs && (g_c.phase < kPhFloatUp || g_c.phase == kPhWait || g_c.phase == kPhAngry)) {
+        UE_LOGW("vegeta_drop: the visit ran past %lld s -- he leaves", static_cast<long long>(maxVisitMs / 1000));
         KeepFirstIfSaid();
         SetPhase(kPhFloatUp);
         g_r.upFrom = g_c.pos;
         SetClip(kFloatUp, true);
     }
-    CellCame(ms);   // Cell wins: VEG_EDGE 7 and he is off
-    if (g_c.phase == kPhWait || g_c.phase == kPhTalk) {
+    CellCame(ms);   // Cell wins: VEG_EDGE 7 and he is off (the PK visit: they go, no line)
+    if (!g_c.pk && (g_c.phase == kPhWait || g_c.phase == kPhTalk)) {
         if (const int64_t now = NowMs(); now >= g_r.nextEdgeCheck) {
             g_r.nextEdgeCheck = now + kEdgeCheckMs;
             WatchBox(ms);
@@ -2357,10 +2908,18 @@ void HostRun(int64_t dtMs) {
             g_r.waitSlotMs = std::max<int64_t>(1, g_r.waitLen / (kWaitLastLine - 1));
             g_r.nextLineAt = g_r.waitStart;
             HV::WorldWarm(kGokuSfx);
+            if (g_c.pk) {
+                g_r.pkArriveOn = PkMay(N::kPkSceneArrive);
+                g_r.nextLineAt = 0;
+            }
         }
         break;
     }
     case kPhWait: {
+        if (g_c.pk) {
+            PkWaitTick(ms);
+            break;
+        }
         const int64_t now = NowMs();
         if (now >= g_r.nextArriveCheck) {
             g_r.nextArriveCheck = now + kArriveCheckMs;
@@ -2479,6 +3038,10 @@ void HostRun(int64_t dtMs) {
         break;
     }
     case kPhTalk: {
+        if (g_c.pk) {
+            PkTalkTick(ms);
+            break;
+        }
         g_c.yaw = FaceYaw();
         if (g_r.boxAt != 0 && ms >= g_r.boxAt && !g_r.boxDone) {
             g_r.boxDone = true;
@@ -2594,6 +3157,28 @@ void PollTest() {
     g_r.forceNoShow = g_testEnv == 3;
 }
 
+// VOTVCOOP_PK_TEST=1: the substitute's visit ~20 s after each world load, a Goku in the session or not (nothing kept).
+void PollPkTest(int64_t now) {
+    if (g_pkTestEnv < 0) {
+        char* v = nullptr;
+        size_t n = 0;
+        g_pkTestEnv = (_dupenv_s(&v, &n, "VOTVCOOP_PK_TEST") == 0 && v && v[0] == '1') ? 1 : 0;
+        std::free(v);
+        if (g_pkTestEnv)
+            UE_LOGI("vegeta_drop: VOTVCOOP_PK_TEST=1 -- Piccolo + Krillin come ~%lld s after each world load",
+                    static_cast<long long>(kPkTestDelayMs / 1000));
+    }
+    if (!g_pkTestEnv || !g_worldIn || g_pkTestDone || now < g_pkTestAt) return;
+    g_pkTestDone = true;
+    const std::vector<Player> gokus = LiveGokus();
+    const Pt bay = DroneBay();
+    Player none{-1, false, nullptr, bay};
+    const Player* best = gokus.empty() ? &none : &gokus[0];
+    for (const Player& p : gokus)
+        if (Dist2D(p.at, bay) < Dist2D(best->at, bay)) best = &p;
+    HostStart(*best, N::kVegSceneDrop, "VOTVCOOP_PK_TEST", false, true);
+}
+
 void PollWeek() {
     if (!g_worldIn || !RowOn() || coop::perfect_cell::Active() || coop::majin_buu::Active()) return;
     int hour = -1;
@@ -2612,9 +3197,20 @@ void PollWeek() {
     const Player* best = &gokus[0];
     for (const Player& p : gokus)
         if (Dist2D(p.at, bay) < Dist2D(best->at, bay)) best = &p;
-    const uint8_t scene = g_visits > 0 ? N::kVegSceneDrop : N::kVegSceneFirst;
     g_firedWeek = week;
     g_lastDay = day;
+    // The substitute (Kam 12-11): his second visit of the save (the day-10 lunch when nothing slipped) is Piccolo +
+    // Krillin's. Vegeta's count is not moved (his next visit is his 2nd: VEG_DROP, the 2nd throw's force, his bags);
+    // 'p1' in the week file keeps it from coming again, and the day gap counts from it.
+    if (g_visits == 1 && !g_pkDone) {
+        g_pkDone = true;
+        char pwhy[80];
+        std::snprintf(pwhy, sizeof(pwhy), "lunch, day %d (%02d:00): Vegeta's 2nd visit, the substitute", day, hour);
+        HostStart(*best, N::kVegSceneDrop, pwhy, true, true);
+        StoreSaveState();
+        return;
+    }
+    const uint8_t scene = g_visits > 0 ? N::kVegSceneDrop : N::kVegSceneFirst;
     char why[64];
     std::snprintf(why, sizeof(why), "lunch, day %d (%02d:00, every %d days)", day, hour, kVisitEveryDays);
     HostStart(*best, scene, why, true);   // BuildSteps marks the line it picked
@@ -2763,7 +3359,8 @@ void OnCellBeaten(int gokuSlot, float x, float y, float z) {
 void Install(coop::net::Session* session) { g_session.store(session, std::memory_order_release); }
 
 void Tick() {
-    HV::SetStory("vegeta", g_c.active);   // hero_voice's story priority: his visit owns the voices while it runs
+    HV::SetStory("vegeta", g_c.active && !g_c.pk);   // hero_voice's story priority: his visit owns the voices while it runs
+    HV::SetStory("pk", g_c.active && g_c.pk);        // ...and Piccolo + Krillin's
     auto* s = Sess();
     const int64_t now = NowMs();
     HV::SetStory("cell_secret", s && (g_secret.running || now < g_secretClientUntil));
@@ -2780,7 +3377,8 @@ void Tick() {
         if (!g_c.active) {
             if (now >= g_nextPoll) {
                 g_nextPoll = now + kPollMs;
-                PollTest();
+                PollPkTest(now);
+                if (!g_c.active) PollTest();
                 if (!g_c.active) PollWeek();
             }
         } else {
@@ -2809,24 +3407,19 @@ void Tick() {
     TickSounds(dt);
 }
 
-void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
-    auto* s = Sess();
-    if (!s) return;
-    if (s->role() == N::Role::Host) {   // the host runs him; a client sends its player's swing alone
-        if (p.op == N::kVegOpHit && senderSlot < coop::players::kMaxPeers) HostStruck(senderSlot, "a client's swing");
-        return;
-    }
-    if (p.op == N::kVegOpHit) return;
-    if (p.op == N::kVegOpSecret) {   // the Cell secret: a player's line alone, no visit of his
-        if (p.scene != N::kVegSceneCellSecret && p.scene != N::kVegSceneCellSecretReply) return;
-        if (p.speaker >= coop::players::kMaxPeers) return;
-        const int ms = PlayLine(p.scene, 0, p.order, p.speaker);
-        g_secretClientUntil = NowMs() + ms + kSecretStoryTailMs;
-        return;
-    }
+namespace {
+// CLIENT: a visit's cue -- Vegeta's (VegetaEvent) or, `pk`, Piccolo + Krillin's (StoryEvent, its scene made internal
+// and both clips in `clip`).
+void ApplyCue(const coop::net::VegetaEventPayload& p, bool pk) {
     const bool placeOk = std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(p.yaw) &&
                          std::fabs(p.x) <= 1e7f && std::fabs(p.y) <= 1e7f && std::fabs(p.z) <= 1e7f;
-    if (!placeOk || p.clip >= kClips) return;
+    const uint8_t clip = pk ? static_cast<uint8_t>(p.clip & 0x0F) : p.clip;
+    const uint8_t clip2 = pk ? static_cast<uint8_t>(p.clip >> 4) : kStandV01Loop;
+    if (!placeOk || clip >= kClips || clip2 >= kClips) return;
+    if (g_c.active && g_c.pk != pk) {   // the other visitor's cue: the copy here is stale
+        if (p.op == N::kVegOpEnd) return;
+        EndLocal("the host's visitor changed");
+    }
     const Pt at{p.x, p.y, p.z};
     switch (p.op) {
     case N::kVegOpEnd:
@@ -2846,7 +3439,7 @@ void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
     }
     if (!g_c.active) {
         if (p.phase == kPhEnded) return;
-        BeginLocal(at, p.eventMs);
+        BeginLocal(at, p.eventMs, pk);
         g_c.pos = at;
         g_c.yaw = p.yaw;
     } else {
@@ -2857,12 +3450,54 @@ void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
     g_c.target = at;
     g_c.targetYaw = p.yaw;
     g_c.phase = p.phase;
-    g_c.clip = p.clip;
+    g_c.clip = clip;
+    if (pk) g_c.clip2 = clip2;
     g_c.clipSeq = p.clipSeq;
     if (p.op == N::kVegOpLine) {
         g_c.pos = at;   // the line comes from where he is
-        PlayLine(p.scene, p.arc <= N::kVegArcMax ? p.arc : 0, p.order, p.speaker);
+        PlayLine(p.scene, !pk && p.arc <= N::kVegArcMax ? p.arc : 0, p.order, p.speaker);
     }
+}
+}  // namespace
+
+void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
+    auto* s = Sess();
+    if (!s) return;
+    if (s->role() == N::Role::Host) {   // the host runs him; a client sends its player's swing alone
+        if (p.op == N::kVegOpHit && senderSlot < coop::players::kMaxPeers) HostStruck(senderSlot, "a client's swing");
+        return;
+    }
+    if (p.op == N::kVegOpHit) return;
+    if (p.op == N::kVegOpSecret) {   // the Cell secret: a player's line alone, no visit of his
+        if (p.scene != N::kVegSceneCellSecret && p.scene != N::kVegSceneCellSecretReply) return;
+        if (p.speaker >= coop::players::kMaxPeers) return;
+        const int ms = PlayLine(p.scene, 0, p.order, p.speaker);
+        g_secretClientUntil = NowMs() + ms + kSecretStoryTailMs;
+        return;
+    }
+    ApplyCue(p, false);
+}
+
+void OnStoryCue(const coop::net::StoryEventPayload& sp) {
+    auto* s = Sess();
+    if (!s || s->role() == N::Role::Host || sp.event != N::kStoryEventPk) return;
+    if (sp.op != N::kStoryOpStart && sp.op != N::kStoryOpPose && sp.op != N::kStoryOpLine && sp.op != N::kStoryOpEnd)
+        return;
+    if (sp.op == N::kStoryOpLine && sp.scene > N::kPkSceneLast) return;
+    N::VegetaEventPayload p{};
+    p.op = sp.op;
+    p.phase = sp.phase;
+    p.clip = sp.clip;
+    p.clipSeq = sp.clipSeq;
+    p.scene = sp.op == N::kStoryOpLine ? PkSc(sp.scene) : 0;
+    p.order = sp.order;
+    p.speaker = sp.speaker;
+    p.eventMs = sp.eventMs;
+    p.x = sp.x;
+    p.y = sp.y;
+    p.z = sp.z;
+    p.yaw = sp.yaw;
+    ApplyCue(p, true);
 }
 
 void QueueConnectBroadcastForSlot(int slot) {
@@ -2886,7 +3521,7 @@ void OnDisconnect() {
 }
 
 void OnLocalSwing(void* player) {
-    if (!g_c.active || !player || (g_c.phase != kPhWait && g_c.phase != kPhTalk)) return;
+    if (!g_c.active || g_c.pk || !player || (g_c.phase != kPhWait && g_c.phase != kPhTalk)) return;
     const Pt me = PlaceOf(player);
     const Pt chest{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet};
     if (Dist3D(me, chest) > kSwingReachCm) return;

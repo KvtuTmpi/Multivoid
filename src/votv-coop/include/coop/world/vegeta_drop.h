@@ -39,6 +39,15 @@
 // Testing: VOTVCOOP_VEGETA_TEST=1 on the host starts a visit once per world load as soon as a Goku is in the session,
 // whatever the week, the hour or the row (=2: the later-visit scene; =3: nobody counts as coming, a 20 s wait, then the
 // throw and the blast). A test visit writes nothing to disk.
+// The substitute (Kam 12-11): his second visit of a save (the day-10 lunch) Vegeta does not come; Piccolo (Cell Saga)
+// and Krillin fly in instead and run the same visit with two copies (SK_Piccolo / SK_Krillin from the pk pak, Krillin
+// beside Piccolo): PK_ARRIVE 1-3 called over the wait (heard map-wide, as his late yells are), the meets (PK_MEET_JACK
+// / _MIKU / _LINK / _ANY, same rules, a meet running when a Goku comes is said out, then the Goku talk), a Goku within
+// 4 m: PK_SUB_GOKU_D10 (24 lines, GOKU at that Goku's body, Krillin hands the box over on line 2), else after the wait
+// PK_SUB_DELIVERY 1-6 (the box left on line 4) and they fly off. No VEG_EDGE lines, no throw, no blast. Each PK scene
+// is said once per save (coop::story_once). It rides StoryEvent (kStoryEventPk). Vegeta's visit count is not moved by
+// it (his day-15 visit is his 2nd), the week file keeps 'p1' once it came, and the day gap counts from it.
+// VOTVCOOP_PK_TEST=1 on the host: the PK visit ~20 s after each world load, with or without a Goku (writes nothing).
 // Game thread.
 
 #pragma once
@@ -48,6 +57,7 @@
 namespace coop::net {
 class Session;
 struct VegetaEventPayload;
+struct StoryEventPayload;
 }  // namespace coop::net
 
 namespace coop::vegeta_drop {
@@ -56,6 +66,8 @@ void Install(coop::net::Session* session);    // session start
 void Tick();                                  // every frame of a session, both roles
 // From the wire: on a client the host's cue; on the host a client's request (kVegOpHit), `senderSlot` its slot.
 void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot);
+// CLIENT: the host's cue of the Piccolo + Krillin visit (StoryEvent, kStoryEventPk).
+void OnStoryCue(const coop::net::StoryEventPayload& p);
 // Every peer, its own player's swing (perfect_cell's attack watch passes it on): within reach of his copy, a hit.
 void OnLocalSwing(void* player);
 void QueueConnectBroadcastForSlot(int slot);  // HOST: a joiner is told of a visit in progress

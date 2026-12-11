@@ -47,7 +47,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // event by its `event` byte).
 // Kam 12-11 local build: 2912 -> 2913 (LinkOcarina, kind byte 115: Link's ocarina songs; hero_voice's HeroCue kinds
 // 21..26, the ocarina's notes, songs, chime, sparkle, error and Saria's music).
-inline constexpr uint16_t kProtocolVersion = 2913;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina
+// Kam 12-11 local build: 2913 -> 2914 (StoryEvent: kStoryEventPk, Piccolo + Krillin's substitute delivery for Vegeta's
+// second visit -- its scenes kPkScene*, kPkSpeakerKrillin, the two clips packed in `clip`).
+inline constexpr uint16_t kProtocolVersion = 2914;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1515,6 +1517,7 @@ enum class ReliableKind : uint8_t {
     // pose about ten times a second, each line (his own at his copy, a hero's at that player's body) and its end;
     // each peer shows its own copy of him. The food he eats is the host's props (prop sync carries their destroys).
     // A joiner is sent the start and the current pose at its connect replay. Never from a client; not relayed.
+    // kStoryEventPk: Piccolo + Krillin's substitute delivery (coop/world/vegeta_drop), the same shape with two copies.
     // StoryEventPayload.
     StoryEvent = 255,
 };
@@ -4672,6 +4675,19 @@ inline constexpr uint8_t kBuuSceneLeave  = 3;   // BUU_LEAVE 1-2: full, he flies
 inline constexpr uint8_t kBuuSceneGoku   = 4;   // BUU_GOKU 1-10: Buu, a Goku and King Kai (KAI at that Goku's body)
 inline constexpr uint8_t kBuuSceneReact  = 5;   // BUU_REACT 1-8: a hero's aside (1-2 Jack, 3-4 Miku, 5-6 Link, 7-8 Goku)
 inline constexpr uint8_t kBuuSceneLast   = kBuuSceneReact;
+// Piccolo + Krillin's substitute delivery (coop/world/vegeta_drop, Kam 12-11): Vegeta's visit shape with two visitors.
+// kStorySpeakerVisitor is Piccolo (at his copy), kPkSpeakerKrillin Krillin (at his); `clip` carries both clips, by
+// vegeta_drop's clip ids: Piccolo's in the low 4 bits, Krillin's in the high 4. Scenes: chatter.tsv's PK_*.
+inline constexpr uint8_t kStoryEventPk = 2;     // coop/world/vegeta_drop (the PK visit)
+inline constexpr uint8_t kPkSpeakerKrillin = 0xFE;
+inline constexpr uint8_t kPkSceneArrive   = 0;  // PK_ARRIVE 1-3: they call for someone to come get the food
+inline constexpr uint8_t kPkSceneMeetJack = 1;  // PK_MEET_JACK: a Handsome Jack walks up (JACK at that body)
+inline constexpr uint8_t kPkSceneMeetMiku = 2;  // PK_MEET_MIKU
+inline constexpr uint8_t kPkSceneMeetLink = 3;  // PK_MEET_LINK
+inline constexpr uint8_t kPkSceneMeetAny  = 4;  // PK_MEET_ANY: anyone else
+inline constexpr uint8_t kPkSceneGoku     = 5;  // PK_SUB_GOKU_D10 1-24: the 3-way talk (GOKU at that Goku's body)
+inline constexpr uint8_t kPkSceneDelivery = 6;  // PK_SUB_DELIVERY 1-6: no Goku came, they leave the box and go
+inline constexpr uint8_t kPkSceneLast     = kPkSceneDelivery;
 struct StoryEventPayload {
     uint8_t  event;      // 1 -- kStoryEvent*
     uint8_t  op;         // 1 -- kStoryOp*

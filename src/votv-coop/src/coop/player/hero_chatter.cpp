@@ -107,7 +107,7 @@ int64_t Cd(int64_t ms) {
 bool RowOn() { return CFG::ResolveFlag(coop::config_registry::rows::hero_chatter); }
 
 // ---- the data (chatter.tsv and friends) ----
-// Event: a world event's own script (VEG_*, CELL_SECRET*: vegeta_drop; BUU_*: majin_buu -- each plays it through
+// Event: a world event's own script (VEG_*, PK_*, CELL_SECRET*: vegeta_drop; BUU_*: majin_buu -- each plays it through
 // FindEventLine), never picked here.
 enum class Kind : uint8_t { Banter, Group, Night, Signal, Rain, CellIn, CellOut, LowHp, Kill, Solo, Event };
 struct Line {
@@ -267,6 +267,7 @@ Kind KindOf(const std::string& id) {
     if (u.rfind("VEG_", 0) == 0) return Kind::Event;
     if (u.rfind("CELL_SECRET", 0) == 0) return Kind::Event;   // vegeta_drop's Cell secret (Kam 12-11)
     if (u.rfind("BUU_", 0) == 0) return Kind::Event;          // majin_buu's visit (Kam 12-11; BUU_VOICE_TEST too)
+    if (u.rfind("PK_", 0) == 0) return Kind::Event;           // vegeta_drop's Piccolo + Krillin visit (Kam 12-11)
     if (u.rfind("NIGHT_", 0) == 0) return Kind::Night;
     if (u.rfind("SIGNAL_", 0) == 0) return Kind::Signal;
     if (u.rfind("RAIN_", 0) == 0) return Kind::Rain;

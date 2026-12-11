@@ -230,6 +230,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         net::StoryEventPayload se{};
         std::memcpy(&se, msg.payload, sizeof(se));
         if (se.event == net::kStoryEventBuu) coop::majin_buu::OnCue(se);
+        else if (se.event == net::kStoryEventPk) coop::vegeta_drop::OnStoryCue(se);
         break;
     }
     case net::ReliableKind::LinkOcarina: {
