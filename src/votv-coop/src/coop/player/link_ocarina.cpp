@@ -57,7 +57,10 @@ constexpr int kTagSpeed = 0x4C4B5053;  // 'LKPS'
 
 constexpr UINT kSlotKey = 'Q';           // Kam 12-11: Q takes it out and puts it away
 constexpr float kFlashS = 1.2f;          // the matched notes flash this long, as OoT
-constexpr int64_t kSariaMusicDelayMs = 6500;   // Lost Woods starts once Saria's fanfare (6.4 s) has played
+// Kam 12-11: every song plays a burst of its real OoT track (ocmusic<song+1>) once its fanfare (ocsong<song+1>) is over.
+// Fanfare lengths in ms (Suns, Storms, Epona, Zelda, Time, Saria, Healing) + a short beat.
+constexpr int64_t kSongFanfareMs[7] = {5190, 5360, 7790, 10170, 10220, 6400, 6120};
+constexpr int64_t kMusicBeatMs = 150;
 
 // --- songs: OoT's button patterns (decomp general.c), Healing from Majora's Mask --------------------------------------
 constexpr Note A = Note::A, D = Note::CDown, Rt = Note::CRight, L = Note::CLeft, U = Note::CUp;
@@ -96,7 +99,8 @@ int g_count = 0;
 int g_matched = -1;
 int64_t g_flashUntil = 0;
 uint32_t g_seq = 0;
-int64_t g_musicAt = 0;          // Saria's Lost Woods burst is due (0: none)
+int64_t g_musicAt = 0;          // the song's OoT track burst is due (0: none)
+int g_musicSong = 0;            // which song's track
 int64_t g_lastTick = 0;
 
 // The HUD's copy, under its own lock (the render thread reads it).
@@ -315,7 +319,7 @@ void Tick() {
     }
     if (g_musicAt != 0 && now >= g_musicAt) {
         g_musicAt = 0;
-        if (link) coop::hero_voice::PlayEventPick(HV::OcMusic, 0);
+        if (link) coop::hero_voice::PlayEventPick(HV::OcMusic, g_musicSong);
     }
     PublishHud();
     coop::link_bag::Tick(link);
@@ -378,7 +382,7 @@ void OnResult(const N::LinkOcarinaPayload& p) {
     if (p.slot != LocalSlot()) return;   // another Link's song: its sounds come as that body's cues
     if (p.result == N::kLinkResultOk) {
         coop::hero_voice::PlayEventPick(HV::OcSparkle, 0);
-        if (p.song == N::kLinkSongSaria) g_musicAt = NowMs() + kSariaMusicDelayMs;
+        if (p.song < 7) { g_musicSong = p.song; g_musicAt = NowMs() + kSongFanfareMs[p.song] + kMusicBeatMs; }
         return;
     }
     coop::hero_voice::PlayEventPick(HV::OcError, 0);
