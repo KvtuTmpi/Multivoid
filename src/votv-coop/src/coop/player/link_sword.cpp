@@ -22,6 +22,7 @@
 #include "coop/player/skin_registry.h"
 #include "ue_wrap/actors/inventory_item.h"
 #include "ue_wrap/actors/prop.h"
+#include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
@@ -521,44 +522,65 @@ float Dot(V3 a, V3 b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
 V3 Cross(V3 a, V3 b) { return {a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X}; }
 bool Norm(V3& a) { const float l = std::sqrt(Dot(a, a)); if (l < 1e-4f) return false; a = Mul(a, 1.f / l); return true; }
 
-V3 SocketLoc(void* comp, const wchar_t* bone) {
-    static void* s_fn = nullptr;
-    if (!s_fn) if (void* c = R::FindClass(L"SceneComponent")) s_fn = R::FindFunction(c, L"GetSocketLocation");
-    if (!s_fn) return {};
-    ue_wrap::ParamFrame f(s_fn);
-    const R::FName n = ue_wrap::fname_utils::StringToFName(bone);
-    f.SetRaw(L"InSocketName", &n, sizeof(n));
-    return ue_wrap::Call(comp, f) ? f.Get<V3>(L"ReturnValue") : V3{};
+// The fist's two points on one skeletal mesh: false unless both bones read and lie a hand's width apart (Kam's 12-11
+// test: mesh_playerVisible gave hand_R and finger_3_1_R 0.1 cm apart, so its bones are not the posed ones).
+bool FistOn(void* mesh, V3& hand, V3& mid) {
+    if (!mesh || !R::IsLive(mesh)) return false;
+    if (!E::GetBoneWorldLocationByName(mesh, L"hand_R", hand) || !E::GetBoneWorldLocationByName(mesh, L"finger_3_1_R", mid))
+        return false;
+    const V3 d = Sub(mid, hand);
+    const float len = std::sqrt(Dot(d, d));
+    return len > 2.f && len < 40.f;
 }
 
-// The peer's drawn sword in the puppet's right fist: grip in the palm (hand -> middle-finger root), blade forward
-// (the actor's forward with the hand's own direction taken out), the guard across the fist. World-placed each tick.
+// The peer's drawn sword in the puppet's right fist: grip in the palm, blade forward (the actor's forward with the
+// hand's own direction taken out), the guard across the fist, world scale 1. With no posed fist to read, the sword
+// stands blade-forward level at hand_R. World-placed each tick.
 bool PlaceHandSword(Rig& r, bool logIt) {
     static void *s_fwd = nullptr, *s_rot = nullptr, *s_set = nullptr, *s_scale = nullptr, *s_kml = nullptr;
     if (!s_fwd) if (void* c = R::FindClass(L"Actor")) s_fwd = R::FindFunction(c, L"GetActorForwardVector");
     if (!s_set || !s_scale) if (void* c = R::FindClass(L"SceneComponent")) {
         s_set = R::FindFunction(c, L"K2_SetWorldLocationAndRotation");
-        s_scale = R::FindFunction(c, L"GetComponentScale");
+        s_scale = R::FindFunction(c, L"SetWorldScale3D");
     }
     if (!s_rot) if (void* c = R::FindClass(L"KismetMathLibrary")) s_rot = R::FindFunction(c, L"MakeRotFromXZ");
     if (!s_kml) s_kml = R::FindClassDefaultObject(L"KismetMathLibrary");
     if (!s_fwd || !s_set || !s_rot || !s_kml || !PartLive(r.hand)) return false;
-    const V3 hand = SocketLoc(r.body, L"hand_R"), mid = SocketLoc(r.body, L"finger_3_1_R");
-    V3 a = Sub(mid, hand);
-    if (!Norm(a)) return false;
     ue_wrap::ParamFrame ff(s_fwd);
     if (!ue_wrap::Call(r.owner, ff)) return false;
     V3 fwd = ff.Get<V3>(L"ReturnValue");
-    V3 blade = Sub(fwd, Mul(a, Dot(fwd, a)));
-    if (!Norm(blade)) { blade = Sub(V3{0.f, 0.f, 1.f}, Mul(a, a.Z)); if (!Norm(blade)) return false; }
+    if (!Norm(fwd)) return false;
+    void* skel = ue_wrap::puppet::GetSkeletalMeshComponent(r.owner);
+    V3 hand{}, mid{};
+    const char* src = "puppet mesh";
+    bool fist = FistOn(skel, hand, mid);
+    if (!fist) { src = "mesh_playerVisible"; fist = FistOn(r.body, hand, mid); }
+    V3 a{}, blade = fwd, grip{};
+    if (fist) {
+        a = Sub(mid, hand);
+        Norm(a);
+        blade = Sub(fwd, Mul(a, Dot(fwd, a)));
+        if (!Norm(blade)) blade = fwd;
+        grip = Add(hand, Mul(Sub(mid, hand), 0.6f));
+    } else {
+        src = "no posed fist (blade level forward at hand_R)";
+        blade.Z = 0.f;
+        if (!Norm(blade)) return false;
+        if (!E::GetBoneWorldLocationByName(skel ? skel : r.body, L"hand_R", grip)) return false;
+        a = V3{0.f, 0.f, -1.f};
+    }
     V3 width = Cross(a, blade);
-    if (!Norm(width)) return false;
+    if (!Norm(width)) { width = Cross(V3{0.f, 0.f, 1.f}, blade); if (!Norm(width)) return false; }
     ue_wrap::ParamFrame rf(s_rot);
     rf.Set<V3>(L"X", width);
     rf.Set<V3>(L"Z", blade);
     if (!ue_wrap::Call(s_kml, rf)) return false;
     const ue_wrap::FRotator rot = rf.Get<ue_wrap::FRotator>(L"ReturnValue");
-    const V3 grip = Add(hand, Mul(Sub(mid, hand), 0.6f));
+    if (s_scale) {
+        ue_wrap::ParamFrame sf(s_scale);
+        sf.Set<V3>(L"NewScale", V3{1.f, 1.f, 1.f});
+        ue_wrap::Call(r.hand.comp, sf);
+    }
     ue_wrap::ParamFrame sf(s_set);
     sf.Set<V3>(L"NewLocation", grip);
     sf.Set<ue_wrap::FRotator>(L"NewRotation", rot);
@@ -566,13 +588,12 @@ bool PlaceHandSword(Rig& r, bool logIt) {
     sf.Set<bool>(L"bTeleport", true);
     if (!ue_wrap::Call(r.hand.comp, sf)) return false;
     if (logIt) {
-        V3 sc{};
-        if (s_scale) { ue_wrap::ParamFrame g(s_scale); if (ue_wrap::Call(r.hand.comp, g)) sc = g.Get<V3>(L"ReturnValue"); }
-        const V3 tip = Add(grip, Mul(blade, 82.6f * sc.Z)), butt = Sub(grip, Mul(blade, 19.2f * sc.Z));
-        UE_LOGI("link_sword: peer hand sword placed: grip (%.0f %.0f %.0f) tip (%.0f %.0f %.0f) pommel (%.0f %.0f %.0f) "
-                "length %.0f cm, world scale (%.2f %.2f %.2f), hand->finger %.1f cm",
-                grip.X, grip.Y, grip.Z, tip.X, tip.Y, tip.Z, butt.X, butt.Y, butt.Z, 101.8f * sc.Z, sc.X, sc.Y, sc.Z,
-                std::sqrt(Dot(Sub(mid, hand), Sub(mid, hand))));
+        const V3 tip = Add(grip, Mul(blade, 82.6f)), butt = Sub(grip, Mul(blade, 19.2f));
+        const V3 d = Sub(mid, hand);
+        UE_LOGI("link_sword: peer hand sword placed from %s: grip (%.0f %.0f %.0f) tip (%.0f %.0f %.0f) pommel (%.0f %.0f %.0f) "
+                "length 102 cm at scale 1, blade dir (%.2f %.2f %.2f), actor fwd (%.2f %.2f %.2f), hand->finger %.1f cm",
+                src, grip.X, grip.Y, grip.Z, tip.X, tip.Y, tip.Z, butt.X, butt.Y, butt.Z, blade.X, blade.Y, blade.Z,
+                fwd.X, fwd.Y, fwd.Z, std::sqrt(Dot(d, d)));
     }
     return true;
 }
