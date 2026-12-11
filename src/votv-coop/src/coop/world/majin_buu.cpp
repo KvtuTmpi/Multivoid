@@ -181,6 +181,21 @@ constexpr float kStepRangeCm = 2200.f;
 constexpr float kStepContactS[] = {0.034f, 0.532f};
 constexpr float kStepMinMoveCm = 25.f;        // less since the last contact: he is held (a wall), no step
 
+// ---- his music (Kam 12-11: "(40% Volume to not over power Dialoge) For when Buu appears... and Dogsong when he
+// starts to walk for food") ----
+// perfect_cell's music (a SleepLoop world clip, world-wide, looping, WorldGain fades), on channels of its own so it
+// never touches Cell's channel 0 when Cell comes and Buu leaves: buu.sleeploop1.wav (the Majin theme, cut to 180 s,
+// buu_event/scripts/make_music.py) from his float down, at the event's clock like Cell's; buu.sleeploop2.wav
+// (Dogsong) once he walks for food (kPhApproach on), crossfaded in, from where this peer first saw the walk (a joiner:
+// from its start); both faded out when he leaves (kPhLeave on, Cell's coming included) or the visit ends here. World
+// channels are not story voices: his own lines (SetStory "buu") never mute it, and 0.4 keeps the dialogue on top.
+// Nothing goes on the wire: every peer plays it from the phase its pose stream carries.
+constexpr int kThemeChannel = 5, kDogChannel = 6;
+constexpr int kThemePick = 0, kDogPick = 1;   // buu.sleeploop1 / buu.sleeploop2 (sorted)
+constexpr float kMusicGain = 0.4f;
+constexpr int64_t kCrossfadeMs = 1500;
+constexpr int64_t kMusicFadeMs = 2000;
+
 // ---- the door (perfect_cell's BashDoors; he pushes it open) ----
 constexpr float kDoorHitDamage = 40.f;
 constexpr int kDoorHits = 1;
@@ -1179,6 +1194,49 @@ void TickSteps() {
         HV::WorldRange(kStepChannel, kStepRangeCm);
 }
 
+// Every peer: his music (see kThemeChannel). Kept apart from g_c so a fade outlives the visit's end (EndLocal).
+struct Track { bool on = false; int64_t from = 0, fadeFrom = 0, fadeInMs = 0; };
+Track g_theme, g_dog;
+
+// A track this peer no longer wants: faded to nothing over `ms` from the first tick it is unwanted, then stopped.
+void FadeTrack(Track& t, int channel, int64_t now, int64_t ms) {
+    t.from = 0;
+    if (!t.on) return;
+    if (t.fadeFrom == 0) t.fadeFrom = now;
+    const float k = 1.f - static_cast<float>(now - t.fadeFrom) / static_cast<float>(ms);
+    if (k > 0.f) { HV::WorldGain(channel, kMusicGain * k); return; }
+    HV::WorldStop(channel);
+    t = Track{};
+}
+
+// A track this peer wants: started (or started again, after a device reopen or a warm-up, as Cell's) `offsetMs` into
+// it, at kMusicGain once `fadeInMs` (taken when it is first wanted) from then have passed.
+void WantTrack(Track& t, int channel, int pick, int64_t now, int64_t offsetMs, int64_t fadeInMs) {
+    t.fadeFrom = 0;
+    if (t.from == 0) { t.from = now; t.fadeInMs = fadeInMs; }
+    const float k = t.fadeInMs <= 0 ? 1.f
+                                    : std::min(1.f, static_cast<float>(now - t.from) / static_cast<float>(t.fadeInMs));
+    if (!HV::WorldPlaying(channel)) {
+        HV::WorldWarm(kBuuSfx);
+        t.on = HV::WorldPlay(channel, kBuuSfx, HV::Event::SleepLoop, pick, true, 0.f, 0.f, 0.f, kMusicGain * k,
+                             static_cast<uint32_t>(std::max<int64_t>(0, offsetMs))) >= 0;
+        return;
+    }
+    t.on = true;
+    HV::WorldGain(channel, kMusicGain * k);
+}
+
+void TickMusic(int64_t now) {
+    const bool on = g_c.active && g_c.phase >= kPhDescend && g_c.phase < kPhLeave;
+    const bool walking = on && g_c.phase >= kPhApproach;
+    if (on && !walking) WantTrack(g_theme, kThemeChannel, kThemePick, now, now - g_c.startAt, 0);
+    else FadeTrack(g_theme, kThemeChannel, now, walking ? kCrossfadeMs : kMusicFadeMs);
+    // crossfaded in under the theme's fade; a joiner who comes in mid-walk (no theme here) gets it at once
+    if (walking) WantTrack(g_dog, kDogChannel, kDogPick, now, g_dog.from ? now - g_dog.from : 0,
+                           g_theme.on ? kCrossfadeMs : 0);
+    else FadeTrack(g_dog, kDogChannel, now, kMusicFadeMs);
+}
+
 // The copy follows its pose (a client eases toward the host's) and plays the clip the pose names.
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
@@ -1914,6 +1972,7 @@ void Install(coop::net::Session* session) { g_session.store(session, std::memory
 
 void Tick() {
     HV::SetStory("buu", g_c.active);   // hero_voice's story priority: his visit owns the voices while it runs
+    TickMusic(NowMs());                // before every early return: a fade goes on past the visit's end
     auto* s = Sess();
     if (!s) return;
     const int64_t now = NowMs();
