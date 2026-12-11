@@ -17,6 +17,8 @@
 #include "coop/player/hero_voice.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
+#include "coop/session/player_handshake.h"
 #include "coop/player/skin_registry.h"
 #include "ue_wrap/actors/inventory_item.h"
 #include "ue_wrap/actors/prop.h"
@@ -69,7 +71,15 @@ constexpr int kTagInsert = 0x4C4B5331, kTagDrop = 0x4C4B5332, kTagThrow = 0x4C4B
 
 constexpr UINT kSlotKey = 'B';   // OoT's sword button; VotV binds nothing to B
 constexpr const wchar_t* kSwordMeshPath = L"/Game/Mods/VOTVCoop/link_sword/SM_MasterSword.SM_MasterSword";
-constexpr const wchar_t* kSwordMeshName = L"SM_MasterSword";
+// Round 2 (Kam 12-11: "Untextured and floating", "Doesnt he have a sheathed and unsheathed"): the skin's baked back
+// sheath is gone from oot_link_adult_skin.pak; each Link body (the own one and every peer's puppet) carries attached
+// static meshes instead, in the bone frames the baked sheath had (the skin's own scale, link_sword\model\
+// build_meshes.py): the full sheath while the sword is put away, the empty one while it is drawn, and on a peer's
+// puppet the drawn sword in its right hand (the hand lane's mirror of it, placed in the view frame, is hidden).
+constexpr const wchar_t* kSheathFullPath = L"/Game/Mods/VOTVCoop/link_sword/SM_LinkSheathFull.SM_LinkSheathFull";
+constexpr const wchar_t* kSheathEmptyPath = L"/Game/Mods/VOTVCoop/link_sword/SM_LinkSheathEmpty.SM_LinkSheathEmpty";
+constexpr const wchar_t* kHandSwordPath = L"/Game/Mods/VOTVCoop/link_sword/SM_MasterSwordHand.SM_MasterSwordHand";
+constexpr int64_t kRigRetryMs = 2000;      // a body whose attachments did not make: tried again this often
 constexpr const wchar_t* kCrowbarClass = L"prop_crowbar_C";
 constexpr const wchar_t* kCrowbarPath = L"/Game/objects/prop_crowbar.prop_crowbar_C";
 constexpr const wchar_t* kSwordPropName = L"link_master_sword";   // the hand actor's prop name: the peers' marker
@@ -312,8 +322,21 @@ void InstallWatches() {
 
 // The game's own hold of a crowbar entry that lives in no hotbar slot: the current hand item goes back to its slot as
 // on any hotbar switch, and the crowbar's hand actor, weapon row and montage come up.
+bool HandIsSelectedSlotItem(void* me, void* hand);   // below
+
 bool Draw(void* me, bool sound) {
     if (SwordInHand(me)) return true;
+    // Never swap out something the game cannot put back: a carried prop, or a hand item that is not the selected
+    // slot's own (Kam 12-11: R-held suitcase, B, a hotbar click, and the suitcase was gone).
+    E::MainPlayerGrabState gs{};
+    if (E::ReadMainPlayerGrabState(me, gs) && (gs.grabbingActor || (gs.mainHand && !HandIsSelectedSlotItem(me, gs.mainHand)))) {
+        coop::hero_voice::PlayEventPick(HV::OcError, 0);
+        coop::chat_feed::Push(std::string(gs.grabbingActor ? "Let go of what you're carrying before drawing the Master Sword"
+                                                           : "Put away what's in your hand before drawing the Master Sword"),
+                              coop::chat_feed::Keep::Transient);
+        UE_LOGI("link_sword: no draw -- the hand is busy (carry %p, hand %p)", gs.grabbingActor, gs.mainHand);
+        return false;
+    }
     namespace II = ue_wrap::inventory_item;
     if (!II::Resolve()) { UE_LOGW("link_sword: no draw -- the inventory entry layout is not resolved yet"); return false; }
     void* fn = R::FindDispatchFunctionCached(R::ClassOf(me), L"better_holdItem_mainhand");
@@ -379,16 +402,189 @@ void PutAway(void* me, bool sound, bool reselect, const char* why) {
     UE_LOGI("link_sword: the Master Sword is put away (%s)", why);
 }
 
-// The remote Links' swords: each peer's mirror of a hand actor named link_master_sword shows the sword.
-void TickMirrors() {
+// --- the back sheath and a peer's drawn sword: static meshes attached to each Link body -------------------------
+
+struct CachedMesh { const wchar_t* path; void* obj = nullptr; int32_t idx = -1; bool warned = false; };
+CachedMesh g_full{kSheathFullPath}, g_empty{kSheathEmptyPath}, g_handSword{kHandSwordPath};
+
+void* MeshOf(CachedMesh& m) {
+    if (m.obj && R::IsLiveByIndex(m.obj, m.idx)) return m.obj;
+    m.obj = ue_wrap::asset_load::LoadObjectByPath(m.path);
+    m.idx = m.obj ? R::InternalIndexOf(m.obj) : -1;
+    if (!m.obj && !m.warned) { m.warned = true; UE_LOGW("link_sword: %ls did not load (link_sword.pak missing?)", m.path); }
+    return m.obj;
+}
+
+struct Part { void* comp = nullptr; int32_t idx = -1; int shown = -1; };
+struct Rig {
+    void* owner = nullptr; int32_t ownerIdx = -1;   // the body's actor (the own pawn or a puppet)
+    void* body = nullptr; int32_t bodyIdx = -1;     // its mesh_playerVisible
+    Part full, empty, hand;
+    int64_t failAt = 0;
+};
+Rig g_rigs[coop::players::kMaxPeers + 1];   // by peer slot; [kMaxPeers] is the own body
+void* g_hiddenMirror[coop::players::kMaxPeers] = {};
+
+bool PartLive(const Part& p) { return p.comp && R::IsLiveByIndex(p.comp, p.idx); }
+
+void* BodyOf(void* owner) {
+    static R::InstanceOffset sBody{L"mesh_playerVisible"};
+    const int32_t o = owner ? sBody.Of(owner) : -1;
+    void* c = o < 0 ? nullptr : *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(owner) + o);
+    return c && R::IsLive(c) ? c : nullptr;
+}
+
+// A StaticMeshComponent on `owner`, attached to `body`'s `bone` with its location and rotation snapped to the bone
+// and its world scale kept (the skeleton's root carries x100; the meshes are authored in cm in the bone's frame), as
+// goku_quirks makes the Goku arms. Null (logged) when any step fails.
+void* MakePart(void* owner, void* body, const wchar_t* bone, void* mesh) {
+    static void *s_add = nullptr, *s_fin = nullptr, *s_att = nullptr, *s_smCls = nullptr;
+    if (!s_add || !s_fin)
+        if (void* ac = R::FindClass(L"Actor")) {
+            s_add = R::FindFunction(ac, L"AddComponentByClass");
+            s_fin = R::FindFunction(ac, L"FinishAddComponent");
+        }
+    if (!s_att) if (void* sc = R::FindClass(L"SceneComponent")) s_att = R::FindFunction(sc, L"K2_AttachToComponent");
+    if (!s_smCls) s_smCls = R::FindClass(L"StaticMeshComponent");
+    if (!s_add || !s_fin || !s_att || !s_smCls || !mesh) return nullptr;
+    ue_wrap::FTransform rel{};
+    ue_wrap::ParamFrame add(s_add);
+    if (!add.valid() || !add.Set<void*>(L"Class", s_smCls)) return nullptr;
+    add.Set<bool>(L"bManualAttachment", true);
+    add.SetRaw(L"RelativeTransform", &rel, sizeof(rel));
+    add.Set<bool>(L"bDeferredFinish", true);
+    if (!ue_wrap::Call(owner, add)) return nullptr;
+    void* comp = add.Get<void*>(L"ReturnValue");
+    if (!comp || !R::IsLive(comp)) return nullptr;
+    ue_wrap::ParamFrame fin(s_fin);
+    fin.Set<void*>(L"Component", comp);
+    fin.Set<bool>(L"bManualAttachment", true);
+    fin.SetRaw(L"RelativeTransform", &rel, sizeof(rel));
+    ue_wrap::Call(owner, fin);
+    E::SetStaticMesh(comp, mesh);
+    const R::FName sock = ue_wrap::fname_utils::StringToFName(bone);
+    ue_wrap::ParamFrame att(s_att);
+    att.Set<void*>(L"Parent", body);
+    att.SetRaw(L"SocketName", &sock, sizeof(sock));
+    att.Set<uint8_t>(L"LocationRule", 2);   // SnapToTarget
+    att.Set<uint8_t>(L"RotationRule", 2);   // SnapToTarget
+    att.Set<uint8_t>(L"ScaleRule", 1);      // KeepWorld: 1, not the bone's x100
+    att.Set<bool>(L"bWeldSimulatedBodies", false);
+    const bool attached = ue_wrap::Call(comp, att) && att.Get<bool>(L"ReturnValue");
+    if (!attached) {
+        UE_LOGW("link_sword: an attachment did not attach to %ls -- removed", bone);
+        E::DestroyComponent(comp, owner);
+        return nullptr;
+    }
+    return comp;
+}
+
+void DropPart(Part& p, void* owner, bool ownerLive) {
+    if (PartLive(p) && ownerLive) E::DestroyComponent(p.comp, owner);
+    p = Part{};
+}
+
+void DropRig(Rig& r) {
+    const bool live = r.owner && R::IsLiveByIndex(r.owner, r.ownerIdx);
+    DropPart(r.full, r.owner, live);
+    DropPart(r.empty, r.owner, live);
+    DropPart(r.hand, r.owner, live);
+    r.owner = r.body = nullptr;
+    r.ownerIdx = r.bodyIdx = -1;
+}
+
+void ShowPart(Part& p, bool on) {
+    if (!PartLive(p) || p.shown == (on ? 1 : 0)) return;
+    if (E::SetComponentVisible(p.comp, on, false)) p.shown = on ? 1 : 0;
+}
+
+bool EnsurePart(Part& p, const Rig& r, const wchar_t* bone, CachedMesh& m) {
+    if (PartLive(p)) return true;
+    p = Part{};
+    void* c = MakePart(r.owner, r.body, bone, MeshOf(m));
+    if (!c) return false;
+    p.comp = c;
+    p.idx = R::InternalIndexOf(c);
+    return true;
+}
+
+// One body: nothing unless it is a Link; else the sheath that matches the sword, and (a peer's) the sword in hand.
+void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, int64_t now) {
+    void* body = link && owner && R::IsLive(owner) ? BodyOf(owner) : nullptr;
+    if (!body) { if (r.owner) DropRig(r); return; }
+    if (owner != r.owner || body != r.body || !R::IsLiveByIndex(r.body, r.bodyIdx)) {
+        DropRig(r);
+        r.owner = owner; r.ownerIdx = R::InternalIndexOf(owner);
+        r.body = body; r.bodyIdx = R::InternalIndexOf(body);
+        r.failAt = 0;
+    }
+    if (!PartLive(r.full) || !PartLive(r.empty) || (handSword && !PartLive(r.hand))) {
+        if (r.failAt && now - r.failAt < kRigRetryMs) return;
+        bool ok = EnsurePart(r.full, r, L"pelvis", g_full) && EnsurePart(r.empty, r, L"pelvis", g_empty);
+        if (handSword) ok = EnsurePart(r.hand, r, L"hand_R", g_handSword) && ok;
+        r.failAt = ok ? 0 : now;
+    }
+    ShowPart(r.full, !drawn);
+    ShowPart(r.empty, drawn);
+    ShowPart(r.hand, handSword);
+}
+
+void TickRigs(void* me, bool localLink, int64_t now) {
     const uint8_t local = coop::players::Registry::Get().LocalPeerId();
     for (int s = 0; s < coop::players::kMaxPeers; ++s) {
-        if (s == local) continue;
-        void* m = coop::hand_item::MirrorActorForSlot(static_cast<uint8_t>(s));
-        if (!m || !R::IsLive(m)) continue;
-        if (ue_wrap::prop::GetPropNameString(m) != kSwordPropName) continue;
-        LookOn(ue_wrap::prop::GetStaticMesh(m));
+        void* actor = nullptr;
+        bool link = false, drawn = false;
+        if (s != local) {
+            coop::RemotePlayer* p = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(s));
+            actor = p ? p->GetActor() : nullptr;
+            link = actor && IsLinkSkin(coop::player_handshake::SkinForSlot(s));
+            void* m = coop::hand_item::MirrorActorForSlot(static_cast<uint8_t>(s));
+            drawn = m && R::IsLive(m) && ue_wrap::prop::GetPropNameString(m) == kSwordPropName;
+            // The lane's mirror sits where the peer's first-person hand is, not in the puppet's hand: hidden, and
+            // the puppet's own hand carries the sword.
+            if (drawn && g_hiddenMirror[s] != m && E::SetActorHiddenInGame(m, true)) g_hiddenMirror[s] = m;
+            if (!drawn && g_hiddenMirror[s]) {   // the same mirror now shows another item: shown again
+                if (m == g_hiddenMirror[s] && R::IsLive(m)) E::SetActorHiddenInGame(m, false);
+                g_hiddenMirror[s] = nullptr;
+            }
+        }
+        TickRig(g_rigs[s], actor, link, drawn, drawn, now);
     }
+    TickRig(g_rigs[coop::players::kMaxPeers], me, localLink, g_sword != nullptr || g_pryCrowbar != nullptr, false, now);
+}
+
+// --- what the hand holds before a draw (Kam 12-11: a carried suitcase was lost) ----------------------------------
+
+void* ReadPtr(void* obj, R::InstanceOffset& off) {
+    const int32_t o = obj ? off.Of(obj) : -1;
+    void* p = o < 0 ? nullptr : *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(obj) + o);
+    return p && R::IsLive(p) ? p : nullptr;
+}
+
+void* InventoryUi(void* me) {
+    static R::InstanceOffset sGm{L"gamemode"}, sUi{L"ui_fli_inventory"};
+    return ReadPtr(ReadPtr(me, sGm), sUi);
+}
+
+// Whether `hand` is the hand actor of the selected hotbar slot's own entry (same save key): the game's put-back then
+// writes it back to that slot, as any hotbar switch does. Anything else (a prop taken into the hand from the world,
+// or an unreadable layout) is not safe to swap out.
+bool HandIsSelectedSlotItem(void* me, void* hand) {
+    namespace II = ue_wrap::inventory_item;
+    void* ui = InventoryUi(me);
+    static R::InstanceOffset sSel{L"hotbarSelectedSlot"}, sInv{L"playerInventoryComponent"}, sArr{L"slotArray_A"};
+    void* inv = ReadPtr(ui, sInv);
+    const int32_t os = ui ? sSel.Of(ui) : -1;
+    const int32_t oa = inv ? sArr.Of(inv) : -1;
+    if (os < 0 || oa < 0 || !II::Resolve() || II::Stride() <= 0) return false;
+    const int32_t sel = *reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(ui) + os);
+    const uint8_t* arr = static_cast<const uint8_t*>(inv) + oa;
+    const uint8_t* data = *reinterpret_cast<uint8_t* const*>(arr);
+    const int32_t num = *reinterpret_cast<const int32_t*>(arr + sizeof(void*));
+    if (!data || sel < 0 || sel >= num) return false;
+    II::Item it;
+    if (!II::Read(data + static_cast<size_t>(sel) * II::Stride(), it) || II::IsEmpty(it) || it.key.empty()) return false;
+    return it.key == ue_wrap::prop::GetKeyString(hand);
 }
 
 }  // namespace
@@ -449,7 +645,7 @@ void Tick() {
     } else {
         g_redraw = false;
     }
-    TickMirrors();
+    TickRigs(me, link, now);
     PublishHud();
 }
 
