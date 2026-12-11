@@ -4674,7 +4674,8 @@ inline constexpr uint8_t kBuuScenePush   = 2;   // BUU_PUSH 1-4: a player shoved
 inline constexpr uint8_t kBuuSceneLeave  = 3;   // BUU_LEAVE 1-2: full, he flies off
 inline constexpr uint8_t kBuuSceneGoku   = 4;   // BUU_GOKU 1-10: Buu, a Goku and King Kai (KAI at that Goku's body)
 inline constexpr uint8_t kBuuSceneReact  = 5;   // BUU_REACT 1-8: a hero's aside (1-2 Jack, 3-4 Miku, 5-6 Link, 7-8 Goku)
-inline constexpr uint8_t kBuuSceneLast   = kBuuSceneReact;
+inline constexpr uint8_t kBuuSceneIdle   = 6;   // BUU_IDLE 1-10: hums and giggles as he walks (Kam 12-11), none until the rows land
+inline constexpr uint8_t kBuuSceneLast   = kBuuSceneIdle;
 // Piccolo + Krillin's substitute delivery (coop/world/vegeta_drop, Kam 12-11): Vegeta's visit shape with two visitors.
 // kStorySpeakerVisitor is Piccolo (at his copy), kPkSpeakerKrillin Krillin (at his); `clip` carries both clips, by
 // vegeta_drop's clip ids: Piccolo's in the low 4 bits, Krillin's in the high 4. Scenes: chatter.tsv's PK_*.

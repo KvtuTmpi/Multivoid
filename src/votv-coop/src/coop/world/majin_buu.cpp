@@ -163,6 +163,24 @@ constexpr int64_t kPushHoldMs = 700;          // the shove holds his walk this l
 constexpr int64_t kPushLineGapMs = 6000;
 constexpr int64_t kPushLookMs = 250;
 
+// ---- his idle mutters (Kam 12-11: "just to make him more annoying") ----
+// A BUU_IDLE line (chatter.tsv only) every kIdleMinMs..kIdleMaxMs while he walks, through the line queue like
+// BUU_EAT/BUU_PUSH (so never over another of his lines), at least kIdleAfterLineMs after any other line ends.
+constexpr int64_t kIdleMinMs = 6000, kIdleMaxMs = 12000;
+constexpr int64_t kIdleAfterLineMs = 3000;
+
+// ---- his footsteps (Kam 12-11: "he have walking sounds? (20% Volume ofc)") ----
+// buu.step1..4.wav (Kakarot's own field footsteps, carpet + wood, pitched down: buu_event/scripts/make_steps.py) on
+// hero_voice's world channel kStepChannel, at his feet, on every peer from its own copy: the walk clip's two foot
+// contacts (C000A_FLD_Run01_02LP's ATPlaySoundFootStep notifies, seconds into the 1.0 s clip) at its play rate, while
+// the walk shows in a ground phase and the copy really moved since the last contact. Nothing goes on the wire.
+constexpr const char* kBuuSfx = "buu";
+constexpr int kStepChannel = 4;               // perfect_cell/vegeta_drop have 0-3
+constexpr float kStepGain = 0.2f;
+constexpr float kStepRangeCm = 2200.f;
+constexpr float kStepContactS[] = {0.034f, 0.532f};
+constexpr float kStepMinMoveCm = 25.f;        // less since the last contact: he is held (a wall), no step
+
 // ---- the door (perfect_cell's BashDoors; he pushes it open) ----
 constexpr float kDoorHitDamage = 40.f;
 constexpr int kDoorHits = 1;
@@ -233,7 +251,8 @@ const ScriptLine kReact[] = {
     {"GOKU", "Huh. Never sensed anything like that before..."},
 };
 #define BUU_N(a) static_cast<int>(sizeof(a) / sizeof((a)[0]))
-const char* const kSceneIds[] = {"BUU_ARRIVE", "BUU_EAT", "BUU_PUSH", "BUU_LEAVE", "BUU_GOKU", "BUU_REACT"};
+const char* const kSceneIds[] = {"BUU_ARRIVE", "BUU_EAT", "BUU_PUSH", "BUU_LEAVE", "BUU_GOKU", "BUU_REACT",
+                                 "BUU_IDLE"};   // BUU_IDLE has no built-in script: chatter.tsv's rows or nothing
 static_assert(BUU_N(kSceneIds) == N::kBuuSceneLast + 1, "one chatter.tsv id per scene");
 
 const ScriptLine* ScriptOf(uint8_t scene, int order) {
@@ -320,6 +339,9 @@ struct Copy {
     bool spawnTried = false;
     int64_t nextSpawnAt = 0;
     bool placedVoice = false;     // his own line plays at his copy (ChatMoveAt follows him)
+    int64_t walkFrom = 0;         // this peer's clock when the walk clip started on the copy; 0: not walking
+    int64_t stepsDone = 0;        // foot contacts of this walk so far
+    Pt stepFrom{};                // where the last contact was
 };
 Copy g_c;
 ue_wrap::GcPin g_meshPin;
@@ -373,6 +395,9 @@ struct Run {
     int64_t pushHoldUntil = 0, nextPushLook = 0, nextPushLineAt = 0;
     int64_t lastPushAt[coop::players::kMaxPeers] = {};
     int lastPushLine = -1, lastEatLine = -1;
+    // the idle mutters
+    int64_t nextIdleAt = 0;
+    int lastIdleLine = -1;
     // the way out
     bool leaveQueued = false;
     Pt flyStart{};
@@ -385,6 +410,9 @@ int g_rollDay = -1;               // the game day the roll below is for
 int g_rollHour = -1;              // the hour he comes on g_rollDay; -1: not today
 int64_t g_nextPoll = 0;
 int g_testEnv = -1;
+// A VOTVCOOP_BUU_TEST run plays every scene each time and remembers nothing (first-time memory is for real saves).
+bool OnceDone(const char* k) { return g_testEnv != 1 && coop::story_once::Done(k); }
+void OnceMark(const char* k) { if (g_testEnv != 1) coop::story_once::Mark(k); }
 bool g_testDone = true;
 int64_t g_worldInAt = 0;
 bool g_worldIn = false;
@@ -1056,6 +1084,7 @@ void BeginLocal(const Pt& feet, uint32_t eventMs) {
     g_c.startAt = NowMs() - static_cast<int64_t>(eventMs);
     g_c.pos = g_c.target = feet;
     SpawnCopy(feet);
+    HV::WorldWarm(kBuuSfx);
     UE_LOGI("majin_buu: the visit began here at %u ms of its clock", eventMs);
 }
 
@@ -1129,6 +1158,27 @@ int PlayLine(uint8_t scene, int order, uint8_t speaker, bool aside) {
     return ms;
 }
 
+// Every peer: a footstep at each foot contact of the walk clip showing on its copy (see kStepContactS).
+void TickSteps() {
+    const bool ground = g_c.phase == kPhApproach || g_c.phase == kPhEnter || g_c.phase == kPhEat ||
+                        g_c.phase == kPhLeave;
+    if (g_c.walkFrom == 0 || g_c.shownClip != kWalk || !ground || !ActorLive()) return;
+    // clip seconds played since the walk started (it loops every kClipDefs[kWalk].seconds)
+    const double c = static_cast<double>(NowMs() - g_c.walkFrom) / 1000.0 * kClipDefs[kWalk].rate;
+    const double len = kClipDefs[kWalk].seconds;
+    int64_t n = 0;
+    for (float at : kStepContactS)
+        if (c >= at) n += static_cast<int64_t>(std::floor((c - at) / len)) + 1;
+    if (n <= g_c.stepsDone) return;
+    g_c.stepsDone = n;
+    const bool moved = Dist2D(g_c.pos, g_c.stepFrom) >= kStepMinMoveCm;
+    g_c.stepFrom = g_c.pos;
+    if (!moved) return;
+    if (HV::WorldPlay(kStepChannel, kBuuSfx, HV::Event::Step, -1, false, g_c.pos.x, g_c.pos.y, g_c.pos.z + 10.f,
+                      kStepGain, 0) >= 0)
+        HV::WorldRange(kStepChannel, kStepRangeCm);
+}
+
 // The copy follows its pose (a client eases toward the host's) and plays the clip the pose names.
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
@@ -1150,11 +1200,16 @@ void TickCopy(int64_t dtMs, bool host) {
     }
     PlaceActor(g_c.pos, g_c.yaw);
     if (g_c.clip != g_c.shownClip || g_c.clipSeq != g_c.shownSeq) {
-        if (PlayClip(g_c.clip) || !ActorLive()) {
+        const bool started = PlayClip(g_c.clip);
+        if (started || !ActorLive()) {
             g_c.shownClip = g_c.clip;
             g_c.shownSeq = g_c.clipSeq;
+            g_c.walkFrom = started && g_c.clip == kWalk ? NowMs() : 0;
+            g_c.stepsDone = 0;
+            g_c.stepFrom = g_c.pos;
         }
     }
+    TickSteps();
     if (g_c.placedVoice) HV::ChatMoveAt(g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet);
 }
 
@@ -1470,6 +1525,35 @@ void StartLeave(const char* why) {
     UE_LOGI("majin_buu: he leaves (%s) -- %d eaten", why, g_r.eaten);
 }
 
+// HOST: a BUU_IDLE line now and then while he walks (no line, aside or shove running); none without rows.
+void IdleTick(int64_t ms) {
+    const bool walking = g_c.clip == kWalk && ms >= g_r.pushHoldUntil &&
+                         (g_c.phase == kPhApproach || g_c.phase == kPhEnter || g_c.phase == kPhEat ||
+                          g_c.phase == kPhLeave);
+    if (!walking) return;
+    if (!LineFree(ms) || !g_r.asides.empty()) {
+        g_r.nextIdleAt = std::max(g_r.nextIdleAt, g_r.lineFreeAt + kIdleAfterLineMs);
+        return;
+    }
+    const auto roll = [] {
+        return kIdleMinMs + static_cast<int64_t>(g_rng() % static_cast<unsigned>(kIdleMaxMs - kIdleMinMs + 1));
+    };
+    if (g_r.nextIdleAt == 0) g_r.nextIdleAt = ms + roll();
+    if (ms < g_r.nextIdleAt) return;
+    if (SceneLines(N::kBuuSceneIdle) <= 0) {
+        static bool s_said = false;
+        if (!s_said) {
+            s_said = true;
+            UE_LOGI("majin_buu: no BUU_IDLE rows in chatter.tsv -- he walks without idle lines");
+        }
+        g_r.nextIdleAt = ms + kIdleMaxMs;
+        return;
+    }
+    QueueRandom(N::kBuuSceneIdle, g_r.lastIdleLine);
+    TickLines(ms);
+    g_r.nextIdleAt = std::max(ms + roll(), g_r.lineFreeAt + kIdleAfterLineMs);
+}
+
 void HostRun(int64_t dtMs) {
     const int64_t ms = EventMs();
     const int64_t inPhase = ms - g_r.phaseAt;
@@ -1499,13 +1583,13 @@ void HostRun(int64_t dtMs) {
             if (inPhase < kSpeechDelayMs) break;
             g_r.speechQueued = true;
             // Kam 12-11: the window speech (with its asides) and the Goku talk only on his first visit in a save.
-            if (!coop::story_once::Done("buu_arrive")) {
-                coop::story_once::Mark("buu_arrive");
+            if (!OnceDone("buu_arrive")) {
+                OnceMark("buu_arrive");
                 QueueArrival(ms);
-                if (g_r.gokuSlot >= 0 && coop::story_once::Done("buu_goku")) g_r.gokuSlot = -1;
+                if (g_r.gokuSlot >= 0 && OnceDone("buu_goku")) g_r.gokuSlot = -1;
             } else {
                 UE_LOGI("majin_buu: a repeat visit -- no window speech this time");
-                if (!coop::story_once::Done("buu_goku")) QueueArrivalGokuOnly(ms);
+                if (!OnceDone("buu_goku")) QueueArrivalGokuOnly(ms);
             }
             break;
         }
@@ -1513,7 +1597,7 @@ void HostRun(int64_t dtMs) {
         if (g_r.gokuSlot >= 0 && !g_r.gokuQueued) {
             if (!LineFree(ms) || !g_r.asides.empty() || ms < g_r.lineFreeAt + kGokuGapMs - kLineGapMs) break;
             g_r.gokuQueued = true;
-            coop::story_once::Mark("buu_goku");
+            OnceMark("buu_goku");
             QueueGoku();
             break;
         }
@@ -1680,6 +1764,7 @@ void HostRun(int64_t dtMs) {
     default:
         break;
     }
+    if (g_c.active) IdleTick(ms);
 }
 
 // HOST: the visit begins here and on every peer.

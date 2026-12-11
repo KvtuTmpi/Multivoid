@@ -54,12 +54,14 @@ enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
                   kWake = 12, kSleepLoop = 13, kSong = 14, kSleepStop = 15, kSongStop = 16, kGlowOn = 17,
                   kGlowOff = 18, kIntro = 19, kHum = 20,
                   kOcNote = 21, kOcSong = 22, kOcChime = 23, kOcSparkle = 24, kOcError = 25, kOcMusic = 26,
-                  kKinds = 27 };
+                  kStep = 27,   // a world event's footstep (majin_buu), WorldPlay only
+                  kKinds = 28 };
 const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt",
                                           L"rage", L"burst", L"ssjloop", L"powerdown", L"punch", L"rumble",
                                           L"humstop", L"wake", L"sleeploop", L"song", L"sleepstop", L"songstop",
                                           L"glowon", L"glowoff", L"intro", L"hum",
-                                          L"ocnote", L"ocsong", L"occhime", L"ocsparkle", L"ocerror", L"ocmusic"};
+                                          L"ocnote", L"ocsong", L"occhime", L"ocsparkle", L"ocerror", L"ocmusic",
+                                          L"step"};
 bool WireOnly(int kind) {
     return kind == kHumStop || kind == kSleepStop || kind == kSongStop || kind == kGlowOn || kind == kGlowOff;
 }
@@ -89,7 +91,7 @@ float SongGainAt(float s) {
 }
 constexpr unsigned kRareOneIn = 12;       // a rare hurt line takes the place of a hurt clip this seldom
 constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                         0, 0, 0, 0, 0, 0};
+                                         0, 0, 0, 0, 0, 0, 0};
 // Miku's random hum (hero_passives, Kam 12-10): <skin>.hum<N>.wav, a one-shot at her body heard within the voices'
 // range. A skin with no hum clip hums its music box (<skin>.sleeploop<N>.wav) once through instead.
 constexpr float kHumGain = 0.6f;
@@ -1150,6 +1152,7 @@ void PlayEvent(Event e) {
     case Event::OcSparkle: kind = kOcSparkle; break;
     case Event::OcError:   kind = kOcError; break;
     case Event::OcMusic:   kind = kOcMusic; break;
+    case Event::Step:      kind = kStep; break;
     }
     // The hum ends with the power-down (or a bare HumStop) whether or not anything else here can play.
     if (kind == kPowerDown || kind == kHumStop) StopHum(kLocalIdx);
@@ -1659,7 +1662,7 @@ void ChatStopAt() {
 
 // ---- a world event's own sounds (perfect_cell) ----
 namespace {
-constexpr int kWorldOwner = 0x100000;   // | channel: past every body owner (kind << 12 | idx stays under 0x1B000)
+constexpr int kWorldOwner = 0x100000;   // | channel: past every body owner (kind << 12 | idx stays under 0x1C000)
 
 Kind KindOfEvent(Event e) {
     switch (e) {
@@ -1685,6 +1688,7 @@ Kind KindOfEvent(Event e) {
     case Event::OcSparkle: return kOcSparkle;
     case Event::OcError:   return kOcError;
     case Event::OcMusic:   return kOcMusic;
+    case Event::Step:      return kStep;
     }
     return kHumStop;
 }

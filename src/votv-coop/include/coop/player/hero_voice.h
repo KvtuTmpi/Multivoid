@@ -34,9 +34,10 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);    // game thread: another
 // Link's ocarina (link_ocarina, appended): OcNote <skin>.ocnote<N>.wav (take = the note, A Cdown Cright Cleft Cup),
 // OcSong <skin>.ocsong<N>.wav (take = the song), OcChime, OcSparkle and OcError the jingles, OcMusic Saria's Lost
 // Woods burst; one-shots at the body within the voices' range, each kind its own voice per body.
+// Step (appended): a world event's footstep, <name>.step<N>.wav (majin_buu's Fat Buu), played through WorldPlay only.
 enum class Event : uint8_t { Rage, Burst, SsjLoop, PowerDown, Punch, Rumble, HumStop,
                              Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum,
-                             OcNote, OcSong, OcChime, OcSparkle, OcError, OcMusic };
+                             OcNote, OcSong, OcChime, OcSparkle, OcError, OcMusic, Step };
 void PlayEvent(Event e);
 // PlayEvent with the take chosen by the caller (`pick`, from 0; the ocarina's note or song), sent so every peer plays
 // that take. A one-shot kind only (the held and wire-only kinds go through PlayEvent). Game thread.
@@ -62,7 +63,7 @@ void StopIntro();
 // not ready yet (the caller tries again). WorldMove moves a placed channel, WorldGain sets a channel's level (a fade is
 // the caller's), WorldStop fades it out. WorldPlaying: the channel sounds now. WorldClipMs: a take's length in ms, -1
 // when it is not loaded; WorldClipCount: the loaded takes. Game thread.
-inline constexpr int kWorldChannels = 4;
+inline constexpr int kWorldChannels = 5;   // 0-3 perfect_cell/vegeta_drop, 4 majin_buu's steps
 void WorldWarm(const char* name);
 int  WorldPlay(int channel, const char* name, Event e, int pick, bool worldWide, float x, float y, float z, float gain,
                uint32_t startMs);
