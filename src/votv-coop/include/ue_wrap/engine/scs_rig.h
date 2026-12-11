@@ -41,5 +41,8 @@ int InstantiateCosmetics(void* actor, void* meshComp, void* rootComp,
 // template lights use, with the colour (B,G,R,A bytes), intensity and radius given. No shadows.
 // The component, or null. Game thread.
 void* AddGlowLight(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relZ);
+// The same at a full relative offset (cm, in `meshComp`'s own frame, so scaled with it).
+void* AddGlowLightAt(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relX,
+                     float relY, float relZ);
 
 }  // namespace ue_wrap::scs_rig

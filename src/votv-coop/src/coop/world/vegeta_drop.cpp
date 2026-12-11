@@ -53,6 +53,7 @@
 #include "coop/world/perfect_cell.h"
 #include "coop/world/majin_buu.h"
 #include "coop/world/story_once.h"
+#include "coop/world/visitor_light.h"
 
 #include "ue_wrap/actors/container_inventory.h"
 #include "ue_wrap/actors/notebook.h"
@@ -1238,6 +1239,8 @@ bool SpawnOne(uint8_t kind, const Pt& feet, void*& outActor, int32_t& outIdx, vo
     UE_LOGI("vegeta_drop: the %ls copy stands (%p), scale %.3f, bounds %.0f cm tall (native %.0f x scale = %.0f), feet "
             "%.0f cm under its origin",
             kKindMesh[kind], actor, sc, 2.f * ext.Z, kKindHeightCm[kind], kKindHeightCm[kind] * sc, outFeet);
+    // Kam 12-11: a soft light before him so he is seen at night (Vegeta, Piccolo and Krillin alike).
+    coop::visitor_light::Attach(actor, comp, kKindChestCm[kind] * sc, outFeet, sc, kYawOffset);
     LoadAnims(kind);
     return true;
 }
@@ -1383,6 +1386,7 @@ int PlayLine(uint8_t scene, uint8_t arc, int order, uint8_t speaker) {
 // The copy follows its pose (a client eases toward the host's) and plays the clip the pose names.
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
+    coop::visitor_light::Tick();   // Kam 12-11: the night light follows him (on by night, off by day)
     if (!ActorLive() && g_c.actor) {   // gone under us (a level change)
         UE_LOGW("vegeta_drop: his copy is gone from the world -- made again once a player stands in one");
         g_c.actor = nullptr;

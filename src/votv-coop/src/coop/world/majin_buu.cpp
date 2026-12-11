@@ -33,6 +33,8 @@
 #include "coop/world/perfect_cell.h"
 #include "coop/world/story_once.h"
 #include "coop/world/vegeta_drop.h"
+#include "coop/world/visitor_body.h"
+#include "coop/world/visitor_light.h"
 
 #include "ue_wrap/actors/food.h"
 #include "ue_wrap/core/asset_load.h"
@@ -192,7 +194,7 @@ constexpr float kStepMinMoveCm = 25.f;        // less since the last contact: he
 // Nothing goes on the wire: every peer plays it from the phase its pose stream carries.
 constexpr int kThemeChannel = 5, kDogChannel = 6;
 constexpr int kThemePick = 0, kDogPick = 1;   // buu.sleeploop1 / buu.sleeploop2 (sorted)
-constexpr float kMusicGain = 0.4f;
+constexpr float kMusicGain = 0.153f;  // Kam 12-11: 0.4 too loud, then 0.18 -15%
 constexpr int64_t kCrossfadeMs = 1500;
 constexpr int64_t kMusicFadeMs = 2000;
 
@@ -357,6 +359,7 @@ struct Copy {
     int64_t walkFrom = 0;         // this peer's clock when the walk clip started on the copy; 0: not walking
     int64_t stepsDone = 0;        // foot contacts of this walk so far
     Pt stepFrom{};                // where the last contact was
+    coop::visitor_body::Body body;   // Kam 12-11: his capsule, on while he stands on the ground
 };
 Copy g_c;
 ue_wrap::GcPin g_meshPin;
@@ -754,6 +757,21 @@ constexpr float kPathPointCm = 30.f;         // a path point this near (in plan)
 constexpr int64_t kStuckMs = 1500;           // blocked this long, having moved less than kStuckMovedCm: stuck
 constexpr float kStuckMovedCm = 20.f;
 constexpr int64_t kUnsweptMs = 1000;         // stuck on a path: the NavMesh's own step, unswept, this long
+// Kam 12-11 (his screenshot: belly and cape through a wall shelf in a narrow hall): the sweep runs at three heights --
+// his knees (WorldStatic only, so a can on the floor does not stop him), his belly and his chest (WorldStatic +
+// WorldDynamic, so a wall-mounted shelf counts) -- and every walking step is followed by KeepClear: short rays out to
+// his sides at the same heights push him off anything nearer than his real body radius (belly + cape, measured from
+// his mesh's bounds at spawn). Rays on both sides cancel where the walls are equal, so in a narrow hall he walks its
+// middle instead of hugging one side.
+constexpr float kSweepUpsCm[] = {40.f, 100.f, 160.f};   // knees (static only), belly, chest -- over his feet
+constexpr float kBodyRadiusDefaultCm = 65.f;  // his belly + cape spread when the bounds do not read
+constexpr float kBodyRadiusMinCm = 50.f, kBodyRadiusMaxCm = 80.f;
+constexpr float kClearDirsDeg[] = {60.f, 90.f, 120.f, -60.f, -90.f, -120.f};   // KeepClear's rays, from his forward
+constexpr float kClearSpeedCmS = 250.f;       // the most KeepClear moves him in a second
+constexpr int64_t kClearEveryMs = 33;         // KeepClear's rays at most this often
+float g_bodyRadiusCm = kBodyRadiusDefaultCm;  // set at his spawn from the mesh's bounds
+float g_clearCm = 0.f;                        // the last push KeepClear wanted (a path point is passed this much further)
+int64_t g_clearAt = 0;
 struct Nav {
     std::vector<Pt> pts;
     int idx = 0;
@@ -807,13 +825,17 @@ bool StepBlocked(const Pt& from, const Pt& to, float* nx = nullptr, float* ny = 
     const uint8_t statDyn[] = {0, 1};
     const float s = middleOnly ? 0.f : SweepSideCm();
     const float side[] = {0.f, s, -s};
-    for (int i = 0; i < (middleOnly ? 1 : 3); ++i) {
+    for (int k = 0; k < (middleOnly ? 1 : 3) * 3; ++k) {
+        const int i = k / 3;
+        const float up = kSweepUpsCm[k % 3];
         const float o = side[i];
         const float px = -dy * o, py = dx * o;
-        const ue_wrap::FVector a{from.x + px, from.y + py, from.z + kSweepUpCm};
-        const ue_wrap::FVector b{to.x + dx * lookCm + px, to.y + dy * lookCm + py, to.z + kSweepUpCm};
+        const ue_wrap::FVector a{from.x + px, from.y + py, from.z + up};
+        const ue_wrap::FVector b{to.x + dx * lookCm + px, to.y + dy * lookCm + py, to.z + up};
         ue_wrap::trace::Hit h;
-        if (!ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, 2, ignore, nIgnore, &h) || !h.blocked) continue;
+        if (!ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, k % 3 == 0 ? 1 : 2, ignore, nIgnore, &h) ||
+            !h.blocked)
+            continue;
         if (h.normal.Z >= kWalkableNormalZ) continue;
         if (by) *by = h.actor;
         if (nx && ny) {
@@ -830,7 +852,7 @@ bool StepBlocked(const Pt& from, const Pt& to, float* nx = nullptr, float* ny = 
 // wall if that way is clear. True once at `to` in plan. `onNav`: `to` is a NavMesh path point (the middle line
 // alone, kNavLookCm ahead). Stuck (blocked over kStuckMs, moved under kStuckMovedCm): on a path the NavMesh's own
 // step is taken unswept for kUnsweptMs; without one the step is tried turned 45 degrees either way.
-bool WalkStep(const Pt& to, int64_t dtMs, bool onNav = false) {
+bool WalkStepInner(const Pt& to, int64_t dtMs, bool onNav) {
     const int64_t now = NowMs();
     if (onNav && now < g_nav.unsweptUntil) {
         g_nav.blockedSince = 0;
@@ -888,6 +910,71 @@ bool WalkStep(const Pt& to, int64_t dtMs, bool onNav = false) {
         }
     }
     return false;
+}
+
+// Kam 12-11: after each step, his body held off the walls and shelves at his sides: rays out to his real body radius
+// at his knees (static), belly and chest (static + dynamic); each hit nearer than the radius pushes him away by the
+// difference. Opposite walls cancel, so a hall narrower than his body keeps him on its middle line. The push is capped
+// at kClearSpeedCmS and not taken into a wall (the middle sweep). The food he walks to is ignored.
+void KeepClear() {
+    const int64_t now = NowMs();
+    if (now - g_clearAt < kClearEveryMs) return;
+    const int64_t dt = g_clearAt == 0 ? kClearEveryMs : (std::min<int64_t>)(now - g_clearAt, 200);
+    g_clearAt = now;
+    void* ctx = WorldCtx();
+    if (!ctx) return;
+    void* ignore[coop::players::kMaxPeers + 2];
+    int nIgnore = coop::players::Registry::Get().LiveBodies(ignore, coop::players::kMaxPeers);
+    if (ActorLive()) ignore[nIgnore++] = g_c.actor;
+    if (g_r.food && R::IsLiveByIndex(g_r.food, g_r.foodIdx)) ignore[nIgnore++] = g_r.food;
+    const uint8_t statDyn[] = {0, 1};
+    const float rad = g_bodyRadiusCm;
+    const float fwd = (g_c.yaw) * 3.14159265f / 180.f;
+    float pushX = 0.f, pushY = 0.f;
+    for (const float deg : kClearDirsDeg) {
+        const float a = fwd + deg * 3.14159265f / 180.f;
+        const float dx = std::cos(a), dy = std::sin(a);
+        float nearest = rad;
+        for (int k = 0; k < 3; ++k) {
+            const float up = kSweepUpsCm[k];
+            const ue_wrap::FVector from{g_c.pos.x, g_c.pos.y, g_c.pos.z + up};
+            const ue_wrap::FVector to{g_c.pos.x + dx * rad, g_c.pos.y + dy * rad, g_c.pos.z + up};
+            ue_wrap::trace::Hit h;
+            if (!ue_wrap::trace::LineHitForObjects(ctx, from, to, statDyn, k == 0 ? 1 : 2, ignore, nIgnore, &h) ||
+                !h.blocked || h.normal.Z >= kWalkableNormalZ)
+                continue;
+            const float d = std::sqrt((h.point.X - from.X) * (h.point.X - from.X) +
+                                      (h.point.Y - from.Y) * (h.point.Y - from.Y));
+            if (d < nearest) nearest = d;
+        }
+        if (nearest < rad) {
+            pushX -= dx * (rad - nearest);
+            pushY -= dy * (rad - nearest);
+        }
+    }
+    // six rays, three a side: the sum is about three times one side's overlap
+    pushX /= 3.f;
+    pushY /= 3.f;
+    float len = std::sqrt(pushX * pushX + pushY * pushY);
+    g_clearCm = len;
+    if (len < 0.5f) return;
+    const float cap = kClearSpeedCmS * static_cast<float>(dt) / 1000.f;
+    if (len > cap) {
+        pushX *= cap / len;
+        pushY *= cap / len;
+        len = cap;
+    }
+    const Pt to{g_c.pos.x + pushX, g_c.pos.y + pushY, g_c.pos.z};
+    if (StepBlocked(g_c.pos, to, nullptr, nullptr, true, 0.f)) return;
+    g_c.pos = to;
+    float z = 0.f;
+    if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
+}
+
+bool WalkStep(const Pt& to, int64_t dtMs, bool onNav = false) {
+    const bool there = WalkStepInner(to, dtMs, onNav);
+    KeepClear();
+    return there;
 }
 
 // No path: the nearest closed door (of the base's, listed by BashDoors) within kDoorDetourCm that is nearer the goal
@@ -962,7 +1049,9 @@ bool NavWalk(const Pt& goal, int64_t dtMs) {
         return WalkStep(goal, dtMs);
     }
     const int n = static_cast<int>(g_nav.pts.size());
-    while (g_nav.idx < n && Dist2D(g_c.pos, g_nav.pts[g_nav.idx]) <= kPathPointCm) ++g_nav.idx;
+    // Kam 12-11: a point KeepClear holds him off (one by a wall) is passed as near as the push allows
+    const float passCm = kPathPointCm + (std::min)(g_clearCm, g_bodyRadiusCm);
+    while (g_nav.idx < n && Dist2D(g_c.pos, g_nav.pts[g_nav.idx]) <= passCm) ++g_nav.idx;
     if (g_nav.idx < n) {
         if (WalkStep(g_nav.pts[g_nav.idx], dtMs, true)) ++g_nav.idx;
         return false;
@@ -1085,9 +1174,17 @@ void SpawnCopy(const Pt& feet) {
     g_c.feetOffset = 0.f;
     const Pt at = PlaceOf(actor);
     if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) g_c.feetOffset = at.z - (o.Z - ext.Z);
+    // Kam 12-11: his body's real half width for the walls and his capsule -- the bounds' depth (Y: the mesh faces +Y,
+    // the actor not turned yet, so his arms spread on X), belly and cape, held to a sane band.
+    g_bodyRadiusCm = kBodyRadiusDefaultCm;
+    if (std::isfinite(ext.Y) && ext.Y > 5.f) g_bodyRadiusCm = (std::max)(kBodyRadiusMinCm, (std::min)(kBodyRadiusMaxCm, ext.Y));
+    UE_LOGI("majin_buu: his body radius %.0f cm (bounds half extents x %.0f y %.0f)", g_bodyRadiusCm, ext.X, ext.Y);
     LoadAnims();
     g_c.shownClip = 0xFF;
     PlaceActor(feet, g_c.yaw);
+    coop::visitor_light::Attach(actor, comp, kChestAboveFeet, g_c.feetOffset, 1.f, kYawOffset);   // Kam 12-11: seen at night
+    // Kam 12-11: his capsule (pushes props on the host, players on every peer), on while he is on his feet
+    g_c.body = coop::visitor_body::Add(actor, comp, g_bodyRadiusCm, kHeightCm * 0.5f, g_c.feetOffset, 1.f, IsHost());
     UE_LOGI("majin_buu: his copy stands (%p), bounds %.0f cm (a bounds-forced scale would be %.2f; kept 1.0), feet %.0f "
             "cm under its origin", actor, 2.f * ext.Z, boundsScale, g_c.feetOffset);
 }
@@ -1240,6 +1337,7 @@ void TickMusic(int64_t now) {
 // The copy follows its pose (a client eases toward the host's) and plays the clip the pose names.
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
+    coop::visitor_light::Tick();   // Kam 12-11: the night light follows him (on by night, off by day)
     if (!ActorLive() && g_c.actor) {   // gone under us (a level change)
         UE_LOGW("majin_buu: his copy is gone from the world -- made again once a player stands in one");
         g_c.actor = nullptr;
@@ -1257,6 +1355,15 @@ void TickCopy(int64_t dtMs, bool host) {
         g_c.yaw += dy * k;
     }
     PlaceActor(g_c.pos, g_c.yaw);
+    // Kam 12-11: his capsule on while he is on his feet (walking in, battering, inside, eating, walking out), off while
+    // he floats down, hovers or flies -- nothing knocked off the roof on his way.
+    {
+        const bool floating = g_c.clip == kFloat || g_c.clip == kFloatF || g_c.clip == kFloatUp ||
+                              g_c.clip == kFloatDown;
+        const bool ground = (g_c.phase == kPhApproach || g_c.phase == kPhBatter || g_c.phase == kPhEnter ||
+                             g_c.phase == kPhEat || g_c.phase == kPhLeave) && !floating;
+        coop::visitor_body::Set(g_c.body, ground && ActorLive());
+    }
     if (g_c.clip != g_c.shownClip || g_c.clipSeq != g_c.shownSeq) {
         const bool started = PlayClip(g_c.clip);
         if (started || !ActorLive()) {

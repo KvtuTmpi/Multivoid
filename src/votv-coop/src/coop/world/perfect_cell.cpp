@@ -31,6 +31,8 @@
 #include "coop/text/utf8_codec.h"
 #include "coop/world/explosion_sync.h"
 #include "coop/world/vegeta_drop.h"
+#include "coop/world/visitor_body.h"
+#include "coop/world/visitor_light.h"
 
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
@@ -140,6 +142,7 @@ constexpr float kDescendFromZ = 9000.f;      // he comes down from here
 constexpr float kFlyAwayZ = 20000.f;
 constexpr float kHeightCm = 230.f;           // his Kakarot height; the mesh is native, so the scale stays 1.0
 constexpr float kYawOffset = -90.f;          // the mesh faces +Y: the actor turns -90 so his forward is its yaw
+constexpr float kBodyRadiusCm = 40.f;        // Kam 12-11: his collision capsule's radius (a slim 2.3 m body; arms in)
 struct Pt { float x, y, z; };
 // From the window round to the front door (door_2 at (125, 696, 6233), off the porch), feet heights.
 const Pt kPathToDoor[] = {{900.f, 1500.f, 6260.f}, {700.f, 1200.f, 6260.f}, {317.f, 1068.f, 6250.f},
@@ -263,6 +266,7 @@ struct Copy {
     int64_t nextSpawnAt = 0;      // a spawn that failed for another reason is tried again from here
     void* auraOn = nullptr;       // the actor his aura was started on (null: off)
     bool burstDone = false;       // his death's burst ran here (kPhDead)
+    coop::visitor_body::Body body;   // Kam 12-11: his capsule, on while he stands on the ground
 };
 Copy g_c;
 ue_wrap::GcPin g_meshPin;
@@ -602,6 +606,8 @@ void SpawnCopy(const Pt& feet) {
     LoadAnims();
     g_c.shownClip = 0xFF;
     PlaceActor(feet, g_c.yaw);
+    coop::visitor_light::Attach(actor, comp, kChestAboveFeet, g_c.feetOffset, scale, kYawOffset);   // Kam 12-11: seen at night
+    g_c.body = coop::visitor_body::Add(actor, comp, kBodyRadiusCm, kHeightCm * 0.5f, g_c.feetOffset, scale, IsHost());
     // The event state rides on his actor (a fresh one after a level change made the old one go).
     g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, true, actor);
     UE_LOGI("perfect_cell: his copy stands (%p), scale %.2f, feet %.0f cm under its origin, event state set %d", actor,
@@ -658,6 +664,7 @@ void PlayLine(Ev kind, int pick) {
 // The copy follows its pose (a client eases toward the host's), and plays the clip the pose names.
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
+    coop::visitor_light::Tick();   // Kam 12-11: the night light follows him (on by night, off by day)
     if (!ActorLive()) {
         if (g_c.actor) {   // gone under us (a level change): the event state went with the world
             UE_LOGW("perfect_cell: his copy is gone from the world -- made again once a player stands in one");
@@ -679,6 +686,16 @@ void TickCopy(int64_t dtMs, bool host) {
         g_c.yaw += dy * k;
     }
     PlaceActor(g_c.pos, g_c.yaw);
+    // Kam 12-11: his capsule pushes props and players while he is on his feet (walking, battering, inside, hunting,
+    // walking out), never while he floats down, hovers or flies -- nothing knocked off the roof on his way.
+    {
+        const bool floating = g_c.clip == kFloat || g_c.clip == kFloatBtl || g_c.clip == kFloatF ||
+                              g_c.clip == kFloatB || g_c.clip == kFloatL || g_c.clip == kFloatR ||
+                              g_c.clip == kFloatUp || g_c.clip == kFloatDown || g_c.clip == kDashLoop;
+        const bool ground = (g_c.phase == kPhApproach || g_c.phase == kPhBatter || g_c.phase == kPhEnter ||
+                             g_c.phase == kPhHunt || g_c.phase == kPhLeave) && !floating;
+        coop::visitor_body::Set(g_c.body, ground && ActorLive());
+    }
     // His death here: the knockback's end is the Super Saiyan burst on him, and he is gone (hidden; the copy goes
     // with the visit's end, after the music's fade).
     if (g_c.phase == kPhDead) {

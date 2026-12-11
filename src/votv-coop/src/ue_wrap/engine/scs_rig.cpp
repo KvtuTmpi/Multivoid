@@ -322,12 +322,15 @@ void* SpawnDecalAttachedNode(void* anchorComp, const Node& n, const R::FName& bo
 // template's light fields (pre-registration raw writes, the archetype copy the engine's own
 // construction-script instancing performs), finish, attach, then the post-registration
 // setters for the render-state-coupled bits.
-void* AddGlowLightImpl(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relZ) {
+void* AddGlowLightImpl(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relX,
+                       float relY, float relZ) {
     if (!actor || !meshComp) return nullptr;
     ResolveThunks();   // the light class and add/attach functions; the thunk set it also needs may be partial
     if (!g_addCompFn || !g_finishCompFn || !g_attachFn || !g_pointLightClass) return nullptr;
     FTransform rel{};
     rel.RotW = 1.f;
+    rel.TX = relX;
+    rel.TY = relY;
     rel.TZ = relZ;
     rel.SX = rel.SY = rel.SZ = 1.f;
     ParamFrame add(g_addCompFn);
@@ -515,7 +518,12 @@ int InstantiateCosmetics(void* actor, void* meshComp, void* rootComp,
 }
 
 void* AddGlowLight(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relZ) {
-    return AddGlowLightImpl(actor, meshComp, colorBGRA, intensity, radius, relZ);
+    return AddGlowLightImpl(actor, meshComp, colorBGRA, intensity, radius, 0.f, 0.f, relZ);
+}
+
+void* AddGlowLightAt(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relX,
+                     float relY, float relZ) {
+    return AddGlowLightImpl(actor, meshComp, colorBGRA, intensity, radius, relX, relY, relZ);
 }
 
 }  // namespace ue_wrap::scs_rig
