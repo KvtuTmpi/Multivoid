@@ -39,6 +39,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -78,7 +79,10 @@ constexpr const wchar_t* kSwordMeshPath = L"/Game/Mods/VOTVCoop/link_sword/SM_Ma
 // puppet the drawn sword in its right hand (the hand lane's mirror of it, placed in the view frame, is hidden).
 constexpr const wchar_t* kSheathFullPath = L"/Game/Mods/VOTVCoop/link_sword/SM_LinkSheathFull.SM_LinkSheathFull";
 constexpr const wchar_t* kSheathEmptyPath = L"/Game/Mods/VOTVCoop/link_sword/SM_LinkSheathEmpty.SM_LinkSheathEmpty";
-constexpr const wchar_t* kHandSwordPath = L"/Game/Mods/VOTVCoop/link_sword/SM_MasterSwordHand.SM_MasterSwordHand";
+// Round 3 (Kam's shot: the hand sword long, sideways, dark): the sheaths are authored in the body component's own frame
+// (where the baked one sat) and attached with no socket; a peer's drawn sword is SM_MasterSword placed each tick at
+// the puppet's right fist from live bone positions (no bone-axis guess), blade forward.
+constexpr const wchar_t* kHandSwordPath = kSwordMeshPath;
 constexpr int64_t kRigRetryMs = 2000;      // a body whose attachments did not make: tried again this often
 constexpr const wchar_t* kCrowbarClass = L"prop_crowbar_C";
 constexpr const wchar_t* kCrowbarPath = L"/Game/objects/prop_crowbar.prop_crowbar_C";
@@ -421,6 +425,7 @@ struct Rig {
     void* body = nullptr; int32_t bodyIdx = -1;     // its mesh_playerVisible
     Part full, empty, hand;
     int64_t failAt = 0;
+    bool handLogged = false;   // the hand sword's placement is logged once per draw
 };
 Rig g_rigs[coop::players::kMaxPeers + 1];   // by peer slot; [kMaxPeers] is the own body
 void* g_hiddenMirror[coop::players::kMaxPeers] = {};
@@ -437,7 +442,7 @@ void* BodyOf(void* owner) {
 // A StaticMeshComponent on `owner`, attached to `body`'s `bone` with its location and rotation snapped to the bone
 // and its world scale kept (the skeleton's root carries x100; the meshes are authored in cm in the bone's frame), as
 // goku_quirks makes the Goku arms. Null (logged) when any step fails.
-void* MakePart(void* owner, void* body, const wchar_t* bone, void* mesh) {
+void* MakePart(void* owner, void* body, const wchar_t* bone, void* mesh, uint8_t rule) {
     static void *s_add = nullptr, *s_fin = nullptr, *s_att = nullptr, *s_smCls = nullptr;
     if (!s_add || !s_fin)
         if (void* ac = R::FindClass(L"Actor")) {
@@ -462,17 +467,17 @@ void* MakePart(void* owner, void* body, const wchar_t* bone, void* mesh) {
     fin.SetRaw(L"RelativeTransform", &rel, sizeof(rel));
     ue_wrap::Call(owner, fin);
     E::SetStaticMesh(comp, mesh);
-    const R::FName sock = ue_wrap::fname_utils::StringToFName(bone);
+    const R::FName sock = bone ? ue_wrap::fname_utils::StringToFName(bone) : R::FName{};
     ue_wrap::ParamFrame att(s_att);
     att.Set<void*>(L"Parent", body);
     att.SetRaw(L"SocketName", &sock, sizeof(sock));
-    att.Set<uint8_t>(L"LocationRule", 2);   // SnapToTarget
-    att.Set<uint8_t>(L"RotationRule", 2);   // SnapToTarget
-    att.Set<uint8_t>(L"ScaleRule", 1);      // KeepWorld: 1, not the bone's x100
+    att.Set<uint8_t>(L"LocationRule", rule);   // 2 SnapToTarget: in the body's own frame; 1 KeepWorld: placed per tick
+    att.Set<uint8_t>(L"RotationRule", rule);
+    att.Set<uint8_t>(L"ScaleRule", rule);
     att.Set<bool>(L"bWeldSimulatedBodies", false);
     const bool attached = ue_wrap::Call(comp, att) && att.Get<bool>(L"ReturnValue");
     if (!attached) {
-        UE_LOGW("link_sword: an attachment did not attach to %ls -- removed", bone);
+        UE_LOGW("link_sword: an attachment did not attach to %ls -- removed", bone ? bone : L"the body");
         E::DestroyComponent(comp, owner);
         return nullptr;
     }
@@ -498,13 +503,77 @@ void ShowPart(Part& p, bool on) {
     if (E::SetComponentVisible(p.comp, on, false)) p.shown = on ? 1 : 0;
 }
 
-bool EnsurePart(Part& p, const Rig& r, const wchar_t* bone, CachedMesh& m) {
+bool EnsurePart(Part& p, const Rig& r, uint8_t rule, CachedMesh& m) {
     if (PartLive(p)) return true;
     p = Part{};
-    void* c = MakePart(r.owner, r.body, bone, MeshOf(m));
+    void* c = MakePart(r.owner, r.body, nullptr, MeshOf(m), rule);
     if (!c) return false;
     p.comp = c;
     p.idx = R::InternalIndexOf(c);
+    return true;
+}
+
+using V3 = ue_wrap::FVector;
+V3 Sub(V3 a, V3 b) { return {a.X - b.X, a.Y - b.Y, a.Z - b.Z}; }
+V3 Add(V3 a, V3 b) { return {a.X + b.X, a.Y + b.Y, a.Z + b.Z}; }
+V3 Mul(V3 a, float k) { return {a.X * k, a.Y * k, a.Z * k}; }
+float Dot(V3 a, V3 b) { return a.X * b.X + a.Y * b.Y + a.Z * b.Z; }
+V3 Cross(V3 a, V3 b) { return {a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X}; }
+bool Norm(V3& a) { const float l = std::sqrt(Dot(a, a)); if (l < 1e-4f) return false; a = Mul(a, 1.f / l); return true; }
+
+V3 SocketLoc(void* comp, const wchar_t* bone) {
+    static void* s_fn = nullptr;
+    if (!s_fn) if (void* c = R::FindClass(L"SceneComponent")) s_fn = R::FindFunction(c, L"GetSocketLocation");
+    if (!s_fn) return {};
+    ue_wrap::ParamFrame f(s_fn);
+    const R::FName n = ue_wrap::fname_utils::StringToFName(bone);
+    f.SetRaw(L"InSocketName", &n, sizeof(n));
+    return ue_wrap::Call(comp, f) ? f.Get<V3>(L"ReturnValue") : V3{};
+}
+
+// The peer's drawn sword in the puppet's right fist: grip in the palm (hand -> middle-finger root), blade forward
+// (the actor's forward with the hand's own direction taken out), the guard across the fist. World-placed each tick.
+bool PlaceHandSword(Rig& r, bool logIt) {
+    static void *s_fwd = nullptr, *s_rot = nullptr, *s_set = nullptr, *s_scale = nullptr, *s_kml = nullptr;
+    if (!s_fwd) if (void* c = R::FindClass(L"Actor")) s_fwd = R::FindFunction(c, L"GetActorForwardVector");
+    if (!s_set || !s_scale) if (void* c = R::FindClass(L"SceneComponent")) {
+        s_set = R::FindFunction(c, L"K2_SetWorldLocationAndRotation");
+        s_scale = R::FindFunction(c, L"GetComponentScale");
+    }
+    if (!s_rot) if (void* c = R::FindClass(L"KismetMathLibrary")) s_rot = R::FindFunction(c, L"MakeRotFromXZ");
+    if (!s_kml) s_kml = R::FindClassDefaultObject(L"KismetMathLibrary");
+    if (!s_fwd || !s_set || !s_rot || !s_kml || !PartLive(r.hand)) return false;
+    const V3 hand = SocketLoc(r.body, L"hand_R"), mid = SocketLoc(r.body, L"finger_3_1_R");
+    V3 a = Sub(mid, hand);
+    if (!Norm(a)) return false;
+    ue_wrap::ParamFrame ff(s_fwd);
+    if (!ue_wrap::Call(r.owner, ff)) return false;
+    V3 fwd = ff.Get<V3>(L"ReturnValue");
+    V3 blade = Sub(fwd, Mul(a, Dot(fwd, a)));
+    if (!Norm(blade)) { blade = Sub(V3{0.f, 0.f, 1.f}, Mul(a, a.Z)); if (!Norm(blade)) return false; }
+    V3 width = Cross(a, blade);
+    if (!Norm(width)) return false;
+    ue_wrap::ParamFrame rf(s_rot);
+    rf.Set<V3>(L"X", width);
+    rf.Set<V3>(L"Z", blade);
+    if (!ue_wrap::Call(s_kml, rf)) return false;
+    const ue_wrap::FRotator rot = rf.Get<ue_wrap::FRotator>(L"ReturnValue");
+    const V3 grip = Add(hand, Mul(Sub(mid, hand), 0.6f));
+    ue_wrap::ParamFrame sf(s_set);
+    sf.Set<V3>(L"NewLocation", grip);
+    sf.Set<ue_wrap::FRotator>(L"NewRotation", rot);
+    sf.Set<bool>(L"bSweep", false);
+    sf.Set<bool>(L"bTeleport", true);
+    if (!ue_wrap::Call(r.hand.comp, sf)) return false;
+    if (logIt) {
+        V3 sc{};
+        if (s_scale) { ue_wrap::ParamFrame g(s_scale); if (ue_wrap::Call(r.hand.comp, g)) sc = g.Get<V3>(L"ReturnValue"); }
+        const V3 tip = Add(grip, Mul(blade, 82.6f * sc.Z)), butt = Sub(grip, Mul(blade, 19.2f * sc.Z));
+        UE_LOGI("link_sword: peer hand sword placed: grip (%.0f %.0f %.0f) tip (%.0f %.0f %.0f) pommel (%.0f %.0f %.0f) "
+                "length %.0f cm, world scale (%.2f %.2f %.2f), hand->finger %.1f cm",
+                grip.X, grip.Y, grip.Z, tip.X, tip.Y, tip.Z, butt.X, butt.Y, butt.Z, 101.8f * sc.Z, sc.X, sc.Y, sc.Z,
+                std::sqrt(Dot(Sub(mid, hand), Sub(mid, hand))));
+    }
     return true;
 }
 
@@ -520,13 +589,19 @@ void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, int64_t
     }
     if (!PartLive(r.full) || !PartLive(r.empty) || (handSword && !PartLive(r.hand))) {
         if (r.failAt && now - r.failAt < kRigRetryMs) return;
-        bool ok = EnsurePart(r.full, r, L"pelvis", g_full) && EnsurePart(r.empty, r, L"pelvis", g_empty);
-        if (handSword) ok = EnsurePart(r.hand, r, L"hand_R", g_handSword) && ok;
+        bool ok = EnsurePart(r.full, r, 2, g_full) && EnsurePart(r.empty, r, 2, g_empty);
+        if (handSword) ok = EnsurePart(r.hand, r, 1, g_handSword) && ok;
         r.failAt = ok ? 0 : now;
     }
     ShowPart(r.full, !drawn);
     ShowPart(r.empty, drawn);
     ShowPart(r.hand, handSword);
+    if (handSword) {
+        const bool first = !r.handLogged;
+        if (PlaceHandSword(r, first)) r.handLogged = true;
+    } else {
+        r.handLogged = false;
+    }
 }
 
 void TickRigs(void* me, bool localLink, int64_t now) {
