@@ -37,9 +37,12 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);    // game thread: another
 // one-shots at the body within the voices' range, each kind its own voice per body. An OcSong (a new song) and a skin
 // change stop that body's OcMusic on every peer. GlowOn/GlowOff on a Link's body light his green glow (Saria's Song).
 // Step (appended): a world event's footstep, <name>.step<N>.wav (majin_buu's Fat Buu), played through WorldPlay only.
+// Link's Master Sword (link_sword, appended): SwDraw <skin>.swdraw<N>.wav, SwSheathe .swsheathe, SwSwing .swswing,
+// SwHit .swhit, SwGrunt .swgrunt (Link's yells): one-shots at the body, each kind its own voice per body.
 enum class Event : uint8_t { Rage, Burst, SsjLoop, PowerDown, Punch, Rumble, HumStop,
                              Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum,
-                             OcNote, OcSong, OcChime, OcSparkle, OcError, OcMusic, Step };
+                             OcNote, OcSong, OcChime, OcSparkle, OcError, OcMusic, Step,
+                             SwDraw, SwSheathe, SwSwing, SwHit, SwGrunt };
 void PlayEvent(Event e);
 // PlayEvent with the take chosen by the caller (`pick`, from 0; the ocarina's note or song), sent so every peer plays
 // that take. A one-shot kind only (the held and wire-only kinds go through PlayEvent). Game thread.

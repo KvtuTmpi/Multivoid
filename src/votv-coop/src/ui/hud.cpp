@@ -7,6 +7,7 @@
 #include "coop/items/radio_walkie.h"
 #include "coop/dev/ragdoll_bone_overlay.h"
 #include "coop/player/link_ocarina.h"
+#include "coop/player/link_sword.h"
 #include "coop/player/miku_quirks.h"
 #include "coop/player/nameplate.h"
 #include "coop/text/utf8_codec.h"
@@ -504,6 +505,42 @@ void DrawLinkOcarina() {
     }
 }
 
+// Link's Master Sword (coop/player/link_sword): its locked slot left of the ocarina's, OoT's Master Sword icon (the
+// same ui folder as the ocarina's pictures), a gold lock pip and the key; the frame lit while the sword is drawn.
+void DrawLinkSword() {
+    const coop::link_sword::Hud h = coop::link_sword::GetHud();
+    if (!h.slotShown) return;
+    static std::wstring s_dir;
+    static bool s_tried = false;
+    static void* s_icon = nullptr;
+    const std::wstring dir = coop::link_ocarina::UiDir();
+    if (!s_tried || dir != s_dir) {
+        if (s_icon) ui::overlay_backend::DestroyTexture(s_icon);
+        s_icon = nullptr;
+        s_tried = true;
+        s_dir = dir;
+        int w = 0, ht = 0;
+        if (!dir.empty()) s_icon = ui::overlay_backend::CreateTextureFromImageFile((dir + L"item_master_sword@4x.png").c_str(), &w, &ht);
+    }
+    const ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const float sz = S(58.f);
+    const ImVec2 s0(io.DisplaySize.x * 0.5f - S(396.f), io.DisplaySize.y - S(92.f));
+    const ImVec2 s1(s0.x + sz, s0.y + sz);
+    dl->AddRectFilled(s0, s1, IM_COL32(0, 0, 0, 150), S(4.f));
+    dl->AddRect(s0, s1, h.drawn ? IM_COL32(255, 255, 255, 235) : IM_COL32(150, 150, 150, 200), S(4.f), 0,
+                std::max(1.f, S(2.f)));
+    if (s_icon)
+        dl->AddImage(ui::overlay_backend::TextureRef(s_icon), ImVec2(s0.x + S(5.f), s0.y + S(5.f)),
+                     ImVec2(s1.x - S(5.f), s1.y - S(5.f)));
+    else
+        TextOutlined(dl, LinkFont(), S(14.f), ImVec2(s0.x + S(6.f), s0.y + S(20.f)), IM_COL32(120, 200, 255, 240),
+                     IM_COL32(0, 0, 0, 200), "Sword");
+    dl->AddCircleFilled(ImVec2(s1.x - S(7.f), s0.y + S(7.f)), S(4.f), IM_COL32(255, 200, 60, 235));
+    TextOutlined(dl, LinkFont(), S(13.f), ImVec2(s0.x + sz * 0.5f - S(4.f), s1.y + S(2.f)),
+                 IM_COL32(230, 230, 230, 230), IM_COL32(0, 0, 0, 200), "B");
+}
+
 void Render() {
     DrawObjectOverlay();   // first: debug labels sit UNDER the player nameplates
     DrawRagdollBones();    // skeleton lines under the nameplates too
@@ -513,6 +550,7 @@ void Render() {
     DrawWalkie();
     DrawMikuBar();
     DrawLinkOcarina();
+    DrawLinkSword();
 }
 
 }  // namespace ui::hud

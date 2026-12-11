@@ -37,6 +37,7 @@
 #include "ui/style.h"
 #include "ui/voice_panel.h"
 #include "coop/player/link_ocarina.h"
+#include "coop/player/link_sword.h"
 #include "coop/comms/chat_sync.h"
 #include "ui/input_focus.h"  // SetOverlayCapturingText -- the hotkey-poller text-capture gate
 #include "ui/multiplayer_menu.h"
@@ -392,6 +393,12 @@ bool HandleWindowMessage(void* hwndRaw, unsigned msg, uintptr_t wParam, intptr_t
     // is out Esc, Space and the arrow keys are its own; only while no surface or pause menu owns input.
     if (imguiUp && !CaptureActive() && !PauseMenuOpen() && coop::link_ocarina::OnKey(msg, wParam, lParam)) {
         ProbeKeyMsg(msg, wParam, "SWALLOWED by Link's ocarina");
+        result = 0;
+        return true;
+    }
+    // Link's Master Sword (coop/player/link_sword): while the skin is Link, B draws it and puts it away.
+    if (imguiUp && !CaptureActive() && !PauseMenuOpen() && coop::link_sword::OnKey(msg, wParam, lParam)) {
+        ProbeKeyMsg(msg, wParam, "SWALLOWED by Link's sword");
         result = 0;
         return true;
     }
