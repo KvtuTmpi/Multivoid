@@ -20,6 +20,7 @@
 #include "coop/items/save_record_wire.h"
 
 #include "ue_wrap/actors/container_inventory.h"
+#include "ue_wrap/actors/container_view.h"
 #include "ue_wrap/actors/prop_use.h"
 #include "ue_wrap/actors/inventory_item.h"
 #include "ue_wrap/core/log.h"
@@ -181,9 +182,22 @@ sg::Verdict AskPutRecord(PutKind kind, uint32_t eid, void* container, const II::
     // ticks while the player runs; the hash is the item's identity alone.
     p.hash = internal::PutHandHash(rec);
     p.name = name;
-    if (kind == PutKind::Drag) p.entry = rec;
+    if (kind == PutKind::Drag) {
+        p.entry = rec;
+        // Where the entry lies in the bag now, before the screen moves it to the drop point (see Pending).
+        ue_wrap::container_view::WidgetEntry home;
+        if (ue_wrap::container_view::ReadWidget(source, home)) {
+            p.hasHome = true;
+            p.homeX = home.item.posX;
+            p.homeY = home.item.posY;
+            p.homeRot = home.item.rotation;
+        }
+    }
+    const Pending kept = p;   // for the bag, when the ask is not sent
     if (Ask(r, std::move(p)))
         UE_LOGI("container_act: put eid=%u asked %ls", static_cast<unsigned>(eid), II::ClassLeaf(rec).c_str());
+    else
+        NoteDragNotStored(kept);
     // A refused ask has shown its own line, and an open act shows nothing.
     return sg::Verdict::Cancel;
 }

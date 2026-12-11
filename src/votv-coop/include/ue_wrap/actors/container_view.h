@@ -36,6 +36,9 @@ bool OpenInventory(void* component);
 // does not resolve, or the call fails; the drop's outcome is the caller's to read.
 bool DropOnViewed(void* bagItem);
 
+// Whether the screen is open (its inventoryActive), whatever it shows beside the bag.
+bool IsOpen();
+
 // Whether the active screen's close resolves.
 bool CanClose();
 

@@ -376,7 +376,10 @@ void SendParkedPuts() {
     while (!g_parkedPuts.empty() && DragPutsInFlight() < kPutWindow) {
         ParkedPut next = std::move(g_parkedPuts.front());
         g_parkedPuts.pop_front();
-        if (!SendRequest(next.r, next.p.id)) continue;
+        if (!SendRequest(next.r, next.p.id)) {
+            NoteDragNotStored(next.p);
+            continue;
+        }
         next.p.eid = next.r.eid;
         next.p.sentMs = coop::net::NowMs();
         g_puts.push_back(std::move(next.p));
@@ -592,6 +595,7 @@ void Tick() {
     SettleWatches();
     g_mergeNote.open = false;   // a merge's removal follows it in the same call, never a later tick
     if (!g_parkedPuts.empty()) SendParkedPuts();
+    RehomeTick(!g_parkedPuts.empty() || DragPutsInFlight() > 0);
     if (g_puts.empty() && g_takes.empty() && g_commits.empty() && g_expired.empty()) return;
     UE_ASSERT_GAME_THREAD("container_act_request::Tick");
     DrainCommits();
@@ -634,6 +638,7 @@ void Tick() {
         g_expired.push_back(Expired{it->id, it->eid, now});
         ct::ForgetApplied(it->eid);
         ShowNotAsked();
+        NoteDragNotStored(*it);
         it = g_puts.erase(it);
     }
 }
@@ -673,6 +678,7 @@ void OnReply(const coop::net::ContainerActReplyPayload& p) {
         // hash forgotten, a truth identical to the last publication still applies, so a ghost converges.
         ct::ForgetApplied(open.eid);
         ShowRefusal(p.reason);
+        NoteDragNotStored(open);
         return;
     case internal::ReplyAction::Granted:
         if (open.kind == PutKind::HoldAndRun) ReplayPut(open);
@@ -688,6 +694,7 @@ void OnDisconnect() {
     g_mergeNote = MergeNote{};
     g_latch = Latch{};
     ResetPutLines();
+    ResetRehome();
     g_nextId = 0;
     g_nextRequestSeq = 1;
     g_nextCommitSeq = 1;

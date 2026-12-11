@@ -151,6 +151,7 @@ void OnClientFinishSpawn(void* /*context*/, void* /*srcObj*/, void* result) {
     if (coop::dev::prop_birth_key_probe::IsEnabled() && result && R::IsLive(result) &&
         ue_wrap::prop::IsDescendantOfProp(result))
         coop::dev::prop_birth_key_probe::NoteBirth(result);
+    coop::props::container_writer_watch::NoteDropSpawn(result);   // diagnostic: names a dropItems spawn, both roles
     auto* s = LoadSession();
     if (!s || !s->connected()) return;
     if (s->role() != coop::net::Role::Client) return;      // host places broadcast via host_spawn_watcher

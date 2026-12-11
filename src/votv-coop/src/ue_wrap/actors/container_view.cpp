@@ -142,6 +142,8 @@ bool DropOnViewed(void* bagItem) {
     return ran;
 }
 
+bool IsOpen() { return Active(ResolvedScreen()); }
+
 bool CanClose() {
     void* const screen = ResolvedScreen();
     return Active(screen) && R::FindDispatchFunctionCached(R::ClassOf(screen), L"end");

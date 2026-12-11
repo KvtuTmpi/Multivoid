@@ -352,6 +352,12 @@ coop::net::Session* LinkedSession() { return g_session && g_session->connected()
 sg::Verdict HostPre(void* target) {
     if (!target || !coop::prop_hold::ReservedByOther(target, 0)) return sg::Verdict::Run;
     ++g_hostCancels;
+    // Diagnostic (Kam 12-11): this cancel was silent in the log. Rate-limited: the first 10, then every 50th.
+    if (g_hostCancels <= 10 || g_hostCancels % 50 == 0)
+        UE_LOGI("prop_act: HOST call cancelled #%u -- target %p (%ls name=%ls key=%ls) is reserved by another player",
+                g_hostCancels, target, R::ClassNameOf(target).c_str(),
+                ue_wrap::prop::GetPropNameString(target).c_str(),
+                ue_wrap::prop::GetInteractableKeyString(target).c_str());
     ShowBusy();
     return sg::Verdict::Cancel;
 }

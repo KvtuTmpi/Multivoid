@@ -15,6 +15,7 @@
 #include "coop/props/container_contents_io.h"
 #include "coop/props/container_slice_wire.h"
 #include "coop/props/container_target.h"
+#include "coop/session/world_load_episode.h"
 
 #include "ue_wrap/actors/container_inventory.h"
 #include "ue_wrap/actors/container_view.h"
@@ -24,6 +25,7 @@
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/facts/function_row.h"
 
+#include <cmath>
 #include <cstring>
 #include <optional>
 #include <vector>
@@ -123,6 +125,7 @@ void NotReplayed(const Pending& p, const char* why) {
             static_cast<unsigned>(p.eid), why);
     SendCommit(p.id, p.eid, 0);
     ShowBadReason();   // the drop is lost, never the entry: it is still in the bag
+    NoteDragNotStored(p);
 }
 
 }  // namespace
@@ -188,6 +191,100 @@ void ReplayDrag(const Pending& p) {
     UE_LOGI("container_act: put id=%u eid=%u replayed ran=%d -> aborted (the inventory stored nothing)",
             static_cast<unsigned>(p.id), static_cast<unsigned>(p.eid), ran ? 1 : 0);
     SendCommit(p.id, p.eid, 0);
+    NoteDragNotStored(p);
+}
+
+// ---- the bag after a drag put that did not store ----
+//
+// The seat cancels addItemAdvanced and the screen reads that as a drop that did not fit, leaving the entry at the drop
+// point in the bag's own coordinates. A drop on the other canvas lies right of the bag's (x about 725 where the bag spans
+// about +-330, Kam 12-11 client profile), so a refused put leaves an entry the bag no longer shows but still counts in its
+// volume: "weighed down yet nothing in it". Each such entry goes back to where it lay, once the screen is closed (its
+// widgets have written their places into the entries then) and no drag put is open.
+
+namespace {
+
+struct Rehome {
+    uint64_t hash = 0;
+    uint8_t amount = 0;
+    float x = 0.f, y = 0.f, rot = 0.f;
+};
+std::vector<Rehome> g_rehome;
+bool g_swept = false;   // the once-per-session sweep of entries left far off the canvas by an earlier session
+
+// Far past any place the bag's canvas offers (its entries span about +-330 on a full bag); only a drop on the other
+// canvas lies out there.
+constexpr float kOffCanvas = 450.f;
+constexpr size_t kMaxRehome = 256;
+constexpr size_t kMaxBag = 1024;
+
+bool OffCanvas(float x, float y) { return std::fabs(x) > kOffCanvas || std::fabs(y) > kOffCanvas; }
+
+}  // namespace
+
+void NoteDragNotStored(const Pending& p) {
+    if (p.kind != PutKind::Drag || !p.hasHome || g_rehome.size() >= kMaxRehome) return;
+    g_rehome.push_back(Rehome{p.hash, p.entry.amount, p.homeX, p.homeY, p.homeRot});
+}
+
+void RehomeTick(bool dragPutsOpen) {
+    if (g_swept && g_rehome.empty()) return;
+    if (dragPutsOpen || cv::IsOpen()) return;
+    // Not inside a world load or its reconcile window: the bag is being rebuilt from the save then.
+    if (coop::world_load_episode::InEpisode() || coop::world_load_episode::InReconcileWindow()) return;
+    coop::net::Session* const s = LinkedSession();
+    if (!s || s->role() == coop::net::Role::Host) {
+        g_rehome.clear();
+        return;
+    }
+    void* const bag = cv::PlayerComponent();
+    if (!bag) return;   // the screen is not resolvable yet: next tick
+    std::vector<II::Item> recs;
+    if (!ci::ReadContents(bag, recs, kMaxBag)) {
+        g_rehome.clear();
+        g_swept = true;
+        return;
+    }
+    size_t moved = 0, swept = 0;
+    std::vector<bool> taken(recs.size(), false);
+    for (const Rehome& h : g_rehome) {
+        for (size_t i = 0; i < recs.size(); ++i) {
+            II::Item& r = recs[i];
+            if (taken[i] || II::IsEmpty(r) || r.amount != h.amount || internal::PutHandHash(r) != h.hash) continue;
+            taken[i] = true;
+            if (std::fabs(r.posX - h.x) < 1.f && std::fabs(r.posY - h.y) < 1.f) break;   // the screen put it back
+            UE_LOGI("container_act: bag entry %zu (%ls) back from (%.1f, %.1f) to (%.1f, %.1f) -- its put did not store",
+                    i, r.name.c_str(), r.posX, r.posY, h.x, h.y);
+            r.posX = h.x;
+            r.posY = h.y;
+            r.rotation = h.rot;
+            ++moved;
+            break;
+        }
+    }
+    if (!g_swept) {
+        for (size_t i = 0; i < recs.size(); ++i) {
+            II::Item& r = recs[i];
+            if (taken[i] || II::IsEmpty(r) || !OffCanvas(r.posX, r.posY)) continue;
+            UE_LOGI("container_act: bag entry %zu (%ls) at (%.1f, %.1f) is off the bag's canvas -- brought to its middle",
+                    i, r.name.c_str(), r.posX, r.posY);
+            r.posX = 0.f;
+            r.posY = 0.f;
+            ++swept;
+        }
+    }
+    g_rehome.clear();
+    g_swept = true;
+    if (moved + swept == 0) return;
+    const ci::WriteResult w = ci::WriteContents(bag, recs);
+    UE_LOGI("container_act: %zu bag entr%s put back, %zu brought in from off the canvas -- %s", moved,
+            moved == 1 ? "y" : "ies", swept,
+            w == ci::WriteResult::Written ? "written" : (w == ci::WriteResult::NotReady ? "not ready" : "refused"));
+}
+
+void ResetRehome() {
+    g_rehome.clear();
+    g_swept = false;
 }
 
 }  // namespace coop::props::container_act_request::detail

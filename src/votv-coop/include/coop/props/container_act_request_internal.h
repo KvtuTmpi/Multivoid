@@ -39,7 +39,19 @@ struct Pending {
     uint64_t hash = 0;
     std::wstring name;
     ue_wrap::inventory_item::Item entry;
+    // Drag: where the entry lay in the bag before the drop (the source widget's entry at the seat). The screen reads the
+    // cancelled addItemAdvanced as a drop that did not fit and leaves the entry at the drop point in the bag's own
+    // coordinates, which for a drop on the other canvas is off the bag's canvas: unseen, yet counted in its volume.
+    bool hasHome = false;
+    float homeX = 0.f, homeY = 0.f, homeRot = 0.f;
 };
+
+// A drag put that left its entry in the bag (refused, expired, not replayed, or not sent): its entry goes back to where it
+// lay, once the screen is closed and no drag put is open. RehomeTick does that, and once per session also brings back
+// any bag entry lying far off the canvas from an earlier such put. Game thread.
+void NoteDragNotStored(const Pending& p);
+void RehomeTick(bool dragPutsOpen);
+void ResetRehome();
 
 // Sends the put-record request `r` with a fresh id and opens `p` under it. A hold-and-run put is one at a time; a drag's
 // are up to kMaxPuts. False, with the player's line shown (none for a double press), when it is not asked: nothing opened.

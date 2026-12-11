@@ -8,6 +8,7 @@
 #include "ue_wrap/actors/prop.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/gc_pin.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_component.h"
@@ -178,6 +179,11 @@ void PatchIcon() {
     if (n <= 0 || names->num != n || (totex->num != n && !shortByWalkie)) return;   // the renderer is not done yet
     // The stand-in, should the pack not carry the icon: the music radio's own (never null).
     void* icon = ue_wrap::asset_load::LoadObjectByPath(kIconPath);
+    // Rooted once: the renderer's and the game instance's lists are the icon's only holders, and a pack texture loaded
+    // by path is otherwise collected at the next level change (the client's skin textures were, 12-11).
+    static ue_wrap::GcPin s_iconPin;
+    static void* s_pinned = nullptr;
+    if (icon && icon != s_pinned && s_iconPin.Pin(icon)) s_pinned = icon;
     if (!icon) {
         const int32_t r = IndexOfName(propsNames, L"radio_o");
         if (r >= 0) icon = *reinterpret_cast<void**>(totex->data + static_cast<size_t>(r) * sizeof(void*));
@@ -196,8 +202,37 @@ void PatchIcon() {
     }
     if (have >= 0) {   // the row was in before the renderer read the table: it drew (or was handed) the walkie's own
         void** slot = reinterpret_cast<void**>(totex->data + static_cast<size_t>(have) * sizeof(void*));
-        if (IndexOfName(names, kKey) == have && !*slot) *slot = icon;
-        UE_LOGI("radio_item: the renderer already lists the walkie (index %d)", have);
+        void* const was = *slot;
+        if (IndexOfName(names, kKey) == have && (!was || !R::IsLive(was))) *slot = icon;
+        // The inventory grid draws the icon inside itemIconBounds[index] (uicomp_fli_item_c.upd). A renderer that took its
+        // textures from texs_GAMEINST did not draw the walkie, so its bounds can be one short or empty, and the grid then
+        // shows an empty box (Kam 12-11: blank walkie boxes in the airdrop's inventory). Give it the music radio's.
+        const char* boundsSaid = "absent";
+        if (Arr* bounds = ArrAt(ren, R::FindPropertyOffset(rc, L"itemiconbounds"))) {
+            float radioAnchors[4] = {0.f, 0.f, 1.f, 1.f};
+            const int32_t r = IndexOfName(propsNames, L"radio_o");
+            if (r >= 0 && r < bounds->num) std::memcpy(radioAnchors, bounds->data + static_cast<size_t>(r) * 16, 16);
+            if (radioAnchors[2] <= radioAnchors[0] || radioAnchors[3] <= radioAnchors[1]) {
+                radioAnchors[0] = radioAnchors[1] = 0.f;
+                radioAnchors[2] = radioAnchors[3] = 1.f;
+            }
+            if (bounds->num == have) {
+                boundsSaid = Append(bounds, radioAnchors, 16) ? "one short -> appended" : "one short, append failed";
+            } else if (have < bounds->num) {
+                float* a = reinterpret_cast<float*>(bounds->data + static_cast<size_t>(have) * 16);
+                if (a[2] <= a[0] || a[3] <= a[1]) {
+                    std::memcpy(a, radioAnchors, 16);
+                    boundsSaid = "empty -> the radio's";
+                } else {
+                    boundsSaid = "kept";
+                }
+            } else {
+                boundsSaid = "short by more than one -- left";
+            }
+        }
+        UE_LOGI("radio_item: the renderer already lists the walkie (index %d; texture %ls%s; bounds %s)", have,
+                was && R::IsLive(was) ? R::ToString(R::NameOf(was)).c_str() : L"none",
+                was && R::IsLive(was) ? "" : " -> the walkie icon", boundsSaid);
         return;
     }
     const R::FName key = ue_wrap::fname_utils::StringToFName(kKey);

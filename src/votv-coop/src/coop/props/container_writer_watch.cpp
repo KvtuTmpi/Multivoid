@@ -12,6 +12,8 @@
 #include "coop/props/container_birth.h"
 #include "coop/props/container_contents_sync.h"
 #include "ue_wrap/actors/container_inventory.h"
+#include "ue_wrap/actors/inventory.h"
+#include "ue_wrap/actors/prop.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/core/script_gate.h"
@@ -20,6 +22,8 @@
 #include <atomic>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <vector>
 
 namespace coop::props::container_writer_watch {
 namespace {
@@ -109,12 +113,67 @@ sg::Verdict OnVerbEntry(const sg::Call& br) {
     return sg::Verdict::Run;
 }
 
+// The drop diagnostic: what the player carried as the screen's dropItems began, and what spawned inside it. Its exit
+// line names each carried entry that left and each prop that spawned, or none. Capped per process: a drop is a
+// player's own act, so the cap only guards against a runaway.
+namespace ii = ue_wrap::inventory_item;
+constexpr uint32_t kDropLogCap = 300;
+uint32_t g_dropCalls = 0;
+int g_dropDepth = 0;
+std::vector<ii::Item> g_dropBefore;
+std::vector<std::wstring> g_dropSpawned;
+
+void ReadCarried(std::vector<ii::Item>& out) {
+    out.clear();
+    std::vector<ii::Item> hotbar, bag;
+    if (!ue_wrap::inventory::ReadLiveItems(&hotbar, &bag)) return;
+    for (auto& it : hotbar) if (!ii::IsEmpty(it)) { it.actorData.clear(); out.push_back(std::move(it)); }
+    for (auto& it : bag) if (!ii::IsEmpty(it)) { it.actorData.clear(); out.push_back(std::move(it)); }
+}
+
+std::string Narrow(const std::wstring& w) {
+    std::string s;
+    s.reserve(w.size());
+    for (wchar_t ch : w) s.push_back(ch < 128 ? static_cast<char>(ch) : '?');
+    return s;
+}
+
 sg::Verdict OnDropPre(const sg::Call&) {
     g_extractInFlight.store(true, std::memory_order_relaxed);
+    if (g_dropDepth++ == 0) {
+        g_dropSpawned.clear();
+        if (g_dropCalls < kDropLogCap) ReadCarried(g_dropBefore);
+    }
     return sg::Verdict::Run;
 }
 
-void OnDropPost(const sg::Call&) { g_extractInFlight.store(false, std::memory_order_relaxed); }
+void OnDropPost(const sg::Call&) {
+    g_extractInFlight.store(false, std::memory_order_relaxed);
+    if (g_dropDepth > 0 && --g_dropDepth > 0) return;
+    if (g_dropCalls >= kDropLogCap) return;
+    ++g_dropCalls;
+    std::vector<ii::Item> after;
+    ReadCarried(after);
+    std::string left;
+    for (const auto& b : g_dropBefore) {
+        bool still = false;
+        for (const auto& a : after)
+            if (a.key == b.key && a.name == b.name && a.amount == b.amount) { still = true; break; }
+        if (still) continue;
+        if (!left.empty()) left += ", ";
+        left += Narrow(b.name) + " (" + Narrow(ii::ClassLeaf(b)) + " key=" + Narrow(b.key) + ")";
+    }
+    std::string spawned;
+    for (const auto& w : g_dropSpawned) {
+        if (!spawned.empty()) spawned += ", ";
+        spawned += Narrow(w);
+    }
+    UE_LOGI("container_contents: dropItems #%u (%s) -- carried %zu -> %zu; left: %s; spawned: %s", g_dropCalls,
+            IsHost() ? "HOST" : "CLIENT", g_dropBefore.size(), after.size(), left.empty() ? "none" : left.c_str(),
+            spawned.empty() ? "NONE" : spawned.c_str());
+    g_dropBefore.clear();
+    g_dropSpawned.clear();
+}
 
 }  // namespace
 
@@ -140,6 +199,13 @@ void Tick() {
 }
 
 void OnDisconnect() { g_verbEntered = false; }
+
+void NoteDropSpawn(void* actor) {
+    if (g_dropDepth <= 0 || !actor || !R::IsLive(actor) || g_dropSpawned.size() >= 16) return;
+    if (!ue_wrap::prop::IsDescendantOfProp(actor)) return;
+    g_dropSpawned.push_back(R::ClassNameOf(actor) + L" name=" + ue_wrap::prop::GetPropNameString(actor) + L" key=" +
+                            ue_wrap::prop::GetInteractableKeyString(actor));
+}
 
 bool ExtractInFlight() { return g_extractInFlight.exchange(false, std::memory_order_relaxed); }
 

@@ -29,4 +29,8 @@ void OnDisconnect();
 // extraction. One-shot by exchange; also reached on a task-graph worker.
 bool ExtractInFlight();
 
+// Diagnostic (Kam 12-11, the music radio lost on a drag-drop): a prop finished spawning. Recorded only while the
+// inventory screen's dropItems runs, so that call's exit line can name what it spawned. Game thread, both roles.
+void NoteDropSpawn(void* actor);
+
 }  // namespace coop::props::container_writer_watch
