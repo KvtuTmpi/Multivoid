@@ -29,6 +29,8 @@
 #include "coop/world/solto_sync.h"
 #include "coop/world/trash_fling_sync.h"
 #include "coop/world/vegeta_drop.h"
+#include "coop/world/majin_buu.h"
+#include "coop/player/link_ocarina.h"
 #include "ue_wrap/core/walk_timer.h"  // per-sync [WALK-TIME] attribution (diagnostic)
 
 namespace coop::event_lanes {
@@ -47,6 +49,8 @@ void Install(coop::net::Session& session) {
     coop::solto_sync::Install(&session);  // the Soltomia craft's start and leave, for a client's copy
     coop::perfect_cell::Install(&session);  // Perfect Cell's visit: a player's swing at him
     coop::vegeta_drop::Install(&session);  // Vegeta's weekly food drop for Goku
+    coop::majin_buu::Install(&session);    // Majin Buu's visit: he eats the base's food
+    coop::link_ocarina::Install(&session);  // Link's ocarina: a song asked of the host, its answer and heal
     coop::event_world_sync::Install(&session);  // the lake, the ship tower, the radio-tower vanish, the red phone, the locker roll, the meat rain
 }
 
@@ -64,6 +68,7 @@ void Tick(coop::net::Session& session, bool isHost) {
     coop::event_world_sync::Tick();  // a cue that waits for its target on a client; the host's sound seam and a client's rain refusal armed
     coop::perfect_cell::Tick();  // Perfect Cell's visit: HOST the radio watch and his run; every peer its copy and the music
     coop::vegeta_drop::Tick();  // Vegeta's food drop: HOST the weekly watch and his run; every peer its copy and the lines
+    coop::majin_buu::Tick();    // Majin Buu's visit: HOST the daily roll and his run; every peer its copy and the lines
     coop::hunger_share::Tick(&session);  // the host's hunger rule on this peer's own player, once a second
     coop::hero_passives::Tick(&session);  // the worn hero's debuff on this peer's own player (Miku's hum, Jack's sanity); Jack's sale watch
     coop::custom_content_force::Tick();  // the host's Custom Content switch on this peer's rules, once a second
@@ -96,6 +101,8 @@ void OnDisconnect() {
     coop::solto_sync::OnDisconnect();  // a held craft cue and the sponge hook
     coop::perfect_cell::OnDisconnect();  // his copy, the music and the event state
     coop::vegeta_drop::OnDisconnect();  // Vegeta's copy and the visit
+    coop::majin_buu::OnDisconnect();    // Buu's copy and the visit
+    coop::link_ocarina::OnDisconnect();  // the ocarina put away, the song cooldowns and the Song of Time history
     coop::event_world_sync::OnDisconnect();  // the held cues, the announced lockers and the two seams
     coop::starter_suitcase::OnDisconnect();  // the suitcases still owed
     coop::atv_fleet::OnDisconnect();  // the session's ATV check starts over

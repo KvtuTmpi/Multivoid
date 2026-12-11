@@ -36,6 +36,7 @@
 #include "ui/scale.h"
 #include "ui/style.h"
 #include "ui/voice_panel.h"
+#include "coop/player/link_ocarina.h"
 #include "coop/comms/chat_sync.h"
 #include "ui/input_focus.h"  // SetOverlayCapturingText -- the hotkey-poller text-capture gate
 #include "ui/multiplayer_menu.h"
@@ -384,6 +385,13 @@ bool HandleWindowMessage(void* hwndRaw, unsigned msg, uintptr_t wParam, intptr_t
     if (msg == WM_KEYUP && wParam == VK_OEM_3 && imguiUp &&
         (ScoreOpen() || coop::input::input_owner::MayTakeKey(VK_OEM_3))) {
         if (!ui::scoreboard::LocalIsHost()) g_scoreboard.store(false, std::memory_order_relaxed);
+        result = 0;
+        return true;
+    }
+    // Link's ocarina (coop/player/link_ocarina): while the skin is Link, Q takes it out and puts it away, and while it
+    // is out Esc, Space and the arrow keys are its own; only while no surface or pause menu owns input.
+    if (imguiUp && !CaptureActive() && !PauseMenuOpen() && coop::link_ocarina::OnKey(msg, wParam, lParam)) {
+        ProbeKeyMsg(msg, wParam, "SWALLOWED by Link's ocarina");
         result = 0;
         return true;
     }

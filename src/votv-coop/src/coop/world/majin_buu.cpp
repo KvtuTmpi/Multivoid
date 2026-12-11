@@ -1,0 +1,1930 @@
+// coop/world/majin_buu.cpp -- see coop/world/majin_buu.h.
+//
+// Reused (template rule): perfect_cell's whole visitor -- his copy (a SkeletalMeshActor wearing a pak mesh,
+// PlayAnimation one clip at a time, the feet offset from the bounds, collision off), the window hover point and the
+// descent, the landing and the walk to the front door, the door's own hit/doorOpen, the indoor walk (the floor trace,
+// the swept steps, the NavMesh path and its detours), the host's pose stream at ~10 Hz and a client's easing toward
+// it, the join replay, the world-unload end and the visit file per save slot (save_transfer::HostSlot, atomic_file);
+// the functions below the "perfect_cell's" markers are copied from it as they stand (its log tag renamed). vegeta_drop's
+// lines: hero_chatter's chatter.tsv rows (FindEventLine) played at the visitor's copy (hero_voice::ChatPlayAt) or a
+// player's body (ChatPlay, a story line), the subtitle a transient chat_feed line within 30 m, its zero-damage shove
+// (E::InvokePunch / player_hit::Deliver with kPlayerHitCueCell), and the story priority (hero_voice::SetStory).
+// prop_food_sync's walk of every food class (object_index, ue_wrap::food::IsFoodClass) finds the food, and the host's
+// own K2_DestroyActor (prop_lifecycle's destroy seam broadcasts it) eats it, the hands let go first
+// (remote_prop::ReleaseAnyHandOn). New here: hero_voice::ChatPlayAside for the BUU_REACT asides, several bodies at once.
+
+#include "coop/world/majin_buu.h"
+
+#include "coop/atomic_file/atomic_file.h"
+#include "coop/comms/chat_feed.h"
+#include "coop/net/protocol.h"
+#include "coop/net/session.h"
+#include "coop/player/hand_item.h"
+#include "coop/player/hero_chatter.h"
+#include "coop/player/hero_voice.h"
+#include "coop/player/local_body.h"
+#include "coop/player/player_hit.h"
+#include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
+#include "coop/props/remote_prop.h"
+#include "coop/save/save_transfer.h"
+#include "coop/session/player_handshake.h"
+#include "coop/text/utf8_codec.h"
+#include "coop/world/perfect_cell.h"
+#include "coop/world/story_once.h"
+#include "coop/world/vegeta_drop.h"
+
+#include "ue_wrap/actors/food.h"
+#include "ue_wrap/core/asset_load.h"
+#include "ue_wrap/core/call.h"
+#include "ue_wrap/core/gc_pin.h"
+#include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
+#include "ue_wrap/core/paths.h"
+#include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/trace.h"
+#include "ue_wrap/core/types.h"
+#include "ue_wrap/devices/door.h"
+#include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/engine/engine_player_verbs.h"
+#include "ue_wrap/engine/world_identity.h"
+#include "ue_wrap/world/daynightcycle.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace coop::majin_buu {
+namespace {
+
+namespace E  = ue_wrap::engine;
+namespace R  = ue_wrap::reflection;
+namespace N  = coop::net;
+namespace HV = coop::hero_voice;
+namespace F  = ue_wrap::food;
+
+// ---- the assets (the buu pak, mounted at /Game/Mods/VOTVCoop/buu/; buu_event/build_all.ps1) ----
+constexpr const wchar_t* kMeshPath = L"/Game/Mods/VOTVCoop/buu/SK_Buu.SK_Buu";
+constexpr const wchar_t* kAnimDir = L"/Game/Mods/VOTVCoop/buu/";
+
+// Kakarot's Fat Buu (C041A) has no walk, run, fly or eat clip of his own: the walk, the pick-up and the shove are the
+// generic C000A clips on his skeleton (buu_event/scripts/build_buu.py), his chew is his skill 4's head-bob loop
+// (C041A_S_SKL004_03LP), his laugh his boss intro (BTL_Phase01, arms up).
+enum Clip : uint8_t {
+    kStand, kFloat, kFloatF, kFloatUp, kFloatDown, kTalkLoop, kTaunt, kWalk, kPickUp, kShove, kChew, kPowerUpLoop,
+    kClips
+};
+struct ClipDef { const wchar_t* name; float seconds; bool loop; float rate; };
+// The walk (C000A_FLD_Run01_02LP, Cell's): its planted foot moves ~160 cm/s at rate 1.0; Buu waddles at 0.55.
+constexpr float kWalkClipCmPerS = 160.f;
+constexpr float kWalkRate = 0.55f;
+constexpr float kWalkSpeed = kWalkClipCmPerS * kWalkRate;   // 88 cm/s
+// Lengths from the pak's own import (buu_event/out/ue_anims.json, 30 fps).
+const ClipDef kClipDefs[kClips] = {
+    {L"Stand", 2.0f, true, 1.f},        {L"Float", 2.0f, true, 1.f},       {L"FloatF", 1.0f, true, 1.f},
+    {L"FloatUp", 1.3f, false, 1.f},     {L"FloatDown", 1.3f, false, 1.f},  {L"TalkLoop", 2.0f, true, 1.f},
+    {L"Taunt", 2.6667f, false, 1.f},    {L"Walk", 1.0f, true, kWalkRate},  {L"PickUp", 1.1667f, false, 1.f},
+    {L"Shove", 1.0f, false, 1.f},       {L"Sk4Loop2", 0.6333f, true, 1.f}, {L"PowerUpLoop", 1.0f, true, 1.f},
+};
+
+// ---- the places (perfect_cell's: the base's own actors, map_snapshots/actors_all_1117) ----
+constexpr float kWindowX = 493.f, kWindowY = 1794.f, kWindowZ = 6327.f;
+constexpr float kHoverOutCm = 497.f;
+constexpr float kWindowFindCm = 400.f;
+constexpr float kHoverX = kWindowX + kHoverOutCm, kHoverY = kWindowY, kHoverZ = 6500.f, kHoverYaw = 180.f;
+constexpr float kChestAboveFeet = 150.f;     // a 2.4 m Buu's chest over his feet
+constexpr float kDescendFromZ = 9000.f;      // he comes down from here
+constexpr float kFlyAwayZ = 20000.f;
+constexpr float kHeightCm = 240.f;           // his Kakarot height (antenna included); the mesh is native, scale 1.0
+constexpr float kYawOffset = -90.f;          // Cell's pipeline: the mesh faces +Y, the actor turns -90
+struct Pt { float x, y, z; };
+const Pt kPathToDoor[] = {{900.f, 1500.f, 6260.f}, {700.f, 1200.f, 6260.f}, {317.f, 1068.f, 6250.f},
+                          {200.f, 790.f, 6245.f}};
+const Pt kPathInside[] = {{20.f, 690.f, 6245.f}, {-500.f, 700.f, 6245.f}};
+const Pt kPathOut[] = {{-500.f, 700.f, 6245.f}, {20.f, 690.f, 6245.f}, {200.f, 790.f, 6245.f},
+                       {317.f, 1068.f, 6250.f}, {700.f, 1300.f, 6300.f}};
+constexpr Pt kFrontDoor = {125.f, 696.f, 6233.f};
+constexpr float kDoorFindCm = 300.f;
+struct Box { float x0, x1, y0, y1, z0, z1; };
+constexpr Box kBaseBoxes[] = {
+    {-1380.f, 100.f, 420.f, 2300.f, 6150.f, 6600.f},   // the lobby and the corridor
+    {100.f, 460.f, 1400.f, 2250.f, 6150.f, 6600.f},    // the signal room
+};
+constexpr float kDoorPathCm = 120.f;
+
+// ---- the timeline ----
+constexpr int64_t kDescendMs = 6000;
+constexpr int64_t kSpeechDelayMs = 1500;     // after he settles at the window
+constexpr int64_t kLineGapMs = 400;          // between two lines of a scene
+constexpr int64_t kGokuGapMs = 900;          // BUU_ARRIVE's end to BUU_GOKU's first line
+constexpr int64_t kLaughMs = 2700;           // the laugh after the window talk (Taunt)
+constexpr int64_t kEatCapMs = 4 * 60 * 1000; // inside this long: he leaves, food or not
+constexpr int64_t kVisitCapMs = 9 * 60 * 1000;   // a visit never outlives this (an end from anywhere)
+constexpr int64_t kFlyUpMs = 6000;
+constexpr int64_t kPoseEveryMs = 100;         // ~10 Hz
+constexpr float kFlySpeed = 350.f;            // cm/s on the way out, floating
+
+// ---- the asides (BUU_REACT, Kam 12-11: "quieter (~0.5 gain), played OVER his arrival speech") ----
+constexpr float kAsideGain = 0.5f;
+constexpr int64_t kAsideFirstMs = 1500;       // into BUU_ARRIVE, the first aside at the earliest
+constexpr int64_t kAsideTailMs = 3500;        // and the last one starts this long before it ends
+constexpr int64_t kAsideApartMs = 1200;       // two asides start at least this far apart
+
+// ---- the food ----
+constexpr float kEatReachCm = 140.f;          // in plan: close enough to pick it up
+constexpr float kEatReachUpCm = 230.f;        // ...and no higher over his feet than this (a shelf he can reach)
+constexpr float kEatReachDownCm = 80.f;
+constexpr float kFoodZMin = 6100.f, kFoodZMax = 6600.f;   // the ground floor's band (feet + shelves)
+constexpr int64_t kGrabAtPct = 55;            // into PickUp, the food is gone
+constexpr int64_t kChewMs = 1900;             // three bobs of Sk4Loop2
+constexpr int64_t kFoodGiveUpMs = 25000;      // a food not reached in this long is left alone
+constexpr int64_t kRescanMs = 1500;
+constexpr int kEatLinePct = 45;               // a BUU_EAT line after a bite, this often (never over a line)
+constexpr int64_t kEatLineGapMs = 7000;
+
+// ---- the shove (zero damage; vegeta_drop's) ----
+constexpr float kPushCm = 120.f;              // a player this near (in plan) while he walks is in his way
+constexpr float kPushDzCm = 160.f;
+constexpr float kShoveCmS = 900.f;
+constexpr int64_t kPushSlotGapMs = 3500;      // one player is shoved at most this often
+constexpr int64_t kPushHoldMs = 700;          // the shove holds his walk this long
+constexpr int64_t kPushLineGapMs = 6000;
+constexpr int64_t kPushLookMs = 250;
+
+// ---- the door (perfect_cell's BashDoors; he pushes it open) ----
+constexpr float kDoorHitDamage = 40.f;
+constexpr int kDoorHits = 1;
+constexpr int64_t kDoorHitEveryMs = 1100;
+
+// ---- the trigger (host) ----
+constexpr int kDailyChancePct = 15;           // Kam: "small daily chance"
+constexpr int kMinDaysApart = 3;
+constexpr int kHourFrom = 9, kHourTo = 18;    // daytime: he comes at a rolled hour in [9, 18)
+constexpr int64_t kPollMs = 2000;
+constexpr int64_t kTestAfterMs = 20000;       // VOTVCOOP_BUU_TEST: this long after a world is in
+
+// ---- who is who (hero_chatter's roles.tsv prefixes) ----
+constexpr const char* kGokuPrefix = "goku_kakarot";
+constexpr const char* kJackPrefix = "bl2_handsomejack";
+constexpr const char* kMikuPrefix = "hatsune_miku";
+constexpr const char* kLinkPrefix = "oot_link";
+constexpr float kHearCm = 3000.f;             // hero_chatter's: a subtitle within 30 m of the speaker
+constexpr float kAssumedMaxHp = 100.f;
+
+// ---- the script: chatter.tsv's BUU_* rows as written (Kam's Fish project "Buu"), the subtitle and the speaker when
+// this peer's chatter.tsv has no row ----
+struct ScriptLine { const char* role; const char* text; };
+const ScriptLine kArrive[] = {
+    {"BUU", "Helloooo in there! Buu see you!"},
+    {"BUU", "Buu ride funny time travel rocket! Whoosh! Spin spin spin! Hee hee!"},
+    {"BUU", "But now Buu tummy rumble. Buu hungry. Buu want food... NOW!"},
+    {"BUU", "Buu coming in! You hide snacks? Buu find snacks!"},
+};
+const ScriptLine kEat[] = {
+    {"BUU", "Mmm! Num num num!"},
+    {"BUU", "Yummy yummy in Buu tummy!"},
+    {"BUU", "More! Buu want MORE!"},
+    {"BUU", "This one crunchy! Buu like crunchy!"},
+    {"BUU", "Hee hee hee!"},
+};
+const ScriptLine kPush[] = {
+    {"BUU", "Move! Buu busy!"},
+    {"BUU", "Out of Buu way!"},
+    {"BUU", "You no eat Buu food!"},
+    {"BUU", "Boop! Hee hee!"},
+};
+const ScriptLine kLeave[] = {
+    {"BUU", "Ahh... Buu full now. Buu happy!"},
+    {"BUU", "Bye bye! Buu come back when tummy rumble again!"},
+};
+const ScriptLine kGoku[] = {
+    {"BUU", "Ooh! Spiky man! You have snacks?"},
+    {"GOKU", "Snacks? Hey, I'm hungry too! Who are you? You're kinda... pink."},
+    {"BUU", "Buu is Buu! Buu ride funny time rocket! You strong? Buu can tell!"},
+    {"GOKU", "Whoa, your power's huge! Wanna spar after lunch?"},
+    {"KAI", "GOKU! Don't you dare! That's MAJIN BUU!"},
+    {"GOKU", "King Kai? Majin... who?"},
+    {"KAI", "The Supreme Kai warned me about him! He's not supposed to wake up for years! Just let him eat and do NOT "
+            "make him mad!"},
+    {"GOKU", "Aw, he seems nice! Food's inside, Buu. Save me some!"},
+    {"BUU", "Spiky man nice! Buu not turn you into candy! Hee hee!"},
+    {"KAI", "Why do I even bother..."},
+};
+const ScriptLine kReact[] = {
+    {"JACK", "Whaaat the hell is that thing?"},
+    {"JACK", "Is that... a giant wad of bubblegum? With a cape?"},
+    {"MIKU", "Oh my gosh... he's so pink! Is he friendly?"},
+    {"MIKU", "Um... should we hide the snacks?"},
+    {"LINK", "Huh?!"},
+    {"LINK", "Hmm..."},
+    {"GOKU", "Whoa... that guy's ki is crazy!"},
+    {"GOKU", "Huh. Never sensed anything like that before..."},
+};
+#define BUU_N(a) static_cast<int>(sizeof(a) / sizeof((a)[0]))
+const char* const kSceneIds[] = {"BUU_ARRIVE", "BUU_EAT", "BUU_PUSH", "BUU_LEAVE", "BUU_GOKU", "BUU_REACT"};
+static_assert(BUU_N(kSceneIds) == N::kBuuSceneLast + 1, "one chatter.tsv id per scene");
+
+const ScriptLine* ScriptOf(uint8_t scene, int order) {
+    const ScriptLine* t = nullptr;
+    int n = 0;
+    switch (scene) {
+    case N::kBuuSceneArrive: t = kArrive; n = BUU_N(kArrive); break;
+    case N::kBuuSceneEat: t = kEat; n = BUU_N(kEat); break;
+    case N::kBuuScenePush: t = kPush; n = BUU_N(kPush); break;
+    case N::kBuuSceneLeave: t = kLeave; n = BUU_N(kLeave); break;
+    case N::kBuuSceneGoku: t = kGoku; n = BUU_N(kGoku); break;
+    case N::kBuuSceneReact: t = kReact; n = BUU_N(kReact); break;
+    default: return nullptr;
+    }
+    return order >= 1 && order <= n ? &t[order - 1] : nullptr;
+}
+
+bool FindRow(uint8_t scene, int order, coop::hero_chatter::EventLine& row) {
+    return scene <= N::kBuuSceneLast && coop::hero_chatter::FindEventLine(kSceneIds[scene], order, row);
+}
+
+// How many lines `scene` has here: chatter.tsv's (orders 1.. in a row), else the built-in.
+int SceneLines(uint8_t scene) {
+    int n = 0;
+    coop::hero_chatter::EventLine row;
+    while (n < 20 && FindRow(scene, n + 1, row)) ++n;
+    if (n > 0) return n;
+    while (n < 20 && ScriptOf(scene, n + 1)) ++n;
+    return n;
+}
+
+// Line `order` of `scene`: its role, from this peer's chatter.tsv row, else the script.
+std::string RoleOf(uint8_t scene, int order) {
+    coop::hero_chatter::EventLine row;
+    if (FindRow(scene, order, row) && !row.role.empty()) return row.role;
+    const ScriptLine* sl = ScriptOf(scene, order);
+    return sl ? sl->role : "BUU";
+}
+
+std::string SpeakerName(const std::string& role) {
+    if (role == "BUU") return "Majin Buu";
+    if (role == "KAI") return "King Kai";
+    if (role == "GOKU") return "Goku";
+    if (role == "JACK") return "Jack";
+    if (role == "MIKU") return "Miku";
+    if (role == "LINK") return "Link";
+    return role;
+}
+
+// The chatter role a skin wears (roles.tsv's prefixes); empty for none of them.
+std::string RoleOfSkin(const std::string& skin) {
+    if (skin.rfind(kGokuPrefix, 0) == 0) return "GOKU";
+    if (skin.rfind(kJackPrefix, 0) == 0) return "JACK";
+    if (skin.rfind(kMikuPrefix, 0) == 0) return "MIKU";
+    if (skin.rfind(kLinkPrefix, 0) == 0) return "LINK";
+    return std::string();
+}
+
+enum Phase : uint8_t { kPhNone = 0, kPhDescend, kPhStare, kPhApproach, kPhBatter, kPhEnter, kPhEat, kPhLeave,
+                       kPhFlyUp, kPhEnded };
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::atomic<N::Session*> g_session{nullptr};
+std::minstd_rand g_rng{std::random_device{}()};
+
+// ---- this peer's copy of him (both roles) ----
+struct Copy {
+    bool active = false;
+    int64_t startAt = 0;          // this peer's clock at the event's 0
+    void* actor = nullptr;
+    int32_t actorIdx = -1;
+    void* comp = nullptr;
+    float feetOffset = 0.f;
+    uint8_t phase = kPhNone;
+    uint8_t shownClip = 0xFF, shownSeq = 0;
+    Pt pos{}, target{};
+    float yaw = kHoverYaw, targetYaw = kHoverYaw;
+    uint8_t clip = kFloat, clipSeq = 0;
+    int64_t lastPoseAt = 0;
+    bool spawnTried = false;
+    int64_t nextSpawnAt = 0;
+    bool placedVoice = false;     // his own line plays at his copy (ChatMoveAt follows him)
+};
+Copy g_c;
+ue_wrap::GcPin g_meshPin;
+ue_wrap::GcPin g_animPins[kClips];
+void* g_anims[kClips] = {};
+int32_t g_animIdx[kClips] = {};
+bool g_animsLoaded = false;
+
+// ---- the host's run of him ----
+struct Step { uint8_t scene; uint8_t order; uint8_t speaker; };
+struct Aside { int64_t at; Step st; };
+struct Run {
+    int64_t phaseAt = 0;
+    int pathIdx = 0;
+    // the lines: one at a time from the queue, the next once the last one's length and a gap have passed
+    std::vector<Step> queue;
+    int64_t lineFreeAt = 0;
+    std::vector<Aside> asides;
+    int gokuSlot = -1;            // the Goku of BUU_GOKU (no aside of his); -1 none
+    bool speechQueued = false, gokuQueued = false, laughed = false;
+    int64_t speechEndAt = 0, laughEnd = 0;
+    // the door
+    void* door = nullptr;
+    int32_t doorIdx = -1;
+    int doorHits = 0;
+    int64_t nextDoorHit = 0;
+    // perfect_cell's BashDoors
+    int64_t attackEnd = 0;
+    bool hitPending = false;
+    struct DoorAt { void* door; int32_t idx; Pt at; bool bashed = false; int swings = 0; int64_t nextSwing = 0; };
+    std::vector<DoorAt> doors;
+    bool doorsListed = false;
+    int64_t nextDoorLook = 0;
+    void* bashDoor = nullptr;
+    int32_t bashIdx = -1;
+    int64_t bashAt = 0;
+    // the landing
+    bool landStarted = false, landed = false;
+    float landFromZ = 0.f, landToZ = 0.f;
+    // the food
+    int64_t eatStart = 0;
+    void* food = nullptr;         // the one he goes for
+    int32_t foodIdx = -1;
+    int64_t foodSince = 0;
+    std::vector<std::pair<void*, int32_t>> skipped;   // not reached in time: left alone
+    int64_t nextScan = 0;
+    int64_t grabAt = 0, chewEnd = 0;
+    int eaten = 0;
+    int64_t nextEatLineAt = 0;
+    // the shove
+    int64_t pushHoldUntil = 0, nextPushLook = 0, nextPushLineAt = 0;
+    int64_t lastPushAt[coop::players::kMaxPeers] = {};
+    int lastPushLine = -1, lastEatLine = -1;
+    // the way out
+    bool leaveQueued = false;
+    Pt flyStart{};
+};
+Run g_r;
+
+// HOST trigger state
+int g_lastDay = -1000;            // the game day of his last visit in this world (per save on disk)
+int g_rollDay = -1;               // the game day the roll below is for
+int g_rollHour = -1;              // the hour he comes on g_rollDay; -1: not today
+int64_t g_nextPoll = 0;
+int g_testEnv = -1;
+bool g_testDone = true;
+int64_t g_worldInAt = 0;
+bool g_worldIn = false;
+int64_t g_noLocalSince = 0;
+uint32_t g_worldSerial = 0;
+
+N::Session* Sess() { return g_session.load(std::memory_order_acquire); }
+bool IsHost() {
+    auto* s = Sess();
+    return s && s->role() == N::Role::Host;
+}
+int64_t EventMs() { return g_c.active ? NowMs() - g_c.startAt : 0; }
+
+float Dist2D(const Pt& a, const Pt& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
+float Dist3D(const Pt& a, const Pt& b) {
+    return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+}
+float YawTo(const Pt& from, const Pt& to) {
+    return std::atan2(to.y - from.y, to.x - from.x) * 180.f / 3.14159265f;
+}
+Pt PlaceOf(void* actor) {
+    ue_wrap::FVector v{};
+    if (actor) E::TryGetActorLocation(actor, v);
+    return {v.X, v.Y, v.Z};
+}
+
+bool InBox(const Box& b, const Pt& p) {
+    return p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1 && p.z >= b.z0 && p.z <= b.z1;
+}
+// Feet `p` inside the base (either box)?
+bool InBase(const Pt& p) {
+    for (const Box& b : kBaseBoxes)
+        if (InBox(b, p)) return true;
+    return false;
+}
+// Feet `p` on the way in and out (the door path, lobby to yard), within kDoorPathCm of it in plan?
+bool OnDoorPath(const Pt& p) {
+    const Pt* path = kPathOut;
+    const int n = static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0]));
+    for (int i = 0; i + 1 < n; ++i) {
+        const float ax = path[i].x, ay = path[i].y, bx = path[i + 1].x, by = path[i + 1].y;
+        const float vx = bx - ax, vy = by - ay, l2 = vx * vx + vy * vy;
+        float t = l2 > 1.f ? ((p.x - ax) * vx + (p.y - ay) * vy) / l2 : 0.f;
+        t = std::clamp(t, 0.f, 1.f);
+        const float dx = p.x - (ax + vx * t), dy = p.y - (ay + vy * t);
+        if (dx * dx + dy * dy <= kDoorPathCm * kDoorPathCm) return true;
+    }
+    return false;
+}
+// `p` held inside the base or on the door path: else the nearest point of a box.
+Pt ClampToBase(const Pt& p) {
+    if (InBase(p) || OnDoorPath(p)) return p;
+    Pt best = p;
+    float bestD = 1e30f;
+    for (const Box& b : kBaseBoxes) {
+        const Pt c{std::clamp(p.x, b.x0, b.x1), std::clamp(p.y, b.y0, b.y1), std::clamp(p.z, b.z0, b.z1)};
+        const float d = (c.x - p.x) * (c.x - p.x) + (c.y - p.y) * (c.y - p.y) + (c.z - p.z) * (c.z - p.z);
+        if (d < bestD) { bestD = d; best = c; }
+    }
+    return best;
+}
+
+// ---- the floor under him (perfect_cell's FloorZ) ----
+constexpr float kFloorUpCm = 120.f, kFloorDownCm = 250.f;   // the floor trace, about his feet
+constexpr float kFloorZMin = 6100.f, kFloorZMax = 6650.f;   // a hit outside this is not the ground floor
+constexpr float kLandTraceDownCm = 1500.f;   // the landing's trace: the ground under the hover point, however far down
+constexpr float kDoorBashCm = 170.f;         // a closed door this near is broken open
+constexpr int64_t kDoorLookMs = 300;
+constexpr int kDoorMaxSwings = 3;            // a door still shut after a swing is swung again, this many in all
+constexpr int64_t kDoorReswingMs = 1500;     // after the last swing ends
+constexpr float kWalkableNormalZ = 0.7f;
+
+// Why a trace gave no floor (for the log).
+std::string TraceText(bool ran, const ue_wrap::trace::Hit& h) {
+    char buf[200];
+    if (!ran) return "unresolved";
+    if (!h.blocked) return "clear";
+    const std::wstring an = h.actor && R::IsLive(h.actor) ? R::ToString(R::NameOf(h.actor)) : L"?";
+    const std::wstring ac = h.actor && R::IsLive(h.actor) ? R::ClassNameOf(h.actor) : L"?";
+    std::snprintf(buf, sizeof(buf), "hit z=%.0f nz=%.2f on %ls (%ls)", h.point.Z, h.normal.Z, an.c_str(), ac.c_str());
+    return buf;
+}
+
+bool InFloorBand(float z) { return std::isfinite(z) && z >= kFloorZMin && z <= kFloorZMax; }
+
+bool FloorZ(const Pt& p, float& z, float downCm = kFloorDownCm) {
+    // The log: each outcome (0 stat+dyn, 1 static, 3 none, 4 no context) said once per phase,
+    // the landing's trace and the walk's apart, at most 6 lines per phase each.
+    static uint8_t sPhase[2] = {0xFF, 0xFF};
+    static uint8_t sSaidMask[2] = {0, 0};
+    static int sSaidN[2] = {0, 0};
+    const int which = downCm > kFloorDownCm ? 1 : 0;
+    if (sPhase[which] != g_c.phase) {
+        sPhase[which] = g_c.phase;
+        sSaidMask[which] = 0;
+        sSaidN[which] = 0;
+    }
+    auto shouldSay = [&](int outcome) {
+        const uint8_t bit = static_cast<uint8_t>(1u << outcome);
+        if ((sSaidMask[which] & bit) || sSaidN[which] >= 6) return false;
+        sSaidMask[which] |= bit;
+        ++sSaidN[which];
+        return true;
+    };
+    const char* kind = which ? "land" : "walk";
+    const unsigned ph = g_c.phase;
+
+    void* ctx = g_c.actor && R::IsLiveByIndex(g_c.actor, g_c.actorIdx) ? g_c.actor
+                                                                         : coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) {
+        if (shouldSay(4)) UE_LOGW("majin_buu: floor (%s, phase %u): no world context -- no floor", kind, ph);
+        return false;
+    }
+    const float startZ = (std::min)(p.z + kFloorUpCm, kFloorZMax + 10.f);
+    const ue_wrap::FVector a{p.x, p.y, startZ}, b{p.x, p.y, p.z - downCm};
+    // 1. static + dynamic, the players ignored, a walkable face
+    const uint8_t statDyn[] = {0, 1};
+    void* bodies[coop::players::kMaxPeers];
+    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    ue_wrap::trace::Hit h1;
+    const bool ran1 = ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, 2, bodies, nBodies, &h1);
+    if (ran1 && h1.blocked && InFloorBand(h1.point.Z) && h1.normal.Z >= kWalkableNormalZ) {
+        z = h1.point.Z;
+        if (shouldSay(0))
+            UE_LOGI("majin_buu: floor (%s, phase %u) at (%.0f,%.0f,%.0f): stat+dyn %s", kind, ph, p.x, p.y, p.z,
+                    TraceText(ran1, h1).c_str());
+        return true;
+    }
+    // 2. the building's floors only, a walkable face
+    const uint8_t stat[] = {0};
+    ue_wrap::trace::Hit h2;
+    const bool ran2 = ue_wrap::trace::LineHitForObjects(ctx, a, b, stat, 1, nullptr, 0, &h2);
+    const std::string t1 = TraceText(ran1, h1), t2 = TraceText(ran2, h2);
+    if (ran2 && h2.blocked && InFloorBand(h2.point.Z) && h2.normal.Z >= kWalkableNormalZ) {
+        z = h2.point.Z;
+        if (shouldSay(1))
+            UE_LOGI("majin_buu: floor (%s, phase %u) at (%.0f,%.0f,%.0f): stat+dyn %s; static %s -- used",
+                    kind, ph, p.x, p.y, p.z, t1.c_str(), t2.c_str());
+        return true;
+    }
+    if (shouldSay(3))
+        UE_LOGW("majin_buu: floor (%s, phase %u) at (%.0f,%.0f,%.0f): stat+dyn %s; static %s -- no floor (eases "
+                "toward the path's height)", kind, ph, p.x, p.y, p.z, t1.c_str(), t2.c_str());
+    return false;
+}
+
+// ---- the copy (perfect_cell's) ----
+
+bool ActorLive() { return g_c.actor && R::IsLiveByIndex(g_c.actor, g_c.actorIdx); }
+
+void LoadAnims() {
+    if (g_animsLoaded) return;
+    g_animsLoaded = true;
+    int ok = 0;
+    for (int i = 0; i < kClips; ++i) {
+        const std::wstring n = std::wstring(L"A_Buu_") + kClipDefs[i].name;
+        const std::wstring path = std::wstring(kAnimDir) + n + L"." + n;
+        void* a = ue_wrap::asset_load::LoadObjectByPath(path.c_str());
+        if (a && R::IsLive(a)) {
+            g_animPins[i].Pin(a);
+            g_anims[i] = a;
+            g_animIdx[i] = R::InternalIndexOf(a);
+            ++ok;
+        } else {
+            g_anims[i] = nullptr;
+        }
+    }
+    UE_LOGI("majin_buu: %d of %d animation clips loaded from the pak", ok, static_cast<int>(kClips));
+}
+
+void* SkelComp(void* actor) {
+    const int32_t off = actor ? R::FindPropertyOffset(R::ClassOf(actor), L"SkeletalMeshComponent") : -1;
+    if (off < 0) return nullptr;
+    void* c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(actor) + off);
+    return c && R::IsLive(c) ? c : nullptr;
+}
+
+bool PlayClip(uint8_t clip) {
+    if (clip >= kClips || !g_c.comp || !ActorLive()) return false;
+    void* anim = g_anims[clip];
+    if (!anim || !R::IsLiveByIndex(anim, g_animIdx[clip])) return false;
+    static void* s_fn = nullptr;
+    static void* s_rateFn = nullptr;
+    if (!s_fn || !s_rateFn) {
+        if (void* cls = R::FindClass(L"SkeletalMeshComponent")) {
+            if (!s_fn) s_fn = R::FindFunction(cls, L"PlayAnimation");
+            if (!s_rateFn) s_rateFn = R::FindFunction(cls, L"SetPlayRate");
+        }
+    }
+    if (!s_fn) return false;
+    ue_wrap::ParamFrame f(s_fn);
+    if (!f.valid() || !f.Set<void*>(L"NewAnimToPlay", anim)) return false;
+    f.Set<bool>(L"bLooping", kClipDefs[clip].loop);
+    if (!ue_wrap::Call(g_c.comp, f)) return false;
+    // The single-node instance PlayAnimation made takes the clip's rate (the walk's rate; 1 for every other clip).
+    if (s_rateFn) {
+        ue_wrap::ParamFrame r(s_rateFn);
+        if (r.valid() && r.Set<float>(L"Rate", kClipDefs[clip].rate)) ue_wrap::Call(g_c.comp, r);
+    } else {
+        static bool s_said = false;
+        if (!s_said) {
+            s_said = true;
+            UE_LOGW("majin_buu: SkeletalMeshComponent.SetPlayRate not found -- the walk plays at full rate");
+        }
+    }
+    return true;
+}
+
+// Places the actor so his feet are at `feet`, facing `yaw` (his forward).
+void PlaceActor(const Pt& feet, float yaw) {
+    if (!ActorLive()) return;
+    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + g_c.feetOffset});
+    E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+}
+
+// ---- the players (perfect_cell's) ----
+
+struct Target {
+    int slot = -1;        // peer slot; the host's own is its LocalPeerId
+    bool local = false;
+    void* body = nullptr;
+    Pt at{};
+    float frac = 1.f;     // health / max
+    float maxHp = kAssumedMaxHp;
+};
+
+bool LocalHealth(void* me, float& hp, float& maxHp) {
+    static void* s_cls = nullptr;
+    static int32_t s_h = -1, s_m = -1;
+    void* cls = me ? R::ClassOf(me) : nullptr;
+    if (!cls) return false;
+    if (cls != s_cls) {
+        s_cls = cls;
+        s_h = R::FindPropertyOffset(cls, L"save_health");
+        s_m = R::FindPropertyOffset(cls, L"save_maxHealth");
+    }
+    if (s_h < 0 || s_m < 0) return false;
+    std::memcpy(&hp, static_cast<const uint8_t*>(me) + s_h, sizeof(hp));
+    std::memcpy(&maxHp, static_cast<const uint8_t*>(me) + s_m, sizeof(maxHp));
+    return std::isfinite(hp) && std::isfinite(maxHp) && maxHp > 0.f;
+}
+
+std::vector<Target> LivePlayers() {
+    std::vector<Target> out;
+    auto& reg = coop::players::Registry::Get();
+    if (void* me = reg.Local(); me && R::IsLive(me)) {
+        Target t;
+        t.slot = reg.LocalPeerId();
+        t.local = true;
+        t.body = me;
+        t.at = PlaceOf(me);
+        float hp = 0.f, mx = 0.f;
+        if (LocalHealth(me, hp, mx)) { t.frac = hp / mx; t.maxHp = mx; }
+        if (t.frac > 0.f) out.push_back(t);
+    }
+    for (int slot = 0; slot < coop::players::kMaxPeers; ++slot) {
+        if (reg.LifeOf(static_cast<uint8_t>(slot)) != coop::players::PuppetLife::Alive) continue;
+        coop::RemotePlayer* rp = reg.Puppet(static_cast<uint8_t>(slot));
+        void* a = rp ? rp->GetActor() : nullptr;
+        if (!a || !R::IsLive(a)) continue;
+        Target t;
+        t.slot = slot;
+        t.body = a;
+        t.at = PlaceOf(a);
+        t.frac = rp->GetHealth();
+        out.push_back(t);
+    }
+    return out;
+}
+
+void SetClip(uint8_t clip, bool restart = false);
+
+// ---- the walk (perfect_cell's) ----
+
+bool MoveToward(const Pt& to, float speed, int64_t dtMs) {
+    const float d = Dist3D(g_c.pos, to);
+    const float step = speed * static_cast<float>(dtMs) / 1000.f;
+    if (d <= std::max(step, 5.f)) {
+        g_c.pos = to;
+        return true;
+    }
+    const float k = step / d;
+    if (Dist2D(g_c.pos, to) > 5.f) g_c.yaw = YawTo(g_c.pos, to);
+    g_c.pos.x += (to.x - g_c.pos.x) * k;
+    g_c.pos.y += (to.y - g_c.pos.y) * k;
+    g_c.pos.z += (to.z - g_c.pos.z) * k;
+    return false;
+}
+
+// Follows `path` (n points) from g_r.pathIdx; true at its end.
+bool FollowPath(const Pt* path, int n, float speed, int64_t dtMs) {
+    while (g_r.pathIdx < n && MoveToward(path[g_r.pathIdx], speed, dtMs)) ++g_r.pathIdx;
+    return g_r.pathIdx >= n;
+}
+
+// Indoors (Kam 12-10 (2)): he walks on the floor at the walk clip's own speed at its 0.4 rate, his feet put on the
+// floor the trace finds under him (else where the move left them). True once at `to` in plan.
+bool WalkToward(const Pt& to, int64_t dtMs) {
+    const bool there = MoveToward(Pt{to.x, to.y, g_c.pos.z}, kWalkSpeed, dtMs);
+    float z = 0.f;
+    if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
+    else g_c.pos.z += (to.z - g_c.pos.z) * 0.1f;   // no floor hit: ease toward the path point's own height
+    return there;
+}
+
+// ---- walls (Kam 12-10 23:54Z: "He also just clipped thru all walls") ----
+// Every walking step is swept at his waist (three parallel lines, his middle and either side, WorldStatic +
+// WorldDynamic, the players' bodies and himself ignored); a blocked step slides along the wall or is not taken. The
+// way to a goal is a NavMesh path (engine_nav's FindNavPath, the director's routes' query), re-asked when the goal
+// moved, when a step was blocked, or when the path ran out short of the goal; without a path he walks straight at
+// the goal (the old route), the sweep still holding him out of the walls.
+constexpr float kSweepUpCm = 100.f;          // the sweep's height over his feet
+constexpr float kSweepRadiusCm = 35.f;       // his body's half width, and the look-ahead past the step
+constexpr float kRepathMovedCm = 150.f;      // a goal this far from the last path's end is asked again at once
+constexpr int64_t kRepathEveryMs = 1000;     // otherwise (blocked, run out, no path) at most this often
+constexpr float kPathArriveCm = 150.f;       // a path ending further than this from the goal is partial
+constexpr float kDoorDetourCm = 800.f;       // no path: a closed door this near is walked to (and bashed)
+// Review 12-10: on a NavMesh path the mesh already keeps him off the static walls (built at its agent radius), so only
+// his middle line is swept, a short look-ahead past the step -- that catches the doors and props the mesh ignores. The
+// side lines (no path) sit just inside the mesh's agent radius so a path hugging a wall is not called blocked.
+constexpr float kNavLookCm = 10.f;           // on a path: the middle line's look-ahead past the step
+constexpr float kSideFallbackCm = 20.f;      // the side lines' offset when the NavMesh's radius is unread
+constexpr float kPathPointCm = 30.f;         // a path point this near (in plan) is passed
+constexpr int64_t kStuckMs = 1500;           // blocked this long, having moved less than kStuckMovedCm: stuck
+constexpr float kStuckMovedCm = 20.f;
+constexpr int64_t kUnsweptMs = 1000;         // stuck on a path: the NavMesh's own step, unswept, this long
+struct Nav {
+    std::vector<Pt> pts;
+    int idx = 0;
+    bool ok = false, blocked = false;
+    Pt goal{};
+    int64_t at = 0, nextLog = 0;
+    int fails = 0;
+    int64_t blockedSince = 0, unsweptUntil = 0, nextStuckLog = 0;   // the stuck timer (NowMs), 0 none
+    Pt blockedFrom{};
+};
+Nav g_nav;
+
+void* WorldCtx() {
+    void* ctx = ActorLive() ? g_c.actor : coop::players::Registry::Get().Local();
+    return ctx && R::IsLive(ctx) ? ctx : nullptr;
+}
+
+// The side lines' offset: the NavMesh's agent radius - 10 cm (read once it reads), else kSideFallbackCm.
+float SweepSideCm() {
+    static float sSide = 0.f;
+    static int64_t sNextTry = 0;
+    if (sSide > 0.f) return sSide;
+    const int64_t now = NowMs();
+    if (now >= sNextTry) {
+        sNextTry = now + 5000;
+        E::NavLimits n;
+        if (E::ReadNavLimits(&n) && std::isfinite(n.radiusCm) && n.radiusCm - 10.f >= 5.f) {
+            sSide = (std::min)(n.radiusCm - 10.f, kSweepRadiusCm);
+            UE_LOGI("majin_buu: the sweep's side lines at %.0f cm (the NavMesh's agent radius %.0f - 10)", sSide,
+                    n.radiusCm);
+            return sSide;
+        }
+    }
+    return kSideFallbackCm;
+}
+
+// The step `from` -> `to` (feet) blocked by a wall at his waist? `nx`/`ny` the wall's normal in plan, `by` the
+// actor hit. A walkable face (a stair, a ramp, the ground) does not block. `middleOnly` (on a NavMesh path) sweeps his
+// middle line alone; `lookCm` the look-ahead past the step.
+bool StepBlocked(const Pt& from, const Pt& to, float* nx = nullptr, float* ny = nullptr, bool middleOnly = false,
+                 float lookCm = kSweepRadiusCm, void** by = nullptr) {
+    void* ctx = WorldCtx();
+    float dx = to.x - from.x, dy = to.y - from.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (!ctx || len < 0.01f) return false;
+    dx /= len;
+    dy /= len;
+    void* ignore[coop::players::kMaxPeers + 1];
+    int nIgnore = coop::players::Registry::Get().LiveBodies(ignore, coop::players::kMaxPeers);
+    if (ActorLive()) ignore[nIgnore++] = g_c.actor;
+    const uint8_t statDyn[] = {0, 1};
+    const float s = middleOnly ? 0.f : SweepSideCm();
+    const float side[] = {0.f, s, -s};
+    for (int i = 0; i < (middleOnly ? 1 : 3); ++i) {
+        const float o = side[i];
+        const float px = -dy * o, py = dx * o;
+        const ue_wrap::FVector a{from.x + px, from.y + py, from.z + kSweepUpCm};
+        const ue_wrap::FVector b{to.x + dx * lookCm + px, to.y + dy * lookCm + py, to.z + kSweepUpCm};
+        ue_wrap::trace::Hit h;
+        if (!ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, 2, ignore, nIgnore, &h) || !h.blocked) continue;
+        if (h.normal.Z >= kWalkableNormalZ) continue;
+        if (by) *by = h.actor;
+        if (nx && ny) {
+            const float nl = std::sqrt(h.normal.X * h.normal.X + h.normal.Y * h.normal.Y);
+            *nx = nl > 0.01f ? h.normal.X / nl : -dx;
+            *ny = nl > 0.01f ? h.normal.Y / nl : -dy;
+        }
+        return true;
+    }
+    return false;
+}
+
+// One swept walking step toward `to`: WalkToward's move, undone when the sweep finds a wall, then slid along the
+// wall if that way is clear. True once at `to` in plan. `onNav`: `to` is a NavMesh path point (the middle line
+// alone, kNavLookCm ahead). Stuck (blocked over kStuckMs, moved under kStuckMovedCm): on a path the NavMesh's own
+// step is taken unswept for kUnsweptMs; without one the step is tried turned 45 degrees either way.
+bool WalkStep(const Pt& to, int64_t dtMs, bool onNav = false) {
+    const int64_t now = NowMs();
+    if (onNav && now < g_nav.unsweptUntil) {
+        g_nav.blockedSince = 0;
+        return WalkToward(to, dtMs);
+    }
+    const Pt before = g_c.pos;
+    const bool there = WalkToward(to, dtMs);
+    const float look = onNav ? kNavLookCm : kSweepRadiusCm;
+    float nx = 0.f, ny = 0.f;
+    void* by = nullptr;
+    if (!StepBlocked(before, g_c.pos, &nx, &ny, onNav, look, &by)) {
+        g_nav.blockedSince = 0;
+        return there;
+    }
+    g_nav.blocked = true;
+    const float mx = g_c.pos.x - before.x, my = g_c.pos.y - before.y;
+    const float into = mx * nx + my * ny;
+    const Pt slid{before.x + mx - into * nx, before.y + my - into * ny, before.z};
+    g_c.pos = before;
+    if (into < 0.f && Dist2D(before, slid) > 0.5f && !StepBlocked(before, slid, nullptr, nullptr, onNav, look)) {
+        g_c.pos = slid;
+        float z = 0.f;
+        if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
+    }
+    // the stuck timer
+    if (g_nav.blockedSince == 0 || Dist2D(g_c.pos, g_nav.blockedFrom) >= kStuckMovedCm) {
+        g_nav.blockedSince = now;
+        g_nav.blockedFrom = g_c.pos;
+        return false;
+    }
+    if (now - g_nav.blockedSince <= kStuckMs) return false;
+    if (now >= g_nav.nextStuckLog) {
+        g_nav.nextStuckLog = now + 1000;
+        const std::wstring cls = by && R::IsLive(by) ? R::ClassNameOf(by) : L"?";
+        UE_LOGW("majin_buu: stuck at (%.0f,%.0f,%.0f) blocked by %ls (phase %u, %s)", g_c.pos.x, g_c.pos.y,
+                g_c.pos.z, cls.c_str(), static_cast<unsigned>(g_c.phase),
+                onNav ? "on a path: its step unswept for a second" : "no path: tries 45 degrees either way");
+    }
+    if (onNav) {
+        g_nav.unsweptUntil = now + kUnsweptMs;
+        g_nav.blockedSince = 0;
+        g_nav.blocked = false;   // keep the path he is on; it is walked unswept
+        return WalkToward(to, dtMs);
+    }
+    const Pt cur = g_c.pos;
+    constexpr float kC = 0.70710678f;
+    for (const float sgn : {1.f, -1.f}) {
+        const float rx = mx * kC - my * kC * sgn, ry = mx * kC * sgn + my * kC;
+        const Pt turned{cur.x + rx, cur.y + ry, cur.z};
+        if (Dist2D(cur, turned) > 0.5f && !StepBlocked(cur, turned)) {
+            g_c.pos = turned;
+            float z = 0.f;
+            if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
+            return false;
+        }
+    }
+    return false;
+}
+
+// No path: the nearest closed door (of the base's, listed by BashDoors) within kDoorDetourCm that is nearer the goal
+// than he is -- the navmesh may hold a closed door shut. False when none.
+bool DoorDetour(const Pt& goal, Pt& out) {
+    float bestD = kDoorDetourCm;
+    bool found = false;
+    for (const Run::DoorAt& d : g_r.doors) {
+        if (d.bashed || !R::IsLiveByIndex(d.door, d.idx)) continue;
+        bool open = true;
+        if (!ue_wrap::door::TryReadOpenIntent(d.door, open) || open) continue;
+        const float dd = Dist2D(g_c.pos, d.at);
+        if (dd < bestD && Dist2D(d.at, goal) < Dist2D(g_c.pos, goal)) {
+            bestD = dd;
+            out = d.at;
+            found = true;
+        }
+    }
+    return found;
+}
+
+// Asks the NavMesh for his way to `goal`; a start or end off the mesh is projected onto it and asked again once.
+void Repath(const Pt& goal, int64_t now) {
+    g_nav.at = now;
+    g_nav.goal = goal;
+    g_nav.blocked = false;
+    g_nav.idx = 1;   // the query's own first point is its start
+    g_nav.pts.clear();
+    std::vector<ue_wrap::FVector> pts;
+    void* ctx = WorldCtx();
+    const ue_wrap::FVector from{g_c.pos.x, g_c.pos.y, g_c.pos.z}, to{goal.x, goal.y, goal.z};
+    bool ok = ctx && E::FindNavPath(ctx, from, to, pts);
+    if (ctx && !ok) {
+        const ue_wrap::FVector ext{150.f, 150.f, 300.f};
+        ue_wrap::FVector f2 = from, t2 = to;
+        const bool pf = E::ProjectToNav(ctx, from, ext, &f2), pt = E::ProjectToNav(ctx, to, ext, &t2);
+        if (pf || pt) ok = E::FindNavPath(ctx, f2, t2, pts);
+    }
+    const char* why = !ctx ? "no world context" : !ok ? "no path" : nullptr;
+    if (ok) {
+        const ue_wrap::FVector& last = pts.back();
+        if (Dist2D(Pt{last.X, last.Y, last.Z}, goal) > kPathArriveCm) { ok = false; why = "partial"; }
+    }
+    g_nav.ok = ok;
+    if (ok)
+        for (const ue_wrap::FVector& v : pts) g_nav.pts.push_back(Pt{v.X, v.Y, v.Z});
+    g_nav.fails = ok ? 0 : g_nav.fails + 1;
+    if (now >= g_nav.nextLog) {
+        g_nav.nextLog = now + 1000;
+        if (ok)
+            UE_LOGI("majin_buu: nav path (phase %u) (%.0f,%.0f,%.0f) -> (%.0f,%.0f,%.0f): %zu points",
+                    static_cast<unsigned>(g_c.phase), from.X, from.Y, from.Z, to.X, to.Y, to.Z, g_nav.pts.size());
+        else
+            UE_LOGW("majin_buu: nav path (phase %u) (%.0f,%.0f,%.0f) -> (%.0f,%.0f,%.0f): %s (%d in a row) -- "
+                    "straight at it, swept", static_cast<unsigned>(g_c.phase), from.X, from.Y, from.Z, to.X, to.Y,
+                    to.Z, why, g_nav.fails);
+    }
+}
+
+// Walks him toward `goal` along a NavMesh path, every step swept. True once at `goal` in plan.
+bool NavWalk(const Pt& goal, int64_t dtMs) {
+    const int64_t now = NowMs();
+    const bool moved = g_nav.at == 0 || Dist2D(goal, g_nav.goal) > kRepathMovedCm;
+    const bool stale = g_nav.blocked || !g_nav.ok || g_nav.idx >= static_cast<int>(g_nav.pts.size());
+    if (moved || (stale && now - g_nav.at >= kRepathEveryMs)) Repath(goal, now);
+    if (!g_nav.ok) {
+        Pt door{};
+        if (DoorDetour(goal, door)) {   // toward the shut door; BashDoors breaks it at kDoorBashCm
+            WalkStep(door, dtMs);
+            return false;
+        }
+        return WalkStep(goal, dtMs);
+    }
+    const int n = static_cast<int>(g_nav.pts.size());
+    while (g_nav.idx < n && Dist2D(g_c.pos, g_nav.pts[g_nav.idx]) <= kPathPointCm) ++g_nav.idx;
+    if (g_nav.idx < n) {
+        if (WalkStep(g_nav.pts[g_nav.idx], dtMs, true)) ++g_nav.idx;
+        return false;
+    }
+    return WalkStep(goal, dtMs);
+}
+
+bool WalkPath(const Pt* path, int n, int64_t dtMs) {
+    if (g_r.pathIdx < n && NavWalk(path[g_r.pathIdx], dtMs)) ++g_r.pathIdx;
+    return g_r.pathIdx >= n;
+}
+
+// HOST, indoors: a closed door near him is broken open -- a swing, then the door's own hit and doorOpen, as the front
+// door's battering does. The base's doors are listed once as he comes in (they do not move). True while a bash holds
+// him (the swing playing).
+bool BashDoors(int64_t ms) {
+    if (g_r.bashAt != 0) {
+        if (ms < g_r.bashAt) return true;
+        if (g_r.bashDoor && R::IsLiveByIndex(g_r.bashDoor, g_r.bashIdx)) {
+            ue_wrap::door::CallHit(g_r.bashDoor, ActorLive() ? g_c.actor : nullptr, kDoorHitDamage);
+            const bool opened = ue_wrap::door::CallDoorOpen(g_r.bashDoor, true);
+            UE_LOGI("majin_buu: he breaks a door open (doorOpen %d)", opened ? 1 : 0);
+        }
+        g_r.bashAt = 0;
+        g_r.bashDoor = nullptr;
+        return ms < g_r.attackEnd;
+    }
+    if (ms < g_r.attackEnd || ms < g_r.nextDoorLook) return false;   // never in the middle of a swing at a player
+    g_r.nextDoorLook = ms + kDoorLookMs;
+    if (!g_r.doorsListed) {
+        g_r.doorsListed = true;
+        for (void* d : R::FindObjectsByClass(L"door_C")) {
+            if (!d || !R::IsLive(d) || R::NameStartsWith(R::NameOf(d), L"Default__")) continue;
+            const Pt at = PlaceOf(d);
+            if (!InBase(at) && !OnDoorPath(at) && Dist3D(at, kFrontDoor) > kDoorFindCm) continue;
+            g_r.doors.push_back({d, R::InternalIndexOf(d), at});
+        }
+        UE_LOGI("majin_buu: %zu doors in his way indoors", g_r.doors.size());
+    }
+    for (Run::DoorAt& d : g_r.doors) {
+        if (d.bashed || ms < d.nextSwing || !R::IsLiveByIndex(d.door, d.idx) || Dist2D(g_c.pos, d.at) > kDoorBashCm)
+            continue;
+        bool open = true;
+        if (!ue_wrap::door::TryReadOpenIntent(d.door, open) || open) continue;
+        const uint8_t clip = kShove;   // he shoves it open (Cell swings at it)
+        const int64_t len = static_cast<int64_t>(kClipDefs[clip].seconds * 1000.f);
+        // up to kDoorMaxSwings per door, kDoorReswingMs apart: a door that does not open is not swung at forever
+        if (++d.swings >= kDoorMaxSwings) d.bashed = true;
+        d.nextSwing = ms + len + kDoorReswingMs;
+        if (d.swings > 1)
+            UE_LOGI("majin_buu: a door still shut -- swing %d of %d", d.swings, kDoorMaxSwings);
+        SetClip(clip, true);
+        g_c.yaw = YawTo(g_c.pos, d.at);
+        g_r.attackEnd = ms + len;
+        g_r.bashAt = ms + len * 45 / 100;
+        g_r.bashDoor = d.door;
+        g_r.bashIdx = d.idx;
+        return true;
+    }
+    return false;
+}
+
+Pt HoverPoint() {
+    Pt best{kHoverX, kHoverY, kHoverZ};
+    float bestD = kWindowFindCm;
+    for (void* w : R::FindObjectsByClass(L"d_window_C")) {
+        if (!w || !R::IsLive(w) || !R::NameStartsWith(R::NameOf(w), L"newbaseWindow")) continue;
+        const Pt at = PlaceOf(w);
+        const float d = Dist3D(at, Pt{kWindowX, kWindowY, kWindowZ});
+        if (d < bestD) { bestD = d; best = Pt{at.x + kHoverOutCm, at.y, kHoverZ}; }
+    }
+    UE_LOGI("majin_buu: the main window %s -- he hovers at (%.0f, %.0f, %.0f)",
+            bestD < kWindowFindCm ? "found live" : "not found (the snapshot's place)", best.x, best.y, best.z);
+    return best;
+}
+Pt g_hover{kHoverX, kHoverY, kHoverZ};
+
+void* FindFrontDoor() {
+    void* best = nullptr;
+    float bestD = kDoorFindCm;
+    for (void* d : R::FindObjectsByClass(L"door_C")) {
+        if (!d || !R::IsLive(d) || R::NameStartsWith(R::NameOf(d), L"Default__")) continue;
+        const float dd = Dist3D(PlaceOf(d), kFrontDoor);
+        if (dd < bestD) { bestD = dd; best = d; }
+    }
+    return best;
+}
+
+// ---- the copy (perfect_cell's SpawnCopy, with no event state: he is a guest, not a boss) ----
+
+void SpawnCopy(const Pt& feet) {
+    if (ActorLive() || g_c.spawnTried) return;
+    const int64_t now = NowMs();
+    if (now < g_c.nextSpawnAt) return;
+    g_c.nextSpawnAt = now + 2000;
+    void* mesh = ue_wrap::asset_load::LoadObjectByPath(kMeshPath);
+    if (!mesh || R::ClassNameOf(mesh) != L"SkeletalMesh") {
+        g_c.spawnTried = true;   // a missing pak does not come back by trying again
+        UE_LOGW("majin_buu: his mesh %ls did not load (%ls) -- the buu pak is missing; the visit runs unseen",
+                kMeshPath, mesh ? R::ClassNameOf(mesh).c_str() : L"not found");
+        return;
+    }
+    g_meshPin.Pin(mesh);
+    void* cls = R::FindClass(L"SkeletalMeshActor");
+    void* actor = cls ? E::SpawnActor(cls, ue_wrap::FVector{feet.x, feet.y, feet.z}) : nullptr;
+    void* comp = actor ? SkelComp(actor) : nullptr;
+    if (!actor || !comp || !E::SetSkeletalMesh(comp, mesh)) {
+        UE_LOGW("majin_buu: his copy was not made (class %p actor %p component %p)", cls, actor, comp);
+        if (actor) E::DestroyActor(actor);
+        return;
+    }
+    g_c.actor = actor;
+    g_c.actorIdx = R::InternalIndexOf(actor);
+    g_c.comp = comp;
+    E::SetActorEnableCollision(actor, false);
+    E::SetActorScale3D(actor, ue_wrap::FVector{1.f, 1.f, 1.f});
+    ue_wrap::FVector o{}, ext{};
+    float boundsScale = 0.f;
+    if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) boundsScale = kHeightCm / (2.f * ext.Z);
+    g_c.feetOffset = 0.f;
+    const Pt at = PlaceOf(actor);
+    if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) g_c.feetOffset = at.z - (o.Z - ext.Z);
+    LoadAnims();
+    g_c.shownClip = 0xFF;
+    PlaceActor(feet, g_c.yaw);
+    UE_LOGI("majin_buu: his copy stands (%p), bounds %.0f cm (a bounds-forced scale would be %.2f; kept 1.0), feet %.0f "
+            "cm under its origin", actor, 2.f * ext.Z, boundsScale, g_c.feetOffset);
+}
+
+void BeginLocal(const Pt& feet, uint32_t eventMs) {
+    if (g_c.active) return;
+    g_c = Copy{};
+    g_c.active = true;
+    g_c.startAt = NowMs() - static_cast<int64_t>(eventMs);
+    g_c.pos = g_c.target = feet;
+    SpawnCopy(feet);
+    UE_LOGI("majin_buu: the visit began here at %u ms of its clock", eventMs);
+}
+
+void EndLocal(const char* why) {
+    if (!g_c.active) return;
+    if (g_c.placedVoice) HV::ChatStopAt();
+    if (ActorLive()) E::DestroyActor(g_c.actor);
+    UE_LOGI("majin_buu: the visit ended here (%s)", why);
+    g_c = Copy{};
+}
+
+// ---- a line (both roles) ----
+
+// The body of peer slot `slot` (its capsule's centre), the local player's included. False when none stands.
+bool BodyAt(int slot, Pt& out) {
+    auto& reg = coop::players::Registry::Get();
+    if (slot == reg.LocalPeerId()) {
+        void* me = reg.Local();
+        if (!me || !R::IsLive(me)) return false;
+        out = PlaceOf(me);
+        return true;
+    }
+    if (slot < 0 || slot >= coop::players::kMaxPeers) return false;
+    coop::RemotePlayer* rp = reg.Puppet(static_cast<uint8_t>(slot));
+    void* a = rp ? rp->GetActor() : nullptr;
+    if (!a || !R::IsLive(a)) return false;
+    out = PlaceOf(a);
+    return true;
+}
+
+// Plays line `order` of `scene` here: the chatter.tsv row's clip when this peer has it (a BUU line at his copy, a
+// player's -- GOKU, KAI, JACK, MIKU, LINK -- at `speaker`'s body; `aside` a BUU_REACT aside at kAsideGain alongside
+// his line), and the subtitle within 30 m of whoever says it. Returns the line's length in ms (the row's, else the
+// clip's, else a reading time from the text); 0 when the line has neither text nor clip here.
+int PlayLine(uint8_t scene, int order, uint8_t speaker, bool aside) {
+    if (scene > N::kBuuSceneLast) return 0;
+    const ScriptLine* sl = ScriptOf(scene, order);
+    coop::hero_chatter::EventLine row;
+    const bool haveRow = FindRow(scene, order, row);
+    const bool visitor = speaker == N::kStorySpeakerVisitor;
+    const std::string role = visitor ? std::string("BUU") : RoleOf(scene, order);
+    const std::string who = SpeakerName(!visitor && role == "BUU" ? std::string("GOKU") : role);
+    const std::string text = haveRow && !row.text.empty() ? row.text : (sl ? sl->text : "");
+    if (text.empty() && !(haveRow && row.hasClip)) return 0;
+    int ms = haveRow && row.durMs > 0 ? row.durMs : 0;
+    bool played = false;
+    auto& reg = coop::players::Registry::Get();
+    const bool localSpeaker = !visitor && speaker == reg.LocalPeerId();
+    Pt at{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet};
+    if (!visitor && !BodyAt(speaker, at)) at = Pt{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet};
+    if (haveRow && row.hasClip) {
+        const int clipMs = HV::ChatLoad(row.file, row.path);
+        if (clipMs > 0) {
+            if (ms <= 0) ms = clipMs;
+            if (visitor) played = HV::ChatPlayAt(row.file, at.x, at.y, at.z);
+            else if (aside) played = HV::ChatPlayAside(row.file, speaker, localSpeaker, kAsideGain);
+            else played = HV::ChatPlay(row.file, speaker, localSpeaker, true);   // a story line
+            if (visitor) g_c.placedVoice = played;
+        }
+    }
+    if (ms <= 0) ms = std::clamp(static_cast<int>(text.size()) * 60 + 800, 1800, 9000);
+    bool near = localSpeaker && !text.empty();
+    if (!near && !text.empty()) {
+        void* me = reg.Local();
+        near = me && R::IsLive(me) && Dist3D(PlaceOf(me), at) <= kHearCm;
+    }
+    if (near) coop::chat_feed::Push(who + ": " + text, coop::chat_feed::Keep::Transient);
+    UE_LOGI("majin_buu: %s line %d by %s (speaker %u)%s%s%s, %d ms", kSceneIds[scene], order, role.c_str(),
+            static_cast<unsigned>(speaker), aside ? " [aside]" : "", played ? " (voiced)" : " (subtitle only)",
+            near ? "" : ", too far to subtitle", ms);
+    return ms;
+}
+
+// The copy follows its pose (a client eases toward the host's) and plays the clip the pose names.
+void TickCopy(int64_t dtMs, bool host) {
+    if (!g_c.active) return;
+    if (!ActorLive() && g_c.actor) {   // gone under us (a level change)
+        UE_LOGW("majin_buu: his copy is gone from the world -- made again once a player stands in one");
+        g_c.actor = nullptr;
+        g_c.comp = nullptr;
+        g_c.spawnTried = false;
+        g_c.nextSpawnAt = 0;
+    }
+    if (!host) {
+        const float d = Dist3D(g_c.pos, g_c.target);
+        const float k = d > 1500.f ? 1.f : std::min(1.f, static_cast<float>(dtMs) / 1000.f * 10.f);
+        g_c.pos.x += (g_c.target.x - g_c.pos.x) * k;
+        g_c.pos.y += (g_c.target.y - g_c.pos.y) * k;
+        g_c.pos.z += (g_c.target.z - g_c.pos.z) * k;
+        const float dy = std::fmod(g_c.targetYaw - g_c.yaw + 540.f, 360.f) - 180.f;
+        g_c.yaw += dy * k;
+    }
+    PlaceActor(g_c.pos, g_c.yaw);
+    if (g_c.clip != g_c.shownClip || g_c.clipSeq != g_c.shownSeq) {
+        if (PlayClip(g_c.clip) || !ActorLive()) {
+            g_c.shownClip = g_c.clip;
+            g_c.shownSeq = g_c.clipSeq;
+        }
+    }
+    if (g_c.placedVoice) HV::ChatMoveAt(g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet);
+}
+
+// ---- the wire ----
+
+N::StoryEventPayload PoseNow(uint8_t op) {
+    N::StoryEventPayload p{};
+    p.event = N::kStoryEventBuu;
+    p.op = op;
+    p.phase = g_c.phase;
+    p.clip = g_c.clip;
+    p.clipSeq = g_c.clipSeq;
+    p.eventMs = static_cast<uint32_t>(std::max<int64_t>(0, EventMs()));
+    p.x = g_c.pos.x;
+    p.y = g_c.pos.y;
+    p.z = g_c.pos.z;
+    p.yaw = g_c.yaw;
+    return p;
+}
+
+void Send(const N::StoryEventPayload& p, int onlySlot = -1) {
+    auto* s = Sess();
+    if (!s || !s->connected()) return;
+    if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::StoryEvent, &p, sizeof(p));
+    else s->SendReliable(N::ReliableKind::StoryEvent, &p, sizeof(p));
+}
+
+void SetClip(uint8_t clip, bool restart) {
+    if (clip == g_c.clip && !restart) return;
+    g_c.clip = clip;
+    ++g_c.clipSeq;
+    g_c.lastPoseAt = 0;   // sent at once
+}
+
+void SetPhase(uint8_t ph) {
+    g_c.phase = ph;
+    g_r.phaseAt = EventMs();
+    g_r.pathIdx = 0;
+    g_c.lastPoseAt = 0;
+    UE_LOGI("majin_buu: phase %u at %lld ms", static_cast<unsigned>(ph), static_cast<long long>(g_r.phaseAt));
+}
+
+// HOST: a line here and on every peer; its length in ms.
+int HostLine(const Step& st, bool aside = false) {
+    const int ms = PlayLine(st.scene, st.order, st.speaker, aside);
+    N::StoryEventPayload p = PoseNow(aside ? N::kStoryOpAside : N::kStoryOpLine);
+    p.scene = st.scene;
+    p.order = st.order;
+    p.speaker = st.speaker;
+    Send(p);
+    return ms;
+}
+
+// HOST: the queue's next line once the last one is over. True while a line plays or waits.
+bool TickLines(int64_t ms) {
+    if (ms < g_r.lineFreeAt) return true;
+    if (g_r.queue.empty()) return false;
+    const Step st = g_r.queue.front();
+    g_r.queue.erase(g_r.queue.begin());
+    const int len = HostLine(st);
+    g_r.lineFreeAt = ms + len + kLineGapMs;
+    return true;
+}
+bool LineFree(int64_t ms) { return ms >= g_r.lineFreeAt && g_r.queue.empty(); }
+
+void TickAsides(int64_t ms) {
+    for (size_t i = 0; i < g_r.asides.size();) {
+        if (ms >= g_r.asides[i].at) {
+            HostLine(g_r.asides[i].st, true);
+            g_r.asides.erase(g_r.asides.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
+// HOST: one line of `scene` (lines `n` of it), never the last one twice, queued.
+void QueueRandom(uint8_t scene, int& last) {
+    const int n = SceneLines(scene);
+    if (n <= 0) return;
+    int pick = static_cast<int>(g_rng() % static_cast<unsigned>(n)) + 1;
+    if (n > 1 && pick == last) pick = pick % n + 1;
+    last = pick;
+    g_r.queue.push_back(Step{scene, static_cast<uint8_t>(pick), N::kStorySpeakerVisitor});
+}
+
+// ---- the host's view of the players: the skin of a slot ----
+const std::string& SkinOf(int slot, bool local) {
+    return local ? coop::local_body::LocalSkinName() : coop::player_handshake::SkinForSlot(slot);
+}
+
+// HOST, at the window: BUU_ARRIVE 1..n queued; the Goku nearest to him (if any) gets BUU_GOKU after it; every other
+// hero in the session an aside (BUU_REACT, one of their own lines at random) at a random moment of the speech.
+void QueueArrival(int64_t ms) {
+    const int nArrive = SceneLines(N::kBuuSceneArrive);
+    int64_t total = 0;
+    for (int i = 1; i <= nArrive; ++i) {
+        g_r.queue.push_back(Step{N::kBuuSceneArrive, static_cast<uint8_t>(i), N::kStorySpeakerVisitor});
+        coop::hero_chatter::EventLine row;
+        const ScriptLine* sl = ScriptOf(N::kBuuSceneArrive, i);
+        int len = FindRow(N::kBuuSceneArrive, i, row) && row.durMs > 0 ? row.durMs : 0;
+        if (len <= 0 && sl) len = std::clamp(static_cast<int>(std::strlen(sl->text)) * 60 + 800, 1800, 9000);
+        total += len + kLineGapMs;
+    }
+    g_r.speechEndAt = ms + total;
+    // who is here
+    struct Hero { int slot; std::string role; Pt at; };
+    std::vector<Hero> heroes;
+    for (const Target& t : LivePlayers()) {
+        const std::string role = RoleOfSkin(SkinOf(t.slot, t.local));
+        if (!role.empty()) heroes.push_back(Hero{t.slot, role, t.at});
+    }
+    float best = 1e30f;
+    for (const Hero& h : heroes)
+        if (h.role == "GOKU" && Dist3D(h.at, g_c.pos) < best) { best = Dist3D(h.at, g_c.pos); g_r.gokuSlot = h.slot; }
+    // the asides' moments: spread over the speech, at least kAsideApartMs apart, in a random order of the heroes
+    std::shuffle(heroes.begin(), heroes.end(), g_rng);
+    const int64_t from = ms + kAsideFirstMs;
+    const int64_t to = std::max(from, g_r.speechEndAt - kAsideTailMs);
+    int64_t next = from;
+    const int nReact = SceneLines(N::kBuuSceneReact);
+    for (const Hero& h : heroes) {
+        if (h.slot == g_r.gokuSlot) continue;   // Kam: that Goku never reacts; his BUU_GOKU follows the speech
+        std::vector<int> mine;
+        for (int o = 1; o <= nReact; ++o)
+            if (RoleOf(N::kBuuSceneReact, o) == h.role) mine.push_back(o);
+        if (mine.empty()) continue;
+        const int order = mine[g_rng() % mine.size()];
+        const int64_t span = std::max<int64_t>(0, to - next);
+        const int64_t at = next + (span > 0 ? static_cast<int64_t>(g_rng() % static_cast<unsigned>(std::min<int64_t>(span, 6000) + 1)) : 0);
+        g_r.asides.push_back(Aside{std::min(at, to), Step{N::kBuuSceneReact, static_cast<uint8_t>(order),
+                                                         static_cast<uint8_t>(h.slot)}});
+        next = std::min(at, to) + kAsideApartMs;
+        UE_LOGI("majin_buu: slot %d (%s) mutters BUU_REACT %d at +%lld ms", h.slot, h.role.c_str(), order,
+                static_cast<long long>(std::min(at, to) - ms));
+    }
+    UE_LOGI("majin_buu: the window speech (%d lines, ~%lld ms)%s", nArrive, static_cast<long long>(total),
+            g_r.gokuSlot >= 0 ? ", then BUU_GOKU with the nearest Goku" : ", no Goku here");
+}
+
+// HOST, a repeat visit with no speech: only pick the nearest Goku for a BUU_GOKU he has not had yet.
+void QueueArrivalGokuOnly(int64_t ms) {
+    g_r.speechEndAt = ms;
+    float best = 1e30f;
+    for (const Target& t : LivePlayers())
+        if (RoleOfSkin(SkinOf(t.slot, t.local)) == "GOKU" && Dist3D(t.at, g_c.pos) < best) {
+            best = Dist3D(t.at, g_c.pos);
+            g_r.gokuSlot = t.slot;
+        }
+}
+
+// HOST: BUU_GOKU 1..n, each line by its role: BUU at his copy, GOKU and KAI at that Goku's body.
+void QueueGoku() {
+    const int n = SceneLines(N::kBuuSceneGoku);
+    for (int i = 1; i <= n; ++i) {
+        const std::string role = RoleOf(N::kBuuSceneGoku, i);
+        const uint8_t sp = role == "BUU" ? N::kStorySpeakerVisitor : static_cast<uint8_t>(g_r.gokuSlot);
+        g_r.queue.push_back(Step{N::kBuuSceneGoku, static_cast<uint8_t>(i), sp});
+    }
+}
+
+// ---- the food (HOST) ----
+
+std::vector<void*> g_foodClasses;
+uint64_t g_foodClassVersion = ~uint64_t{0};
+
+// prop_food_sync's walk: every live food of this world.
+void CollectFood(std::vector<void*>& out) {
+    struct Walk { void* world; std::vector<void*>* out; } walk{ue_wrap::world_identity::CurrentWorld(), &out};
+    if (!walk.world) return;
+    const uint64_t version = ue_wrap::object_index::ClassSetVersion();
+    if (version != g_foodClassVersion) {
+        g_foodClassVersion = version;
+        g_foodClasses.clear();
+        ue_wrap::object_index::ForEachClass(
+            [](void*, void* cls, void*) {
+                if (F::IsFoodClass(cls)) g_foodClasses.push_back(cls);
+            },
+            nullptr);
+    }
+    for (void* cls : g_foodClasses)
+        ue_wrap::object_index::ForEachInstance(
+            cls,
+            [](void* ctx, void* obj, int32_t) {
+                auto* w = static_cast<Walk*>(ctx);
+                if (ue_wrap::world_identity::WorldOf(obj) == w->world) w->out->push_back(obj);
+            },
+            &walk);
+}
+
+// A food he may eat: live, not a class default, not a hand's own copy, on the base's ground floor.
+bool Edible(void* f) {
+    if (!f || !R::IsLive(f) || R::NameStartsWith(R::NameOf(f), L"Default__")) return false;
+    if (coop::hand_item::IsHandAxisActor(f)) return false;
+    for (const auto& s : g_r.skipped)
+        if (s.first == f && R::IsLiveByIndex(f, s.second)) return false;
+    const Pt p = PlaceOf(f);
+    if (!std::isfinite(p.z) || p.z < kFoodZMin || p.z > kFoodZMax) return false;
+    for (const Box& b : kBaseBoxes)
+        if (p.x >= b.x0 - 60.f && p.x <= b.x1 + 60.f && p.y >= b.y0 - 60.f && p.y <= b.y1 + 60.f) return true;
+    return false;
+}
+
+int CountFoodInBase() {
+    std::vector<void*> all;
+    CollectFood(all);
+    int n = 0;
+    for (void* f : all)
+        if (Edible(f)) ++n;
+    return n;
+}
+
+// The nearest food he may eat (in plan); false when none is left.
+bool NearestFood(void*& out) {
+    std::vector<void*> all;
+    CollectFood(all);
+    float best = 1e30f;
+    out = nullptr;
+    for (void* f : all) {
+        if (!Edible(f)) continue;
+        const float d = Dist2D(g_c.pos, PlaceOf(f));
+        if (d < best) { best = d; out = f; }
+    }
+    return out != nullptr;
+}
+
+// The food in his hand goes: every hand on it lets go, then the host's own destroy (prop sync tells every peer).
+void EatFood(void* f) {
+    if (!f || !R::IsLiveByIndex(f, g_r.foodIdx)) return;
+    const std::wstring cls = R::ClassNameOf(f);
+    coop::remote_prop::ReleaseAnyHandOn(f);
+    const bool gone = E::DestroyActor(f);
+    ++g_r.eaten;
+    UE_LOGI("majin_buu: he eats %ls (%d so far) -- %s", cls.c_str(), g_r.eaten, gone ? "gone" : "the destroy was REFUSED");
+}
+
+// ---- the shove (HOST; vegeta_drop's knock-back: a punch with no damage, on the player's own machine) ----
+
+void Shove(const Target& t) {
+    float dx = t.at.x - g_c.pos.x, dy = t.at.y - g_c.pos.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len > 1.f) { dx /= len; dy /= len; } else { dx = 1.f; dy = 0.f; }
+    const ue_wrap::FVector body{dx * kShoveCmS, dy * kShoveCmS, 300.f};
+    const ue_wrap::FVector bone{dx * kShoveCmS * 1.5f, dy * kShoveCmS * 1.5f, 400.f};
+    const ue_wrap::FVector hitAt{t.at.x, t.at.y, t.at.z};
+    bool ok = false;
+    if (t.local) {
+        ok = E::InvokePunch(t.body, body, bone, L"chest", 0.f, hitAt);
+    } else {
+        N::PlayerHitPayload p{};
+        p.verb = N::kPlayerHitVerbPunch;
+        p.bone = coop::player_hit::BoneIndex(L"chest");
+        p.cue = N::kPlayerHitCueCell;   // the known cue of a mod visitor's punch (no damage, so nothing to scale)
+        p.damage = 0.f;
+        p.v0[0] = body.X; p.v0[1] = body.Y; p.v0[2] = body.Z;
+        p.v1[0] = bone.X; p.v1[1] = bone.Y; p.v1[2] = bone.Z;
+        p.v2[0] = hitAt.X; p.v2[1] = hitAt.Y; p.v2[2] = hitAt.Z;
+        ok = coop::player_hit::Deliver(static_cast<uint8_t>(t.slot), p);
+    }
+    UE_LOGI("majin_buu: he shoves slot %d out of his way (no damage) -- %s", t.slot, ok ? "landed" : "NOT delivered");
+}
+
+// HOST, while he walks indoors: a player in his way is shoved aside. True while the shove holds him.
+bool PushTick(int64_t ms) {
+    if (ms < g_r.pushHoldUntil) return true;
+    if (ms < g_r.nextPushLook) return false;
+    g_r.nextPushLook = ms + kPushLookMs;
+    const int64_t now = NowMs();
+    for (const Target& t : LivePlayers()) {
+        const Pt feet{t.at.x, t.at.y, t.at.z - 90.f};
+        if (Dist2D(g_c.pos, feet) > kPushCm || std::fabs(feet.z - g_c.pos.z) > kPushDzCm) continue;
+        if (t.slot < 0 || t.slot >= coop::players::kMaxPeers) continue;
+        if (g_r.lastPushAt[t.slot] != 0 && now - g_r.lastPushAt[t.slot] < kPushSlotGapMs) continue;
+        g_r.lastPushAt[t.slot] = now;
+        g_c.yaw = YawTo(g_c.pos, feet);
+        SetClip(kShove, true);
+        g_r.pushHoldUntil = ms + kPushHoldMs;
+        Shove(t);
+        if (LineFree(ms) && ms >= g_r.nextPushLineAt) {
+            g_r.nextPushLineAt = ms + kPushLineGapMs;
+            QueueRandom(N::kBuuScenePush, g_r.lastPushLine);
+        }
+        return true;
+    }
+    return false;
+}
+
+// ---- the host's run ----
+
+void StartLeave(const char* why) {
+    if (g_c.phase == kPhLeave || g_c.phase == kPhFlyUp || g_c.phase == kPhEnded) return;
+    const bool inside = InBase(g_c.pos) || g_c.phase >= kPhEnter;
+    SetPhase(kPhLeave);
+    g_r.queue.clear();
+    g_r.asides.clear();
+    const int n = SceneLines(N::kBuuSceneLeave);
+    for (int i = 1; i <= n; ++i)
+        g_r.queue.push_back(Step{N::kBuuSceneLeave, static_cast<uint8_t>(i), N::kStorySpeakerVisitor});
+    SetClip(kTaunt, true);
+    // Out through the door from inside (perfect_cell's StartLeave), from outside straight off.
+    int bestI = static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0])) - 1;
+    if (inside && InBase(g_c.pos)) {
+        bestI = g_c.pos.y < 1300.f && g_c.pos.x <= 100.f ? 1 : 0;
+    } else if (inside) {
+        float bestD = 1e30f;
+        for (int i = 1; i < static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0])); ++i) {
+            const float d = Dist3D(g_c.pos, kPathOut[i]);
+            if (d < bestD) { bestD = d; bestI = i; }
+        }
+    }
+    g_r.pathIdx = bestI;
+    g_r.leaveQueued = !inside;   // outside (at the window): he lifts off from where he is
+    UE_LOGI("majin_buu: he leaves (%s) -- %d eaten", why, g_r.eaten);
+}
+
+void HostRun(int64_t dtMs) {
+    const int64_t ms = EventMs();
+    const int64_t inPhase = ms - g_r.phaseAt;
+    TickLines(ms);
+    TickAsides(ms);
+    if (ms >= kVisitCapMs && g_c.phase < kPhFlyUp) {
+        SetPhase(kPhFlyUp);
+        g_r.flyStart = g_c.pos;
+        SetClip(kFloatUp, true);
+    }
+    // Cell wins (as he does over Vegeta): Buu leaves when Perfect Cell comes.
+    if (g_c.phase >= kPhDescend && g_c.phase < kPhLeave && coop::perfect_cell::Active()) StartLeave("Perfect Cell came");
+    switch (g_c.phase) {
+    case kPhDescend: {
+        const float t = std::min(1.f, static_cast<float>(inPhase) / static_cast<float>(kDescendMs));
+        const float s = t * t * (3.f - 2.f * t);
+        const float feetZ = g_hover.z - kChestAboveFeet;
+        g_c.pos = {g_hover.x, g_hover.y, kDescendFromZ + (feetZ - kDescendFromZ) * s};
+        g_c.yaw = kHoverYaw;
+        SetClip(t < 0.8f ? kFloatDown : kFloat);
+        if (t >= 1.f) SetPhase(kPhStare);
+        break;
+    }
+    case kPhStare: {
+        g_c.yaw = kHoverYaw;
+        if (!g_r.speechQueued) {
+            if (inPhase < kSpeechDelayMs) break;
+            g_r.speechQueued = true;
+            // Kam 12-11: the window speech (with its asides) and the Goku talk only on his first visit in a save.
+            if (!coop::story_once::Done("buu_arrive")) {
+                coop::story_once::Mark("buu_arrive");
+                QueueArrival(ms);
+                if (g_r.gokuSlot >= 0 && coop::story_once::Done("buu_goku")) g_r.gokuSlot = -1;
+            } else {
+                UE_LOGI("majin_buu: a repeat visit -- no window speech this time");
+                if (!coop::story_once::Done("buu_goku")) QueueArrivalGokuOnly(ms);
+            }
+            break;
+        }
+        // BUU_GOKU once the speech (and every aside of it) is over: one line at a time, never over the speech.
+        if (g_r.gokuSlot >= 0 && !g_r.gokuQueued) {
+            if (!LineFree(ms) || !g_r.asides.empty() || ms < g_r.lineFreeAt + kGokuGapMs - kLineGapMs) break;
+            g_r.gokuQueued = true;
+            coop::story_once::Mark("buu_goku");
+            QueueGoku();
+            break;
+        }
+        if (!LineFree(ms) || !g_r.asides.empty()) {
+            SetClip(kFloat);
+            break;
+        }
+        if (!g_r.laughed) {
+            g_r.laughed = true;
+            SetClip(kPowerUpLoop, true);   // still airborne (the grounded Taunt would stand on nothing): a happy wiggle
+            g_r.laughEnd = ms + kLaughMs;
+            break;
+        }
+        if (ms >= g_r.laughEnd) SetPhase(kPhApproach);
+        break;
+    }
+    case kPhApproach: {
+        // perfect_cell's landing (FloatDown onto the ground a trace finds), then the walk round to the front door.
+        if (!g_r.landed) {
+            if (!g_r.landStarted) {
+                g_r.landStarted = true;
+                g_r.landFromZ = g_c.pos.z;
+                float z = 0.f;
+                g_r.landToZ = FloorZ(g_c.pos, z, kLandTraceDownCm) ? z : kPathToDoor[0].z;
+            }
+            const float landMs = kClipDefs[kFloatDown].seconds * 1000.f;
+            const float t = std::min(1.f, static_cast<float>(inPhase) / landMs);
+            const float s = t * t * (3.f - 2.f * t);
+            g_c.pos.z = g_r.landFromZ + (g_r.landToZ - g_r.landFromZ) * s;
+            SetClip(t < 1.f ? kFloatDown : kStand);
+            if (t >= 1.f) {
+                g_r.landed = true;
+                g_r.pathIdx = 0;
+            }
+            break;
+        }
+        if (PushTick(ms)) break;
+        SetClip(kWalk);
+        if (WalkPath(kPathToDoor, static_cast<int>(sizeof(kPathToDoor) / sizeof(kPathToDoor[0])), dtMs)) {
+            g_r.door = FindFrontDoor();
+            g_r.doorIdx = g_r.door ? R::InternalIndexOf(g_r.door) : -1;
+            bool open = false;
+            const bool known = g_r.door && ue_wrap::door::TryReadOpen(g_r.door, open);
+            SetPhase(known && open ? kPhEnter : kPhBatter);
+            g_r.doorHits = 0;
+            g_r.nextDoorHit = ms + 300;
+        }
+        break;
+    }
+    case kPhBatter: {
+        // He pushes the front door open: a shove at it (the door's own hit), then doorOpen.
+        g_c.yaw = YawTo(g_c.pos, kFrontDoor);
+        if (ms < g_r.nextDoorHit) break;
+        g_r.nextDoorHit = ms + kDoorHitEveryMs;
+        if (g_r.doorHits < kDoorHits) {
+            SetClip(kShove, true);
+            if (g_r.door && R::IsLiveByIndex(g_r.door, g_r.doorIdx))
+                ue_wrap::door::CallHit(g_r.door, ActorLive() ? g_c.actor : nullptr, kDoorHitDamage);
+            ++g_r.doorHits;
+        } else {
+            if (g_r.door && R::IsLiveByIndex(g_r.door, g_r.doorIdx)) {
+                const bool opened = ue_wrap::door::CallDoorOpen(g_r.door, true);
+                UE_LOGI("majin_buu: he pushes the front door open (doorOpen %d)", opened ? 1 : 0);
+            }
+            SetPhase(kPhEnter);
+        }
+        break;
+    }
+    case kPhEnter: {
+        if (BashDoors(ms) || ms < g_r.attackEnd) break;
+        if (PushTick(ms)) break;
+        SetClip(kWalk);
+        if (WalkPath(kPathInside, static_cast<int>(sizeof(kPathInside) / sizeof(kPathInside[0])), dtMs)) {
+            SetPhase(kPhEat);
+            g_r.eatStart = ms;
+            g_r.nextScan = 0;
+        }
+        break;
+    }
+    case kPhEat: {
+        // a bite in progress: the food goes part-way through PickUp, then the chew
+        if (g_r.grabAt != 0) {
+            if (ms < g_r.grabAt) break;
+            g_r.grabAt = 0;
+            EatFood(g_r.food);
+            g_r.food = nullptr;
+            SetClip(kChew, true);
+            g_r.chewEnd = ms + kChewMs;
+            if (LineFree(ms) && ms >= g_r.nextEatLineAt && static_cast<int>(g_rng() % 100) < kEatLinePct) {
+                g_r.nextEatLineAt = ms + kEatLineGapMs;
+                QueueRandom(N::kBuuSceneEat, g_r.lastEatLine);
+            }
+            break;
+        }
+        if (ms < g_r.chewEnd) break;
+        if (ms - g_r.eatStart >= kEatCapMs) { StartLeave("his time inside is up"); break; }
+        if (BashDoors(ms) || ms < g_r.attackEnd) break;
+        if (PushTick(ms)) break;
+        // the food he goes for: still there and edible, else the nearest one now
+        if (g_r.food && (!R::IsLiveByIndex(g_r.food, g_r.foodIdx) || !Edible(g_r.food))) g_r.food = nullptr;
+        if (!g_r.food || ms >= g_r.nextScan) {
+            g_r.nextScan = ms + kRescanMs;
+            void* f = nullptr;
+            if (!NearestFood(f)) {
+                if (LineFree(ms)) StartLeave(g_r.eaten > 0 ? "no food left" : "no food here");
+                else SetClip(kStand);
+                break;
+            }
+            if (f != g_r.food) {
+                g_r.food = f;
+                g_r.foodIdx = R::InternalIndexOf(f);
+                g_r.foodSince = ms;
+            }
+        }
+        const Pt at = PlaceOf(g_r.food);
+        if (ms - g_r.foodSince > kFoodGiveUpMs) {
+            UE_LOGI("majin_buu: a food at (%.0f, %.0f, %.0f) is out of his reach -- left alone", at.x, at.y, at.z);
+            g_r.skipped.push_back({g_r.food, g_r.foodIdx});
+            g_r.food = nullptr;
+            break;
+        }
+        const float dz = at.z - g_c.pos.z;
+        if (Dist2D(g_c.pos, at) <= kEatReachCm && dz <= kEatReachUpCm && dz >= -kEatReachDownCm) {
+            g_c.yaw = YawTo(g_c.pos, at);
+            SetClip(kPickUp, true);
+            g_r.grabAt = ms + static_cast<int64_t>(kClipDefs[kPickUp].seconds * 1000.f) * kGrabAtPct / 100;
+            break;
+        }
+        SetClip(kWalk);
+        NavWalk(ClampToBase(Pt{at.x, at.y, g_c.pos.z}), dtMs);
+        g_c.pos = ClampToBase(g_c.pos);
+        break;
+    }
+    case kPhLeave: {
+        if (inPhase < kLaughMs) break;
+        if (!g_r.leaveQueued && g_r.pathIdx < 3) {   // on foot while inside: the lobby, the door, the porch
+            if (BashDoors(ms) || ms < g_r.attackEnd) break;
+            if (PushTick(ms)) break;
+            SetClip(kWalk);
+            if (NavWalk(kPathOut[g_r.pathIdx], dtMs)) ++g_r.pathIdx;
+            break;
+        }
+        if (!g_r.leaveQueued) {
+            SetClip(kFloatF);
+            if (!FollowPath(kPathOut, static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0])), kFlySpeed, dtMs)) break;
+        }
+        if (!LineFree(ms)) { SetClip(g_r.leaveQueued ? kFloat : kStand); break; }   // BUU_LEAVE said before he lifts
+        SetPhase(kPhFlyUp);
+        g_r.flyStart = g_c.pos;
+        SetClip(kFloatUp, true);
+        break;
+    }
+    case kPhFlyUp: {
+        const float t = std::min(1.f, static_cast<float>(inPhase) / static_cast<float>(kFlyUpMs));
+        g_c.pos.z = g_r.flyStart.z + (kFlyAwayZ - g_r.flyStart.z) * t * t;
+        if (inPhase > 1300) SetClip(kFloat);
+        if (t >= 1.f) {
+            SetPhase(kPhEnded);
+            Send(PoseNow(N::kStoryOpEnd));
+            EndLocal("he flew off");
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+// HOST: the visit begins here and on every peer.
+void HostStart(const char* why) {
+    if (g_c.active) return;
+    g_hover = HoverPoint();
+    const Pt top{g_hover.x, g_hover.y, kDescendFromZ};
+    BeginLocal(top, 0);
+    g_r = Run{};
+    g_nav = Nav{};
+    g_c.yaw = kHoverYaw;
+    SetPhase(kPhDescend);
+    SetClip(kFloatDown, true);
+    Send(PoseNow(N::kStoryOpStart));
+    UE_LOGI("majin_buu: Majin Buu's visit begins (%s), %d food in the base", why, CountFoodInBase());
+}
+
+// ---- the trigger (host) ----
+
+int ReadDay(int* hourOut) {
+    int32_t h = 0, m = 0, d = 0;
+    if (ue_wrap::daynightcycle::ReadTimeZ(h, m, d) || ue_wrap::daynightcycle::ReadSavedTime(h, m, d)) {
+        if (hourOut) *hourOut = h;
+        return d;
+    }
+    return -1;
+}
+
+// His last visit's day, per save: <mod data dir>/majin_buu_days.txt, one "<save slot, UTF-8>\t<day>" line a save
+// (perfect_cell's file shape). A New Game with no slot yet is kept in memory only.
+std::wstring DaysFile() {
+    const std::wstring dir = ue_wrap::paths::ModDataDir();
+    return dir.empty() ? std::wstring() : dir + L"\\majin_buu_days.txt";
+}
+
+std::vector<std::string> ReadDayLines() {
+    std::vector<std::string> lines;
+    const std::wstring path = DaysFile();
+    if (path.empty()) return lines;
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::string line;
+    while (in && std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) lines.push_back(line);
+    }
+    return lines;
+}
+
+int LoadLastDay() {
+    const std::wstring& slot = coop::save_transfer::HostSlot();
+    if (slot.empty()) return -1000;
+    const std::string key = coop::text::ToUtf8(slot) + "\t";
+    for (const std::string& l : ReadDayLines())
+        if (l.compare(0, key.size(), key) == 0) return std::atoi(l.c_str() + key.size());
+    return -1000;
+}
+
+void StoreLastDay(int day) {
+    const std::wstring& slot = coop::save_transfer::HostSlot();
+    const std::wstring path = DaysFile();
+    if (slot.empty() || path.empty()) return;
+    const std::string key = coop::text::ToUtf8(slot) + "\t";
+    std::string bytes;
+    for (const std::string& l : ReadDayLines())
+        if (l.compare(0, key.size(), key) != 0) bytes += l + "\n";
+    bytes += key + std::to_string(day) + "\n";
+    const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
+                                                                 coop::atomic_file::Mode::Replace,
+                                                                 coop::atomic_file::Sync::ToDisk);
+    if (!r.ok()) UE_LOGW("majin_buu: his visit's day was not kept on disk (%s)", coop::atomic_file::Describe(r).c_str());
+}
+
+// Both roles, every tick: a new world forgets the last one's day and roll and reads this one's, and arms the test.
+void TrackWorld(int64_t now) {
+    if (!coop::players::Registry::Get().Local()) {
+        if (g_noLocalSince == 0) g_noLocalSince = now;
+        if (now - g_noLocalSince > 5000) g_worldIn = false;
+        return;
+    }
+    g_noLocalSince = 0;
+    const uint32_t serial = coop::save_transfer::HostSlotSerial();
+    if (g_worldIn && serial == g_worldSerial) return;
+    g_worldIn = true;
+    g_worldSerial = serial;
+    g_worldInAt = now;
+    g_lastDay = LoadLastDay();
+    g_rollDay = -1;
+    g_rollHour = -1;
+    g_testDone = false;
+}
+
+bool OtherStoryOn() {
+    return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || HV::StoryActive();
+}
+
+void PollTest(int64_t now) {
+    if (g_testEnv < 0) {
+        char* v = nullptr;
+        size_t n = 0;
+        g_testEnv = (_dupenv_s(&v, &n, "VOTVCOOP_BUU_TEST") == 0 && v && v[0] == '1') ? 1 : 0;
+        std::free(v);
+        if (g_testEnv) UE_LOGI("majin_buu: VOTVCOOP_BUU_TEST=1 -- he comes %lld s after a world loads",
+                               static_cast<long long>(kTestAfterMs / 1000));
+    }
+    if (!g_testEnv || !g_worldIn || g_testDone || now - g_worldInAt < kTestAfterMs) return;
+    if (coop::perfect_cell::Active() || coop::vegeta_drop::Active()) return;   // waits for them
+    g_testDone = true;
+    HostStart("VOTVCOOP_BUU_TEST");
+}
+
+// The daily roll (Kam 12-11 "small daily chance"): once a game day, kDailyChancePct to come at an hour in
+// [kHourFrom, kHourTo); never within kMinDaysApart of his last visit, never with no food in the base, never while
+// another story event runs (missed: that day's chance is gone).
+void PollDay() {
+    if (!g_worldIn) return;
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    if (day < 0 || hour < 0) return;
+    if (day != g_rollDay) {
+        g_rollDay = day;
+        g_rollHour = -1;
+        if (day - g_lastDay >= kMinDaysApart && static_cast<int>(g_rng() % 100) < kDailyChancePct)
+            g_rollHour = kHourFrom + static_cast<int>(g_rng() % static_cast<unsigned>(kHourTo - kHourFrom));
+        UE_LOGI("majin_buu: day %d's roll -- %s", day,
+                g_rollHour >= 0 ? "he comes today" : (day - g_lastDay < kMinDaysApart ? "too soon after his last visit"
+                                                                                        : "not today"));
+        if (g_rollHour >= 0) UE_LOGI("majin_buu: ...at %02d:00", g_rollHour);
+    }
+    if (g_rollHour < 0 || hour < g_rollHour || hour >= kHourTo) return;
+    if (OtherStoryOn()) return;   // waits within the day for it to end
+    const int food = CountFoodInBase();
+    g_rollHour = -1;              // one try a day
+    if (food <= 0) {
+        UE_LOGI("majin_buu: day %d, %02d:00 -- no food in the base, so he does not come", day, hour);
+        return;
+    }
+    g_lastDay = day;
+    StoreLastDay(day);
+    char why[64];
+    std::snprintf(why, sizeof(why), "the daily roll, day %d %02d:00", day, hour);
+    HostStart(why);
+}
+
+}  // namespace
+
+void Install(coop::net::Session* session) { g_session.store(session, std::memory_order_release); }
+
+void Tick() {
+    HV::SetStory("buu", g_c.active);   // hero_voice's story priority: his visit owns the voices while it runs
+    auto* s = Sess();
+    if (!s) return;
+    const int64_t now = NowMs();
+    const bool host = s->role() == N::Role::Host;
+    static int64_t s_last = 0;
+    const int64_t dt = s_last == 0 ? 0 : std::min<int64_t>(now - s_last, 200);
+    s_last = now;
+    TrackWorld(now);
+    if (host) {
+        if (!g_c.active) {
+            if (now >= g_nextPoll) {
+                g_nextPoll = now + kPollMs;
+                PollTest(now);
+                if (!g_c.active) PollDay();
+            }
+        } else {
+            HostRun(dt);
+            if (g_c.active && now - g_c.lastPoseAt >= kPoseEveryMs) {
+                g_c.lastPoseAt = now;
+                Send(PoseNow(N::kStoryOpPose));
+            }
+        }
+    }
+    if (!g_c.active) return;
+    static int64_t s_noLocalSince = 0;
+    if (!coop::players::Registry::Get().Local()) {
+        if (s_noLocalSince == 0) s_noLocalSince = now;
+        if (now - s_noLocalSince > 5000) {
+            s_noLocalSince = 0;
+            if (host) Send(PoseNow(N::kStoryOpEnd));
+            EndLocal("the world unloaded");
+        }
+        return;
+    }
+    s_noLocalSince = 0;
+    if (!ActorLive() && !g_c.spawnTried) SpawnCopy(g_c.pos);
+    TickCopy(dt, host);
+}
+
+void OnCue(const coop::net::StoryEventPayload& p) {
+    auto* s = Sess();
+    if (!s || s->role() == N::Role::Host) return;   // host-authored only
+    const bool placeOk = std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(p.yaw) &&
+                         std::fabs(p.x) <= 1e7f && std::fabs(p.y) <= 1e7f && std::fabs(p.z) <= 1e7f;
+    if (!placeOk || p.clip >= kClips) return;
+    const Pt at{p.x, p.y, p.z};
+    switch (p.op) {
+    case N::kStoryOpEnd:
+        EndLocal("the host's visit ended");
+        return;
+    case N::kStoryOpStart:
+    case N::kStoryOpPose:
+    case N::kStoryOpLine:
+    case N::kStoryOpAside:
+        break;
+    default:
+        return;
+    }
+    if (!g_c.active) {
+        if (p.phase == kPhEnded) return;
+        BeginLocal(at, p.eventMs);
+        g_c.pos = at;
+        g_c.yaw = p.yaw;
+    } else {
+        const int64_t start = NowMs() - static_cast<int64_t>(p.eventMs);
+        if (std::llabs(start - g_c.startAt) > 500) g_c.startAt = start;
+    }
+    if (!ActorLive() && !g_c.spawnTried) SpawnCopy(at);
+    g_c.target = at;
+    g_c.targetYaw = p.yaw;
+    g_c.phase = p.phase;
+    g_c.clip = p.clip;
+    g_c.clipSeq = p.clipSeq;
+    if (p.op == N::kStoryOpLine || p.op == N::kStoryOpAside) {
+        if (p.speaker != N::kStorySpeakerVisitor && p.speaker >= coop::players::kMaxPeers) return;
+        if (p.speaker == N::kStorySpeakerVisitor) g_c.pos = at;   // his line comes from where he is
+        PlayLine(p.scene, p.order, p.speaker, p.op == N::kStoryOpAside);
+    }
+}
+
+void QueueConnectBroadcastForSlot(int slot) {
+    if (!IsHost() || !g_c.active || g_c.phase == kPhEnded) return;
+    Send(PoseNow(N::kStoryOpStart), slot);
+    UE_LOGI("majin_buu: joiner slot %d told of the visit in progress (phase %u, %u ms in)", slot,
+            static_cast<unsigned>(g_c.phase), static_cast<unsigned>(EventMs()));
+}
+
+void OnDisconnect() {
+    // A host whose last client left: the session lives on, and so does his visit.
+    if (auto* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
+    EndLocal("the session ended");
+    g_r = Run{};
+    g_nav = Nav{};
+    g_session.store(nullptr, std::memory_order_release);
+}
+
+bool Active() { return g_c.active; }
+
+}  // namespace coop::majin_buu

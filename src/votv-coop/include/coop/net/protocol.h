@@ -43,7 +43,11 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // kVegSceneMeetCut / kVegSceneEdge, and the client's request kVegOpHit).
 // Kam 12-11 local build: 2910 -> 2911 (VegetaEvent: the Cell secret -- op kVegOpSecret, scenes kVegSceneCellSecret /
 // kVegSceneCellSecretReply).
-inline constexpr uint16_t kProtocolVersion = 2911;  // 2906 VegetaEvent .. 2910 arcs+edges; 2911 Cell secret
+// Kam 12-11 local build: 2911 -> 2912 (StoryEvent, the last free kind byte 255: Majin Buu's visit, and any later story
+// event by its `event` byte).
+// Kam 12-11 local build: 2912 -> 2913 (LinkOcarina, kind byte 115: Link's ocarina songs; hero_voice's HeroCue kinds
+// 21..26, the ocarina's notes, songs, chime, sparkle, error and Saria's music).
+inline constexpr uint16_t kProtocolVersion = 2913;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -614,6 +618,13 @@ enum class ReliableKind : uint8_t {
     // Client to host with its order after a move; host to all with the canonical order. A blob of
     // content hashes in array order; clients apply host-authored lines only.
     MeadowOrder = 114,
+
+    // Link's ocarina (coop/player/link_ocarina, Kam 12-11), one kind for every op (`op`): a client's SongRequest (its
+    // Link finished a song) to the host alone; the host's SongResult (accepted or why not) to all, and Heal (Song of
+    // Healing) to one peer, which heals its own save. The songs' effects ride their own lanes (the clock, the weather,
+    // the ATV, the door, the props); the sounds ride HeroCue. Client-allowed (as a request: the host drops any other op
+    // from a client); not relayed. LinkOcarinaPayload.
+    LinkOcarina = 115,
 
     // Client to host: an edit-script batch over the laptop's file buffers; host to all: the
     // canonical quad, which is also the acknowledgement. Both carry the laptop's slot generation
@@ -1497,6 +1508,15 @@ enum class ReliableKind : uint8_t {
     // player swung at him), as a request to the host alone; the host drops any other op. Client-allowed (as a
     // request); not relayed. VegetaEventPayload.
     VegetaEvent = 254,
+
+    // Host to all: a story event's cue (Kam 12-11), the event named by the payload's `event` byte -- the enum's last
+    // free value, so every later story event rides this kind with its own `event` id instead of a kind of its own.
+    // kStoryEventBuu: Majin Buu's visit (coop/world/majin_buu). The host runs it and sends every peer its start, his
+    // pose about ten times a second, each line (his own at his copy, a hero's at that player's body) and its end;
+    // each peer shows its own copy of him. The food he eats is the host's props (prop sync carries their destroys).
+    // A joiner is sent the start and the current pose at its connect replay. Never from a client; not relayed.
+    // StoryEventPayload.
+    StoryEvent = 255,
 };
 
 #pragma pack(push, 1)
@@ -4631,6 +4651,76 @@ struct VegetaEventPayload {
     float    yaw;        // 4
 };
 static_assert(sizeof(VegetaEventPayload) == 28, "VegetaEventPayload must be 28 bytes");
+
+// One cue of a story event (StoryEvent). `event` names it (kStoryEvent*; a peer drops an id it does not know). The
+// rest is the visitor shape of CellEvent / VegetaEvent: `eventMs` the host's time since the visit began; the pose
+// where his copy stands (his feet), the way he faces (yaw, degrees, his forward) and the clip he plays by its id in
+// the event's table (`clipSeq` bumped on every clip start). A line cue names the scene (the event's own scene ids),
+// the line's order in it, and who says it: kStorySpeakerVisitor (at his copy) or a peer slot (at that body).
+inline constexpr uint8_t kStoryEventBuu = 1;    // coop/world/majin_buu
+inline constexpr uint8_t kStoryOpStart = 1;     // the visit began (also a joiner's replay): pose + phase
+inline constexpr uint8_t kStoryOpPose  = 2;     // his pose and phase now
+inline constexpr uint8_t kStoryOpLine  = 3;     // a line: scene + order + speaker, at the pose
+inline constexpr uint8_t kStoryOpEnd   = 4;     // he is gone: the copy goes
+inline constexpr uint8_t kStoryOpAside = 5;     // an aside (BUU_REACT): scene + order + speaker, quieter, over his line
+inline constexpr uint8_t kStorySpeakerVisitor = 0xFF;
+// Majin Buu's scenes (chatter.tsv's BUU_*).
+inline constexpr uint8_t kBuuSceneArrive = 0;   // BUU_ARRIVE 1-4: his window speech
+inline constexpr uint8_t kBuuSceneEat    = 1;   // BUU_EAT 1-5: now and then as he eats
+inline constexpr uint8_t kBuuScenePush   = 2;   // BUU_PUSH 1-4: a player shoved out of his way
+inline constexpr uint8_t kBuuSceneLeave  = 3;   // BUU_LEAVE 1-2: full, he flies off
+inline constexpr uint8_t kBuuSceneGoku   = 4;   // BUU_GOKU 1-10: Buu, a Goku and King Kai (KAI at that Goku's body)
+inline constexpr uint8_t kBuuSceneReact  = 5;   // BUU_REACT 1-8: a hero's aside (1-2 Jack, 3-4 Miku, 5-6 Link, 7-8 Goku)
+inline constexpr uint8_t kBuuSceneLast   = kBuuSceneReact;
+struct StoryEventPayload {
+    uint8_t  event;      // 1 -- kStoryEvent*
+    uint8_t  op;         // 1 -- kStoryOp*
+    uint8_t  phase;      // 1 -- the event's phase
+    uint8_t  clip;       // 1 -- the event's clip id
+    uint8_t  clipSeq;    // 1 -- bumped on every clip start
+    uint8_t  scene;      // 1 -- the event's scene id, for kStoryOpLine / kStoryOpAside
+    uint8_t  order;      // 1 -- the line's order in the scene, from 1
+    uint8_t  speaker;    // 1 -- kStorySpeakerVisitor, or a peer slot
+    uint32_t eventMs;    // 4 -- the host's time since the visit began
+    float    x, y, z;    // 12
+    float    yaw;        // 4
+};
+static_assert(sizeof(StoryEventPayload) == 28, "StoryEventPayload must be 28 bytes");
+
+// One message of Link's ocarina (LinkOcarina), by `op`. SongRequest (client to host): `song` played by the sender, its
+// feet at x, y, z, `seq` its own counter, `door` the door it looks at (Zelda's Lullaby; empty otherwise). SongResult
+// (host to all): `slot` played `song`, `result` kLinkSong* (0 accepted), `amount` the seconds of cooldown left on a
+// refusal, `seq` echoed. Heal (host to one peer): add `amount` health to this peer's own player.
+inline constexpr uint8_t kLinkOpSongRequest = 1;
+inline constexpr uint8_t kLinkOpSongResult  = 2;
+inline constexpr uint8_t kLinkOpHeal        = 3;
+// The songs, in the order of the hero_voice ocsong<N> takes (N = song + 1).
+inline constexpr uint8_t kLinkSongSuns    = 0;
+inline constexpr uint8_t kLinkSongStorms  = 1;
+inline constexpr uint8_t kLinkSongEpona   = 2;
+inline constexpr uint8_t kLinkSongZelda   = 3;
+inline constexpr uint8_t kLinkSongTime    = 4;
+inline constexpr uint8_t kLinkSongSaria   = 5;
+inline constexpr uint8_t kLinkSongHealing = 6;
+inline constexpr uint8_t kLinkSongCount   = 7;
+// SongResult's `result`.
+inline constexpr uint8_t kLinkResultOk          = 0;
+inline constexpr uint8_t kLinkResultNotLink     = 1;   // the sender's skin is not a Link on the host
+inline constexpr uint8_t kLinkResultCooldown    = 2;   // the song is cooling down (`amount` seconds left)
+inline constexpr uint8_t kLinkResultTooFar      = 3;   // the claimed place is not where the host sees the body
+inline constexpr uint8_t kLinkResultNothing     = 4;   // nothing to do: no free ATV, no closed door looked at, ...
+inline constexpr uint8_t kLinkResultRidden      = 5;   // Epona's Song: the only ATV near is ridden
+struct LinkOcarinaPayload {
+    uint8_t  op;        // 1 -- kLinkOp*
+    uint8_t  song;      // 1 -- kLinkSong*
+    uint8_t  slot;      // 1 -- the Link's slot (the host fills it)
+    uint8_t  result;    // 1 -- kLinkResult* on a SongResult
+    float    x, y, z;   // 12 -- the Link's feet when the song ended
+    float    amount;    // 4 -- Heal: health to add; SongResult: cooldown seconds left
+    uint32_t seq;       // 4 -- the requester's counter, echoed
+    WireKey  door;      // 32 -- Zelda's Lullaby: the door lane's key of the door looked at
+};
+static_assert(sizeof(LinkOcarinaPayload) == 56, "LinkOcarinaPayload must be 56 bytes");
 
 // A pry the host is asked to run (PropPryIntent): the prop by key, its eid as the fallback.
 struct PropPryIntentPayload {

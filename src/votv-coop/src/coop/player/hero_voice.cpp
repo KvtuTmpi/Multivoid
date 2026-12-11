@@ -45,7 +45,7 @@ namespace CFG = coop::config;
 
 // 0..4 are inferred from the body; 5..11 are events a hero quirk plays (goku_quirks: the Super Saiyan change);
 // 12..18 are miku_quirks' (the wake alarm, the music box while she sleeps, PoPiPo while she runs, and the blue glow).
-// 19 is a hero's intro; 20 Miku's random hum (hero_passives).
+// 19 is a hero's intro; 20 Miku's random hum (hero_passives); 21..26 Link's ocarina (link_ocarina).
 // They are appended, so the older kinds keep their wire values.
 // kHumStop, kSleepStop, kSongStop, kGlowOn and kGlowOff have no clip: they only end or switch something on the
 // body, so they are never looked for beside the paks.
@@ -53,11 +53,13 @@ enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
                   kRage = 5, kBurst = 6, kSsjLoop = 7, kPowerDown = 8, kPunch = 9, kRumble = 10, kHumStop = 11,
                   kWake = 12, kSleepLoop = 13, kSong = 14, kSleepStop = 15, kSongStop = 16, kGlowOn = 17,
                   kGlowOff = 18, kIntro = 19, kHum = 20,
-                  kKinds = 21 };
+                  kOcNote = 21, kOcSong = 22, kOcChime = 23, kOcSparkle = 24, kOcError = 25, kOcMusic = 26,
+                  kKinds = 27 };
 const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt",
                                           L"rage", L"burst", L"ssjloop", L"powerdown", L"punch", L"rumble",
                                           L"humstop", L"wake", L"sleeploop", L"song", L"sleepstop", L"songstop",
-                                          L"glowon", L"glowoff", L"intro", L"hum"};
+                                          L"glowon", L"glowoff", L"intro", L"hum",
+                                          L"ocnote", L"ocsong", L"occhime", L"ocsparkle", L"ocerror", L"ocmusic"};
 bool WireOnly(int kind) {
     return kind == kHumStop || kind == kSleepStop || kind == kSongStop || kind == kGlowOn || kind == kGlowOff;
 }
@@ -86,7 +88,8 @@ float SongGainAt(float s) {
     return s < kSongRampS ? kSongRampGain * s / kSongRampS : kSongLoudGain;
 }
 constexpr unsigned kRareOneIn = 12;       // a rare hurt line takes the place of a hurt clip this seldom
-constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                                         0, 0, 0, 0, 0, 0};
 // Miku's random hum (hero_passives, Kam 12-10): <skin>.hum<N>.wav, a one-shot at her body heard within the voices'
 // range. A skin with no hum clip hums its music box (<skin>.sleeploop<N>.wav) once through instead.
 constexpr float kHumGain = 0.6f;
@@ -983,6 +986,10 @@ std::unordered_map<std::string, std::unique_ptr<std::vector<int16_t>>> g_chatCli
 bool IsChatOwner(int owner) { return owner >= kChatOwner && owner <= (kChatOwner | kLocalIdx); }
 // A chatter line spoken at a place by no body (ChatPlayAt): past every body and world-channel owner.
 constexpr int kChatPlaceOwner = 0x200000;
+// A story aside on a body (ChatPlayAside, majin_buu's reactions): | body, past the place owner. Several bodies' asides
+// play at once; one per body, and a body's own chatter line (ChatPlay) cuts its aside (one voice per speaker).
+constexpr int kChatAsideOwner = 0x400000;
+bool IsAsideOwner(int owner) { return owner >= kChatAsideOwner && owner <= (kChatAsideOwner | kLocalIdx); }
 
 // A session ended and another began: nothing of the old one is kept, and the folder is listed again.
 void ResetSession() {
@@ -1137,6 +1144,12 @@ void PlayEvent(Event e) {
     case Event::GlowOff:   kind = kGlowOff; break;
     case Event::Intro:     kind = kIntro; break;
     case Event::Hum:       kind = kHum; break;
+    case Event::OcNote:    kind = kOcNote; break;
+    case Event::OcSong:    kind = kOcSong; break;
+    case Event::OcChime:   kind = kOcChime; break;
+    case Event::OcSparkle: kind = kOcSparkle; break;
+    case Event::OcError:   kind = kOcError; break;
+    case Event::OcMusic:   kind = kOcMusic; break;
     }
     // The hum ends with the power-down (or a bare HumStop) whether or not anything else here can play.
     if (kind == kPowerDown || kind == kHumStop) StopHum(kLocalIdx);
@@ -1169,6 +1182,36 @@ void PlayEvent(Event e) {
         coop::net::HeroCuePayload p{};
         p.kind = static_cast<uint8_t>(kind);
         p.pick = pick >= 0 ? static_cast<uint8_t>(pick) : static_cast<uint8_t>(0xFF);
+        s->SendReliable(coop::net::ReliableKind::HeroCue, &p, sizeof(p));
+    }
+}
+
+// Link's ocarina: a one-shot with the caller's take (the note or the song), played here and sent with that take, so
+// every peer plays the same one. With voices off here the cue still goes out.
+void PlayEventPick(Event e, int pick) {
+    UE_ASSERT_GAME_THREAD("hero_voice::PlayEventPick");
+    EnsureLoaded();
+    Kind kind = kOcNote;
+    switch (e) {
+    case Event::OcNote:    kind = kOcNote; break;
+    case Event::OcSong:    kind = kOcSong; break;
+    case Event::OcChime:   kind = kOcChime; break;
+    case Event::OcSparkle: kind = kOcSparkle; break;
+    case Event::OcError:   kind = kOcError; break;
+    case Event::OcMusic:   kind = kOcMusic; break;
+    default: PlayEvent(e); return;   // every older kind keeps its own path
+    }
+    const bool on = g_enabled.load(std::memory_order_relaxed);
+    int played = -1;
+    if (on) {
+        QueueWarm(Key(SkinOf(kLocalIdx)));
+        played = Play(kLocalIdx, kind, pick);
+    }
+    if (auto* s = g_session.load(std::memory_order_acquire); s && s->running() && s->connected()) {
+        coop::net::HeroCuePayload p{};
+        p.kind = static_cast<uint8_t>(kind);
+        const int take = played >= 0 ? played : pick;
+        p.pick = take >= 0 && take < 0xFF ? static_cast<uint8_t>(take) : static_cast<uint8_t>(0xFF);
         s->SendReliable(coop::net::ReliableKind::HeroCue, &p, sizeof(p));
     }
 }
@@ -1289,7 +1332,8 @@ void Tick() {
     for (int i = 0; i <= kLocalIdx; ++i) {
         Body& b = g_body[i];
         for (Voice& v : g_voices)   // the hums and a chatter line go where their body goes
-            if ((v.owner == (kLoopOwner | i) || v.owner == OwnerOf(kHum, i) || v.owner == (kChatOwner | i)) &&
+            if ((v.owner == (kLoopOwner | i) || v.owner == OwnerOf(kHum, i) || v.owner == (kChatOwner | i) ||
+                 v.owner == (kChatAsideOwner | i)) &&
                 v.active.load(std::memory_order_acquire)) {
                 v.x = b.x; v.y = b.y; v.z = b.z;
             }
@@ -1494,8 +1538,9 @@ bool ChatPlay(const std::string& name, int slot, bool local, bool story) {
     if (!local && !b.seeded) return false;   // no pose of that body yet: nowhere to place it
     const auto it = g_chatClips.find(name);
     if (it == g_chatClips.end() || it->second->empty() || !g_dev) return false;
-    for (Voice& v : g_voices)   // one chatter line at a time: the running one fades out in the callback
-        if (IsChatOwner(v.owner) && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices)   // one chatter line at a time (and this body's aside): the running one fades out
+        if ((IsChatOwner(v.owner) || v.owner == (kChatAsideOwner | idx)) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
     for (Voice& v : g_voices) {
         if (v.active.load(std::memory_order_acquire)) continue;
         v.stop.store(false, std::memory_order_relaxed);
@@ -1526,8 +1571,45 @@ void ChatStop() {
 
 void ChatStopStory() {
     for (Voice& v : g_voices)
-        if (((IsChatOwner(v.owner) && v.story) || v.owner == kChatPlaceOwner) && v.active.load(std::memory_order_acquire))
+        if (((IsChatOwner(v.owner) && v.story) || v.owner == kChatPlaceOwner || IsAsideOwner(v.owner)) &&
+            v.active.load(std::memory_order_acquire))
             v.stop.store(true, std::memory_order_relaxed);
+}
+
+bool ChatPlayAside(const std::string& name, int slot, bool local, float gain) {
+    UE_ASSERT_GAME_THREAD("hero_voice::ChatPlayAside");
+    EnsureLoaded();
+    if (!g_enabled.load(std::memory_order_relaxed)) return false;
+    if (!local && (slot < 0 || slot >= coop::players::kMaxPeers)) return false;
+    const int idx = local ? kLocalIdx : slot;
+    const Body& b = g_body[idx];
+    if (!local && !b.seeded) return false;
+    const auto it = g_chatClips.find(name);
+    if (it == g_chatClips.end() || it->second->empty() || !g_dev) return false;
+    for (Voice& v : g_voices)   // never two lines on one speaker: this body's chatter line and aside fade out
+        if ((v.owner == (kChatOwner | idx) || v.owner == (kChatAsideOwner | idx)) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.loop = false;
+        v.owner = kChatAsideOwner | idx;
+        v.story = true;
+        v.pcm = it->second->data();
+        v.frames = static_cast<uint32_t>(it->second->size());
+        v.fadeOut = 0;
+        v.cursor = 0;
+        v.spatial = !local;
+        v.minAtt = 0.0f;
+        v.range = kRangeCm;
+        v.limit = false;
+        v.x = b.x; v.y = b.y; v.z = b.z;
+        const float g = std::isfinite(gain) && gain > 0.0f ? std::min(gain, 1.0f) : 1.0f;
+        v.gain = (local ? 0.8f : 1.0f) * g;
+        v.active.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
 }
 
 bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain, float rangeCm) {
@@ -1577,7 +1659,7 @@ void ChatStopAt() {
 
 // ---- a world event's own sounds (perfect_cell) ----
 namespace {
-constexpr int kWorldOwner = 0x100000;   // | channel: past every body owner (kind << 12 | idx stays under 0x15000)
+constexpr int kWorldOwner = 0x100000;   // | channel: past every body owner (kind << 12 | idx stays under 0x1B000)
 
 Kind KindOfEvent(Event e) {
     switch (e) {
@@ -1597,6 +1679,12 @@ Kind KindOfEvent(Event e) {
     case Event::GlowOff:   return kGlowOff;
     case Event::Intro:     return kIntro;
     case Event::Hum:       return kHum;
+    case Event::OcNote:    return kOcNote;
+    case Event::OcSong:    return kOcSong;
+    case Event::OcChime:   return kOcChime;
+    case Event::OcSparkle: return kOcSparkle;
+    case Event::OcError:   return kOcError;
+    case Event::OcMusic:   return kOcMusic;
     }
     return kHumStop;
 }

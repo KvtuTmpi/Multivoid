@@ -29,6 +29,8 @@
 #include "coop/world/perfect_cell.h"  // CellEvent
 #include "coop/player/hero_chatter.h"  // HeroChat
 #include "coop/world/vegeta_drop.h"     // VegetaEvent
+#include "coop/world/majin_buu.h"       // StoryEvent (kStoryEventBuu)
+#include "coop/player/link_ocarina.h"   // LinkOcarina
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
 #include "coop/player/hero_voice.h"  // HeroCue
 #include "coop/interactables/sat_console_sync.h"  // SatConsole
@@ -216,6 +218,30 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
                 ? static_cast<uint8_t>(msg.senderPeerSlot)
                 : static_cast<uint8_t>(0xFF);
         coop::vegeta_drop::OnCue(ve, veslot);
+        break;
+    }
+    case net::ReliableKind::StoryEvent: {
+        // A story event's cue from the host, by its `event` byte (Majin Buu's visit); an unknown id is dropped.
+        if (msg.payloadLen < sizeof(net::StoryEventPayload)) {
+            UE_LOGW("event_feed: StoryEvent payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+                    sizeof(net::StoryEventPayload));
+            break;
+        }
+        net::StoryEventPayload se{};
+        std::memcpy(&se, msg.payload, sizeof(se));
+        if (se.event == net::kStoryEventBuu) coop::majin_buu::OnCue(se);
+        break;
+    }
+    case net::ReliableKind::LinkOcarina: {
+        // Link's ocarina: a client's song on the host, the host's answer and heal on a client (link_ocarina sorts the op).
+        if (msg.payloadLen < sizeof(net::LinkOcarinaPayload)) {
+            UE_LOGW("event_feed: LinkOcarina payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+                    sizeof(net::LinkOcarinaPayload));
+            break;
+        }
+        net::LinkOcarinaPayload lo{};
+        std::memcpy(&lo, msg.payload, sizeof(lo));
+        coop::link_ocarina::OnReliable(lo, msg.senderPeerSlot);
         break;
     }
     case net::ReliableKind::OvenProgressState: {

@@ -6,6 +6,7 @@
 #include "coop/dev/object_overlay.h"
 #include "coop/items/radio_walkie.h"
 #include "coop/dev/ragdoll_bone_overlay.h"
+#include "coop/player/link_ocarina.h"
 #include "coop/player/miku_quirks.h"
 #include "coop/player/nameplate.h"
 #include "coop/text/utf8_codec.h"
@@ -14,6 +15,7 @@
 #include "ui/chat_view.h"
 #include "ui/fonts.h"
 #include "ui/link_format.h"
+#include "ui/overlay_backend.h"
 #include "ui/scale.h"
 #include "ui/voice_icons.h"
 
@@ -23,6 +25,7 @@
 #include <cfloat>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace ui::hud {
 namespace {
@@ -294,7 +297,8 @@ bool IsActive() {
            coop::dev::ragdoll_bone_overlay::IsEnabled() ||
            coop::voice_chat::Enabled() ||  // the local mic indicator works before a join too
            coop::radio_walkie::GetHud().show ||
-           coop::miku_quirks::GetHud().show;
+           coop::miku_quirks::GetHud().show ||
+           coop::link_ocarina::GetHud().slotShown;
 }
 
 // The local voice indicator: a compact bottom-left icon (talking, whispering, muted,
@@ -389,6 +393,117 @@ void DrawMikuBar() {
                 std::max(1.f, S(h.boosted ? 2.f : 1.f)));
 }
 
+// Link's ocarina (link_ocarina): the locked slot beside the toolbelt while the skin is Link, and OoT's note staff at
+// the bottom while the ocarina is out. The pictures are OoT's own (link_ocarina\*.png beside the paks), loaded once
+// here on the render thread and kept for the run; with none found the slot and the staff draw plain. Layout in OoT
+// pixels (one = screen height / 240), from z_message.c: the box 256x64 with its top at y 154, the clef at its left,
+// the note rows at y 189/184/179/174/169 for A/C-down/C-right/C-left/C-up, a note every 24 px from x 40.
+struct LinkTex {
+    std::wstring dir;
+    bool tried = false;
+    void* staff = nullptr;
+    void* clef = nullptr;
+    void* item = nullptr;
+    void* note[5] = {};
+    void* flash[5] = {};
+};
+LinkTex g_linkTex;
+
+void LoadLinkTex() {
+    const std::wstring dir = coop::link_ocarina::UiDir();
+    if (g_linkTex.tried && dir == g_linkTex.dir) return;
+    for (void** t : {&g_linkTex.staff, &g_linkTex.clef, &g_linkTex.item}) {
+        if (*t) ui::overlay_backend::DestroyTexture(*t);
+        *t = nullptr;
+    }
+    for (int i = 0; i < 5; ++i) {
+        if (g_linkTex.note[i]) ui::overlay_backend::DestroyTexture(g_linkTex.note[i]);
+        if (g_linkTex.flash[i]) ui::overlay_backend::DestroyTexture(g_linkTex.flash[i]);
+        g_linkTex.note[i] = g_linkTex.flash[i] = nullptr;
+    }
+    g_linkTex.tried = true;
+    g_linkTex.dir = dir;
+    if (dir.empty()) return;
+    int w = 0, h = 0;
+    auto load = [&](const std::wstring& f) { return ui::overlay_backend::CreateTextureFromImageFile((dir + f).c_str(), &w, &h); };
+    g_linkTex.staff = load(L"staff_bg@4x.png");
+    g_linkTex.clef = load(L"clef@4x.png");
+    g_linkTex.item = load(L"item_ocarina_of_time@4x.png");
+    const wchar_t* names[5] = {L"A", L"Cdown", L"Cright", L"Cleft", L"Cup"};
+    for (int i = 0; i < 5; ++i) {
+        g_linkTex.note[i] = load(std::wstring(L"note_") + names[i] + L"@4x.png");
+        g_linkTex.flash[i] = load(std::wstring(L"note_") + names[i] + L"_flash@4x.png");
+    }
+}
+
+ImFont* LinkFont() {
+    ImFont* f = ui::fonts::FontFor(ui::fonts::Role::Toast);
+    return f ? f : ImGui::GetFont();
+}
+
+void DrawLinkOcarina() {
+    const coop::link_ocarina::Hud h = coop::link_ocarina::GetHud();
+    if (!h.slotShown) return;
+    LoadLinkTex();
+    const ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    // The locked slot: an item frame left of the game's toolbelt, the ocarina's OoT icon, a gold lock pip, and the
+    // key under it. It is drawn by the mod alone: no game item, so it can't be moved, dropped or sold.
+    const float sz = S(58.f);
+    const ImVec2 s0(io.DisplaySize.x * 0.5f - S(330.f), io.DisplaySize.y - S(92.f));
+    const ImVec2 s1(s0.x + sz, s0.y + sz);
+    dl->AddRectFilled(s0, s1, IM_COL32(0, 0, 0, 150), S(4.f));
+    dl->AddRect(s0, s1, h.playing ? IM_COL32(255, 255, 255, 235) : IM_COL32(150, 150, 150, 200), S(4.f), 0,
+                std::max(1.f, S(2.f)));
+    if (g_linkTex.item)
+        dl->AddImage(ui::overlay_backend::TextureRef(g_linkTex.item), ImVec2(s0.x + S(5.f), s0.y + S(5.f)),
+                     ImVec2(s1.x - S(5.f), s1.y - S(5.f)));
+    else
+        TextOutlined(dl, LinkFont(), S(14.f), ImVec2(s0.x + S(6.f), s0.y + S(20.f)), IM_COL32(120, 200, 255, 240),
+                     IM_COL32(0, 0, 0, 200), "Ocarina");
+    dl->AddCircleFilled(ImVec2(s1.x - S(7.f), s0.y + S(7.f)), S(4.f), IM_COL32(255, 200, 60, 235));
+    TextOutlined(dl, LinkFont(), S(13.f), ImVec2(s0.x + sz * 0.5f - S(4.f), s1.y + S(2.f)),
+                 IM_COL32(230, 230, 230, 230), IM_COL32(0, 0, 0, 200), "Q");
+    if (!h.playing) return;
+    const float u = io.DisplaySize.y / 240.f;   // one OoT pixel
+    const float bx = io.DisplaySize.x * 0.5f - 128.f * u;
+    const float top = io.DisplaySize.y - (240.f - 154.f) * u;
+    if (g_linkTex.staff)
+        dl->AddImage(ui::overlay_backend::TextureRef(g_linkTex.staff), ImVec2(bx, top), ImVec2(bx + 256.f * u, top + 64.f * u));
+    else
+        dl->AddRectFilled(ImVec2(bx, top), ImVec2(bx + 256.f * u, top + 64.f * u), IM_COL32(0, 0, 0, 170), 8.f * u);
+    const float rowY[5] = {189.f, 184.f, 179.f, 174.f, 169.f};
+    for (float ry : rowY) {   // the five staff lines, through each row's centre
+        const float y = top + (ry - 154.f + 8.f) * u;
+        dl->AddLine(ImVec2(bx + 20.f * u, y), ImVec2(bx + 244.f * u, y), IM_COL32(255, 255, 255, 90), std::max(1.f, u * 0.75f));
+    }
+    if (g_linkTex.clef)
+        dl->AddImage(ui::overlay_backend::TextureRef(g_linkTex.clef), ImVec2(bx + 6.f * u, top + 6.f * u),
+                     ImVec2(bx + 22.f * u, top + 38.f * u));
+    // OoT's colours where a picture is missing: A blue, the C buttons yellow.
+    const bool flashOn = h.flash > 0.f && (static_cast<int>(h.flash * 8.f) % 2) == 1;
+    for (int i = 0; i < h.count && i < 8; ++i) {
+        const int n = static_cast<int>(h.notes[i]);
+        if (n < 0 || n > 4) continue;
+        const float x = bx + (40.f + 24.f * i) * u, y = top + (rowY[n] - 154.f) * u;
+        void* t = flashOn ? g_linkTex.flash[n] : g_linkTex.note[n];
+        if (t) {
+            dl->AddImage(ui::overlay_backend::TextureRef(t), ImVec2(x, y), ImVec2(x + 16.f * u, y + 16.f * u));
+        } else {
+            const ImU32 col = flashOn ? IM_COL32(255, 255, 180, 255) : n == 0 ? IM_COL32(80, 150, 255, 255) : IM_COL32(255, 255, 50, 255);
+            dl->AddCircleFilled(ImVec2(x + 8.f * u, y + 8.f * u), 6.f * u, col);
+        }
+    }
+    if (h.song >= 0) {   // the song's name over the staff while its notes flash
+        const char* name = coop::link_ocarina::SongName(h.song);
+        ImFont* font = LinkFont();
+        const float fs = 10.f * u;
+        const ImVec2 ts = font->CalcTextSizeA(fs, FLT_MAX, 0.f, name);
+        TextOutlined(dl, font, fs, ImVec2(io.DisplaySize.x * 0.5f - ts.x * 0.5f, top - fs - 4.f * u),
+                     IM_COL32(255, 255, 255, 245), IM_COL32(0, 0, 0, 220), name);
+    }
+}
+
 void Render() {
     DrawObjectOverlay();   // first: debug labels sit UNDER the player nameplates
     DrawRagdollBones();    // skeleton lines under the nameplates too
@@ -397,6 +512,7 @@ void Render() {
     DrawLocalVoiceIcon();
     DrawWalkie();
     DrawMikuBar();
+    DrawLinkOcarina();
 }
 
 }  // namespace ui::hud

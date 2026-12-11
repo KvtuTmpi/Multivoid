@@ -31,9 +31,16 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);    // game thread: another
 // placed at the body and heard by every player at any distance (a floor under the fall-off).
 // Hum is Miku's random hum (hero_passives, appended): <skin>.hum<N>.wav once at the body, within the voices' range;
 // a skin with no hum clip plays its music box clip once through instead.
+// Link's ocarina (link_ocarina, appended): OcNote <skin>.ocnote<N>.wav (take = the note, A Cdown Cright Cleft Cup),
+// OcSong <skin>.ocsong<N>.wav (take = the song), OcChime, OcSparkle and OcError the jingles, OcMusic Saria's Lost
+// Woods burst; one-shots at the body within the voices' range, each kind its own voice per body.
 enum class Event : uint8_t { Rage, Burst, SsjLoop, PowerDown, Punch, Rumble, HumStop,
-                             Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum };
+                             Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum,
+                             OcNote, OcSong, OcChime, OcSparkle, OcError, OcMusic };
 void PlayEvent(Event e);
+// PlayEvent with the take chosen by the caller (`pick`, from 0; the ocarina's note or song), sent so every peer plays
+// that take. A one-shot kind only (the held and wire-only kinds go through PlayEvent). Game thread.
+void PlayEventPick(Event e, int pick);
 
 // Whether a HeroCue's kind off the wire is Event::Hum (the host makes it a noise the creatures hear). Any thread.
 bool IsHumCue(uint8_t kind);
@@ -100,6 +107,12 @@ bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain =
 void ChatMoveAt(float x, float y, float z);
 // Stops only the placed line (ChatPlayAt's), never a body's chatter line: his visit ended under it.
 void ChatStopAt();
+// A story aside on a body (majin_buu's BUU_REACT, Kam 12-11: each present hero mutters one line, quieter, over Buu's
+// arrival): a ChatLoad'ed clip at peer slot `slot`'s body (`local`: this player's own) at `gain` (capped at 1), played
+// while a story runs and alongside the other bodies' lines and the placed line -- one aside per body, and that body's
+// own chatter line (ChatPlay) cuts it, so a speaker never says two lines at once. ChatStopStory stops it. False when
+// hero voices are off or the clip, the body's pose, the device or a free voice is not ready. Game thread.
+bool ChatPlayAside(const std::string& name, int slot, bool local, float gain);
 
 // For miku_quirks' test log: the level the own song voice is playing at now (-1 when none plays), and whether the own
 // music box is playing. Game thread.

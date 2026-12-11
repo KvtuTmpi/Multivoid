@@ -47,6 +47,7 @@
 #include "coop/text/utf8_codec.h"
 #include "coop/world/explosion_sync.h"
 #include "coop/world/perfect_cell.h"
+#include "coop/world/majin_buu.h"
 
 #include "ue_wrap/actors/container_inventory.h"
 #include "ue_wrap/actors/notebook.h"
@@ -2594,7 +2595,7 @@ void PollTest() {
 }
 
 void PollWeek() {
-    if (!g_worldIn || !RowOn() || coop::perfect_cell::Active()) return;
+    if (!g_worldIn || !RowOn() || coop::perfect_cell::Active() || coop::majin_buu::Active()) return;
     int hour = -1;
     const int day = ReadDay(&hour);
     if (day < 0 || hour < 0) return;

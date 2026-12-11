@@ -12,6 +12,7 @@
 // peer); ki_fx's feet trace (trace::LineHitForObjects, static only) for his feet on the floor.
 
 #include "coop/world/perfect_cell.h"
+#include "coop/world/story_once.h"
 
 #include "coop/atomic_file/atomic_file.h"
 #include "coop/comms/chat_feed.h"
@@ -1448,10 +1449,19 @@ void HostRun(int64_t dtMs) {
         g_c.yaw = kHoverYaw;
         if (!g_r.speechSaid && inPhase >= kSpeechDelayMs) {
             g_r.speechSaid = true;
-            HostLine(Ev::Wake, g_r.speechTake);
-            int len = HV::WorldClipMs(kVoiceName, Ev::Wake, g_r.speechTake);
-            if (len <= 0) len = g_r.speechTake == kSpeechGokuTake ? kSpeechGokuMs : kSpeechPlainMs;
-            g_r.speechEnd = ms + len;
+            // Kam 12-11: each speech (plain / with Goku) only the first time it would play in a save; after that he
+            // skips straight to his laugh.
+            const char* onceKey = g_r.speechTake == kSpeechGokuTake ? "cell_speech_goku" : "cell_speech_plain";
+            if (!coop::story_once::Done(onceKey)) {
+                coop::story_once::Mark(onceKey);
+                HostLine(Ev::Wake, g_r.speechTake);
+                int len = HV::WorldClipMs(kVoiceName, Ev::Wake, g_r.speechTake);
+                if (len <= 0) len = g_r.speechTake == kSpeechGokuTake ? kSpeechGokuMs : kSpeechPlainMs;
+                g_r.speechEnd = ms + len;
+            } else {
+                UE_LOGI("perfect_cell: '%s' already said in this save -- no speech this visit", onceKey);
+                g_r.speechEnd = ms;
+            }
             SetClip(kFloat);   // Kam 12-10: he stays flying through the speech (TalkLoop is a grounded stand)
         } else if (g_r.speechSaid && !g_r.laughSaid && ms >= g_r.speechEnd + 300) {
             g_r.laughSaid = true;

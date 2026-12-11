@@ -170,6 +170,9 @@ set(VOTVCOOP_SOURCES
     src/coop/items/atv_fuel_test.cpp
     src/coop/player/goku_quirks.cpp
     src/coop/player/miku_quirks.cpp
+    src/coop/player/link_ocarina.cpp
+    src/coop/player/link_ocarina_host.cpp
+    src/coop/player/link_bag.cpp
     src/coop/items/order_queue_sync.cpp
     src/coop/world/firefly_sync.cpp
     src/coop/world/spawn_authority.cpp
@@ -296,7 +299,10 @@ set(VOTVCOOP_SOURCES
     src/coop/world/solto_sync.cpp
     src/coop/world/event_world_sync.cpp
     src/coop/world/perfect_cell.cpp
+    src/coop/world/story_once.cpp
     src/coop/world/vegeta_drop.cpp
+    src/coop/world/majin_buu.cpp
+    src/coop/world/link_time_rewind.cpp
     src/coop/world/vent_crawler_sync.cpp
     src/coop/props/prop_food_sync.cpp
     src/coop/props/starter_suitcase.cpp
