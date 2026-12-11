@@ -210,6 +210,15 @@ constexpr int kHourFrom = 9, kHourTo = 18;    // daytime: he comes at a rolled h
 constexpr int64_t kPollMs = 2000;
 constexpr int64_t kTestAfterMs = 20000;       // VOTVCOOP_BUU_TEST: this long after a world is in
 
+// ---- who counts as there (Kam 12-11: "The whole perimeter of the base/ as far as buu can be heard") ----
+// A player is there when inside the base's perimeter (the base boxes and the door path out to the yard, grown by
+// kPerimeterMarginCm in plan, in a z band from the yard to the roof) OR within kBuuEarshotCm of him. Used by the
+// daily roll (nobody there: no visit yet) and the BUU_GOKU pick (no Goku there: no talk, "buu_goku" stays unmarked).
+constexpr float kBuuEarshotCm = 3000.f;       // hero_voice's kRangeCm: his BUU_* lines (ChatPlayAt, no range given)
+                                              // and Goku's (ChatPlay at his body) are silent at 30 m, linear
+constexpr float kPerimeterMarginCm = 2000.f;  // the fence and yard round the base and the door path (an estimate)
+constexpr float kPerimeterZMin = 5600.f, kPerimeterZMax = 7600.f;   // the yard's ground up to the roof
+
 // ---- who is who (hero_chatter's roles.tsv prefixes) ----
 constexpr const char* kGokuPrefix = "goku_kakarot";
 constexpr const char* kJackPrefix = "bl2_handsomejack";
@@ -466,8 +475,8 @@ bool InBase(const Pt& p) {
         if (InBox(b, p)) return true;
     return false;
 }
-// Feet `p` on the way in and out (the door path, lobby to yard), within kDoorPathCm of it in plan?
-bool OnDoorPath(const Pt& p) {
+// Feet `p` within `cm` of the door path (lobby to yard) in plan?
+bool NearDoorPath(const Pt& p, float cm) {
     const Pt* path = kPathOut;
     const int n = static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0]));
     for (int i = 0; i + 1 < n; ++i) {
@@ -476,10 +485,26 @@ bool OnDoorPath(const Pt& p) {
         float t = l2 > 1.f ? ((p.x - ax) * vx + (p.y - ay) * vy) / l2 : 0.f;
         t = std::clamp(t, 0.f, 1.f);
         const float dx = p.x - (ax + vx * t), dy = p.y - (ay + vy * t);
-        if (dx * dx + dy * dy <= kDoorPathCm * kDoorPathCm) return true;
+        if (dx * dx + dy * dy <= cm * cm) return true;
     }
     return false;
 }
+// Feet `p` on the way in and out (the door path, lobby to yard), within kDoorPathCm of it in plan?
+bool OnDoorPath(const Pt& p) { return NearDoorPath(p, kDoorPathCm); }
+// Feet `p` inside the base's perimeter: a base box or the door path, grown by kPerimeterMarginCm in plan, within
+// [kPerimeterZMin, kPerimeterZMax]?
+bool InPerimeter(const Pt& p) {
+    if (!(p.z >= kPerimeterZMin && p.z <= kPerimeterZMax)) return false;   // a NaN is out too
+    if (InBase(p)) return true;
+    for (const Box& b : kBaseBoxes) {
+        const float dx = std::max({b.x0 - p.x, 0.f, p.x - b.x1});
+        const float dy = std::max({b.y0 - p.y, 0.f, p.y - b.y1});
+        if (dx * dx + dy * dy <= kPerimeterMarginCm * kPerimeterMarginCm) return true;
+    }
+    return NearDoorPath(p, kPerimeterMarginCm);
+}
+// Kam 12-11: a player at `p` is there for him (at `buu`) when inside the perimeter or within his earshot.
+bool ThereFor(const Pt& p, const Pt& buu) { return InPerimeter(p) || Dist3D(p, buu) <= kBuuEarshotCm; }
 // `p` held inside the base or on the door path: else the nearest point of a box.
 Pt ClampToBase(const Pt& p) {
     if (InBase(p) || OnDoorPath(p)) return p;
@@ -1642,8 +1667,34 @@ const std::string& SkinOf(int slot, bool local) {
     return local ? coop::local_body::LocalSkinName() : coop::player_handshake::SkinForSlot(slot);
 }
 
-// HOST, at the window: BUU_ARRIVE 1..n queued; the Goku nearest to him (if any) gets BUU_GOKU after it; every other
-// hero in the session an aside (BUU_REACT, one of their own lines at random) at a random moment of the speech.
+// HOST: the live Goku nearest him that is there (ThereFor: the perimeter or his earshot); -1 none. `onlySlot` >= 0
+// checks just that slot (is the picked Goku still there?). Logs what it saw.
+int PickGoku(const char* when, int onlySlot = -1) {
+    int pick = -1, seen = 0;
+    float best = 1e30f, farthest = -1.f;
+    for (const Target& t : LivePlayers()) {
+        if (onlySlot >= 0 && t.slot != onlySlot) continue;
+        if (RoleOfSkin(SkinOf(t.slot, t.local)) != "GOKU") continue;
+        ++seen;
+        const float d = Dist3D(t.at, g_c.pos);
+        if (!ThereFor(t.at, g_c.pos)) { farthest = std::max(farthest, d); continue; }
+        if (d < best) { best = d; pick = t.slot; }
+    }
+    if (pick >= 0)
+        UE_LOGI("majin_buu: %s -- Goku slot %d is there (%.0f cm from him; perimeter +%.0f cm or earshot %.0f cm)",
+                when, pick, best, kPerimeterMarginCm, kBuuEarshotCm);
+    else if (seen > 0)
+        UE_LOGI("majin_buu: %s -- %d Goku in the session, none there (nearest out %.0f cm; perimeter +%.0f cm, "
+                "earshot %.0f cm): no BUU_GOKU, kept for a later visit", when, seen, farthest, kPerimeterMarginCm,
+                kBuuEarshotCm);
+    else
+        UE_LOGI("majin_buu: %s -- no Goku in the session", when);
+    return pick;
+}
+
+// HOST, at the window: BUU_ARRIVE 1..n queued; the Goku nearest to him that is there (PickGoku) gets BUU_GOKU after
+// it; every other hero within kHearCm of him an aside (BUU_REACT, one of their own lines at random) at a random
+// moment of the speech.
 void QueueArrival(int64_t ms) {
     const int nArrive = SceneLines(N::kBuuSceneArrive);
     int64_t total = 0;
@@ -1663,9 +1714,7 @@ void QueueArrival(int64_t ms) {
         const std::string role = RoleOfSkin(SkinOf(t.slot, t.local));
         if (!role.empty()) heroes.push_back(Hero{t.slot, role, t.at});
     }
-    float best = 1e30f;
-    for (const Hero& h : heroes)
-        if (h.role == "GOKU" && Dist3D(h.at, g_c.pos) < best) { best = Dist3D(h.at, g_c.pos); g_r.gokuSlot = h.slot; }
+    g_r.gokuSlot = PickGoku("the window speech");
     // the asides' moments: spread over the speech, at least kAsideApartMs apart, in a random order of the heroes
     std::shuffle(heroes.begin(), heroes.end(), g_rng);
     const int64_t from = ms + kAsideFirstMs;
@@ -1674,6 +1723,11 @@ void QueueArrival(int64_t ms) {
     const int nReact = SceneLines(N::kBuuSceneReact);
     for (const Hero& h : heroes) {
         if (h.slot == g_r.gokuSlot) continue;   // Kam: that Goku never reacts; his BUU_GOKU follows the speech
+        if (Dist3D(h.at, g_c.pos) > kHearCm) {   // Kam 12-11: a hero far off does not mutter
+            UE_LOGI("majin_buu: slot %d (%s) is %.0f cm off (over %.0f) -- no BUU_REACT aside", h.slot,
+                    h.role.c_str(), Dist3D(h.at, g_c.pos), kHearCm);
+            continue;
+        }
         std::vector<int> mine;
         for (int o = 1; o <= nReact; ++o)
             if (RoleOf(N::kBuuSceneReact, o) == h.role) mine.push_back(o);
@@ -1688,28 +1742,25 @@ void QueueArrival(int64_t ms) {
                 static_cast<long long>(std::min(at, to) - ms));
     }
     UE_LOGI("majin_buu: the window speech (%d lines, ~%lld ms)%s", nArrive, static_cast<long long>(total),
-            g_r.gokuSlot >= 0 ? ", then BUU_GOKU with the nearest Goku" : ", no Goku here");
+            g_r.gokuSlot >= 0 ? ", then BUU_GOKU with the nearest Goku" : ", no Goku there");
 }
 
-// HOST, a repeat visit with no speech: only pick the nearest Goku for a BUU_GOKU he has not had yet.
+// HOST, a repeat visit with no speech: only pick the nearest Goku that is there for a BUU_GOKU he has not had yet.
 void QueueArrivalGokuOnly(int64_t ms) {
     g_r.speechEndAt = ms;
-    float best = 1e30f;
-    for (const Target& t : LivePlayers())
-        if (RoleOfSkin(SkinOf(t.slot, t.local)) == "GOKU" && Dist3D(t.at, g_c.pos) < best) {
-            best = Dist3D(t.at, g_c.pos);
-            g_r.gokuSlot = t.slot;
-        }
+    g_r.gokuSlot = PickGoku("a repeat visit");
 }
 
-// HOST: BUU_GOKU 1..n, each line by its role: BUU at his copy, GOKU and KAI at that Goku's body.
-void QueueGoku() {
+// HOST: BUU_GOKU 1..n, each line by its role: BUU at his copy, GOKU and KAI at that Goku's body. Returns the lines
+// queued (0: the scene has none here).
+int QueueGoku() {
     const int n = SceneLines(N::kBuuSceneGoku);
     for (int i = 1; i <= n; ++i) {
         const std::string role = RoleOf(N::kBuuSceneGoku, i);
         const uint8_t sp = role == "BUU" ? N::kStorySpeakerVisitor : static_cast<uint8_t>(g_r.gokuSlot);
         g_r.queue.push_back(Step{N::kBuuSceneGoku, static_cast<uint8_t>(i), sp});
     }
+    return std::max(n, 0);
 }
 
 // ---- the food (HOST) ----
@@ -1938,8 +1989,13 @@ void HostRun(int64_t dtMs) {
         if (g_r.gokuSlot >= 0 && !g_r.gokuQueued) {
             if (!LineFree(ms) || !g_r.asides.empty() || ms < g_r.lineFreeAt + kGokuGapMs - kLineGapMs) break;
             g_r.gokuQueued = true;
-            OnceMark("buu_goku");
-            QueueGoku();
+            // the Goku picked at the speech's start: still live and there now? (else no talk, and it stays unsaid)
+            if (PickGoku("BUU_GOKU's start", g_r.gokuSlot) < 0) {
+                g_r.gokuSlot = -1;
+                break;
+            }
+            if (QueueGoku() > 0) OnceMark("buu_goku");
+            else UE_LOGW("majin_buu: BUU_GOKU has no lines here -- not marked as said");
             break;
         }
         if (!LineFree(ms) || !g_r.asides.empty()) {
@@ -2218,7 +2274,8 @@ void PollTest(int64_t now) {
 
 // The daily roll (Kam 12-11 "small daily chance"): once a game day, kDailyChancePct to come at an hour in
 // [kHourFrom, kHourTo); never within kMinDaysApart of his last visit, never with no food in the base, never while
-// another story event runs (missed: that day's chance is gone).
+// another story event runs (missed: that day's chance is gone), never with nobody there (ThereFor his window: asked
+// again each game hour until kHourTo, then that day's chance is gone). VOTVCOOP_BUU_TEST (PollTest) skips all this.
 void PollDay() {
     if (!g_worldIn) return;
     int hour = -1;
@@ -2234,8 +2291,37 @@ void PollDay() {
                                                                                         : "not today"));
         if (g_rollHour >= 0) UE_LOGI("majin_buu: ...at %02d:00", g_rollHour);
     }
-    if (g_rollHour < 0 || hour < g_rollHour || hour >= kHourTo) return;
+    if (g_rollHour >= 0 && hour >= kHourTo) {   // a sleep or a wait that skipped past his hours
+        UE_LOGI("majin_buu: day %d, %02d:00 -- past %02d:00 before he could come, so not today", day, hour, kHourTo);
+        g_rollHour = -1;
+        return;
+    }
+    if (g_rollHour < 0 || hour < g_rollHour) return;
     if (OtherStoryOn()) return;   // waits within the day for it to end
+    // Kam 12-11: nobody home, no visit -- the day's try is kept, asked again each game hour until kHourTo.
+    {
+        const Pt window{kHoverX, kHoverY, kHoverZ};
+        int there = 0, live = 0;
+        for (const Target& t : LivePlayers()) {
+            ++live;
+            if (ThereFor(t.at, window)) ++there;
+        }
+        if (there == 0) {
+            g_rollHour = hour + 1;
+            if (g_rollHour >= kHourTo) {
+                UE_LOGI("majin_buu: day %d, %02d:00 -- nobody at the base (%d live; perimeter +%.0f cm, earshot "
+                        "%.0f cm) and his hours end at %02d:00, so not today", day, hour, live, kPerimeterMarginCm,
+                        kBuuEarshotCm, kHourTo);
+                g_rollHour = -1;
+            } else {
+                UE_LOGI("majin_buu: day %d, %02d:00 -- nobody at the base (%d live; perimeter +%.0f cm, earshot "
+                        "%.0f cm), asking again at %02d:00", day, hour, live, kPerimeterMarginCm, kBuuEarshotCm,
+                        g_rollHour);
+            }
+            return;
+        }
+        UE_LOGI("majin_buu: day %d, %02d:00 -- %d of %d live players at the base", day, hour, there, live);
+    }
     const int food = CountFoodInBase();
     g_rollHour = -1;              // one try a day
     if (food <= 0) {
