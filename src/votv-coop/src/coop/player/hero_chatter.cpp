@@ -8,6 +8,7 @@
 
 #include "coop/player/hero_chatter.h"
 
+#include "coop/atomic_file/atomic_file.h"
 #include "coop/comms/chat_feed.h"
 #include "coop/config/config.h"
 #include "coop/element/element.h"
@@ -20,13 +21,16 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/player/skin_registry.h"
+#include "coop/save/save_transfer.h"
 #include "coop/session/player_handshake.h"
+#include "coop/text/utf8_codec.h"
 #include "coop/world/perfect_cell.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/weather_rain.h"
 
 #include "ue_wrap/core/hot_path_guard.h"
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/paths.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/core/types.h"
@@ -71,9 +75,13 @@ constexpr int     kMaxGoneAtOnce = 3;         // more creatures gone in one read
 // The cooldowns (Kam's design), divided by 10 with VOTVCOOP_CHATTER_TEST=1.
 constexpr int64_t kSceneCdMs = 20 * 60 * 1000;
 constexpr int64_t kHeroCdMs = 90 * 1000;
-constexpr int64_t kBanterGapMs = 60 * 1000;
-constexpr int64_t kSoloMinMs = 5 * 60 * 1000;
-constexpr int64_t kSoloMaxMs = 10 * 60 * 1000;
+// Kam 12-11 ("too common and loops"): every scene plays once per save (g_played), and the casual ones (banter, group,
+// a solo's idle line) come about half as often: 9-13 min after the last casual scene, never within 5 min of any.
+constexpr int64_t kCasualGapMs = 9 * 60 * 1000;
+constexpr int64_t kCasualSpreadMs = 4 * 60 * 1000;
+constexpr int64_t kAnyGapMs = 5 * 60 * 1000;   // between the end of any chatter scene and the start of the next
+constexpr int64_t kSoloMinMs = 10 * 60 * 1000;
+constexpr int64_t kSoloMaxMs = 20 * 60 * 1000;
 constexpr int64_t kSessionGapMs = 5000;       // no Tick this long: the session ended
 
 int64_t NowMs() {
@@ -123,6 +131,77 @@ std::vector<Role> g_roles;
 fs::path g_dir;
 bool g_loaded = false;
 std::unordered_map<std::string, int64_t> g_lineLastAt;   // a solo's situational line ("GK_SOLO#3"): its own cooldown
+
+// ---- once per save (Kam 12-11) ----
+// Every scene the host starts is spent for that save, for good: a scene by its id ("GK_HJ_02", "NIGHT_01"), a solo
+// line by "<id>#<order>" ("GK_SOLO#1"). Kept in <mod data dir>/hero_chatter_played.txt, one "<save slot, UTF-8>\t<key>"
+// line each, keyed on save_transfer::HostSlot (perfect_cell_days.txt's key). A New Game with no slot yet keeps them in
+// memory, and they go to the file once the slot is named. When every scene is spent the heroes stay quiet.
+std::unordered_set<std::string> g_played;
+std::wstring g_playedSlot;
+bool g_playedRead = false;
+
+std::wstring PlayedFile() {
+    const std::wstring dir = ue_wrap::paths::ModDataDir();
+    return dir.empty() ? std::wstring() : dir + L"\\hero_chatter_played.txt";
+}
+
+std::vector<std::string> ReadPlayedLines() {
+    std::vector<std::string> lines;
+    const std::wstring path = PlayedFile();
+    if (path.empty()) return lines;
+    std::ifstream in(fs::path(path), std::ios::binary);
+    std::string line;
+    while (in && std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) lines.push_back(line);
+    }
+    return lines;
+}
+
+void StorePlayed() {
+    const std::wstring path = PlayedFile();
+    if (g_playedSlot.empty() || path.empty()) return;
+    const std::string key = coop::text::ToUtf8(g_playedSlot) + "\t";
+    std::string bytes;
+    for (const std::string& l : ReadPlayedLines())
+        if (l.compare(0, key.size(), key) != 0) bytes += l + "\n";
+    std::vector<std::string> mine(g_played.begin(), g_played.end());
+    std::sort(mine.begin(), mine.end());
+    for (const std::string& m : mine) bytes += key + m + "\n";
+    const coop::atomic_file::Result r = coop::atomic_file::Write(fs::path(path), bytes, coop::atomic_file::Mode::Replace,
+                                                                 coop::atomic_file::Sync::ToDisk);
+    if (!r.ok())
+        UE_LOGW("hero_chatter: the played scenes were not kept on disk (%s)", coop::atomic_file::Describe(r).c_str());
+}
+
+// Host, every tick: the save slot named (or named anew) -- read that save's spent scenes. Coming from a New Game
+// with no slot, the scenes it spent are kept and written under the new slot (its first save).
+void TrackPlayedSlot() {
+    const std::wstring& slot = coop::save_transfer::HostSlot();
+    if (g_playedRead && slot == g_playedSlot) return;
+    const bool carry = g_playedRead && g_playedSlot.empty() && !slot.empty();
+    if (!carry) g_played.clear();
+    g_playedSlot = slot;
+    g_playedRead = true;
+    if (slot.empty()) {
+        UE_LOGI("hero_chatter: no save slot yet -- the played scenes are kept in memory");
+        return;
+    }
+    const std::string key = coop::text::ToUtf8(slot) + "\t";
+    for (const std::string& l : ReadPlayedLines())
+        if (l.compare(0, key.size(), key) == 0 && l.size() > key.size()) g_played.insert(l.substr(key.size()));
+    UE_LOGI("hero_chatter: save '%ls' has %d scene(s)/line(s) already played -- never again", slot.c_str(),
+            static_cast<int>(g_played.size()));
+    if (carry) StorePlayed();
+}
+
+bool Played(const std::string& key) { return g_played.count(key) != 0; }
+void MarkPlayed(const std::string& key) {
+    if (!g_played.insert(key).second) return;
+    UE_LOGI("hero_chatter: %s played -- spent for this save (%d spent)", key.c_str(), static_cast<int>(g_played.size()));
+    StorePlayed();
+}
 
 std::vector<std::string> SplitTab(const std::string& s) {
     std::vector<std::string> out;
@@ -381,6 +460,7 @@ struct Conv {
     bool on = false;
     int scene = -1;
     bool banter = false;
+    bool casual = false;   // banter, group or a solo's idle line: re-arms the casual clock when it ends
     std::vector<Step> steps;
     size_t next = 0;
     int64_t nextAt = 0;
@@ -390,7 +470,9 @@ Conv g_conv;
 std::atomic<N::Session*> g_session{nullptr};
 int64_t g_lastTickMs = 0;
 int64_t g_nextCheck = 0, g_nextSample = 0;
-int64_t g_lastBanterEnd = 0;
+int64_t g_nextCasualAt = 0;    // 0: armed at the first look; the next casual scene no sooner than this
+int64_t g_lastAnyEnd = 0;      // the end of the last chatter scene of any kind
+bool g_allSpentSaid = false;
 int g_prevHour = -1;
 int g_prevRain = -1;
 int g_prevCell = -1, g_prevLeave = -1;
@@ -432,19 +514,35 @@ const Scene* SoloOf(const std::string& role) {
         if (s.kind == Kind::Solo && !s.lines.empty() && g_lines[s.lines.front()].role == role) return &s;
     return nullptr;
 }
+// Every solo scene of `role`, in their order: <HERO>_SOLO first, then <HERO>_02_SOLO, _03_SOLO ... (shorter id first,
+// then by name).
+std::vector<const Scene*> SolosOf(const std::string& role) {
+    std::vector<const Scene*> out;
+    for (const Scene& s : g_scenes)
+        if (s.kind == Kind::Solo && !s.lines.empty() && g_lines[s.lines.front()].role == role) out.push_back(&s);
+    std::sort(out.begin(), out.end(), [](const Scene* a, const Scene* b) {
+        return a->id.size() != b->id.size() ? a->id.size() < b->id.size() : a->id < b->id;
+    });
+    return out;
+}
 int SoloLine(const Scene& s, int order) {
     for (int li : s.lines)
         if (g_lines[li].order == order) return li;
     return -1;
 }
 
+// Nothing new within kAnyGapMs of the last scene's end (a situation keeps its own trigger, but waits this gap).
+bool AnyGapOk(int64_t now) { return g_lastAnyEnd == 0 || now - g_lastAnyEnd >= Cd(kAnyGapMs); }
+
 void Begin(Scene& s, std::vector<Step> steps, int64_t now, const char* why) {
     if (steps.empty()) return;
     s.lastAt = now;
+    if (s.kind != Kind::Solo) MarkPlayed(s.id);   // a solo is spent line by line (TrySolo)
     g_conv = Conv{};
     g_conv.on = true;
     g_conv.scene = static_cast<int>(&s - g_scenes.data());
     g_conv.banter = s.kind == Kind::Banter || s.kind == Kind::Group;
+    g_conv.casual = g_conv.banter || (s.kind == Kind::Solo && !steps.empty() && g_lines[steps.front().line].order == 1);
     g_conv.steps = std::move(steps);
     g_conv.nextAt = now;
     UE_LOGI("hero_chatter: scene %s begins (%s), %d line(s)", s.id.c_str(), why, static_cast<int>(g_conv.steps.size()));
@@ -465,21 +563,33 @@ int PickLine(const Scene& s, int64_t now, int preferOrder, const std::vector<int
 
 // A solo hero's situational line (2 night, 3 kill, 4 hurt): its own 20 min cooldown. True when it began.
 bool TrySolo(int slot, int order, int64_t now, const char* why) {
-    if (slot < 0 || g_conv.on || !HeroRested(slot, now)) return false;
-    const Scene* so = SoloOf(g_p[slot].role);
+    if (slot < 0 || g_conv.on || !HeroRested(slot, now) || !AnyGapOk(now)) return false;
+    // The hero's first solo scene whose line `order` is not spent yet (<HERO>_SOLO, then <HERO>_02_SOLO, ...).
+    const Scene* so = nullptr;
+    int li = -1;
+    std::string key;
+    for (const Scene* c : SolosOf(g_p[slot].role)) {
+        const int cl = SoloLine(*c, order);
+        if (cl < 0) continue;
+        const std::string ck = c->id + "#" + std::to_string(order);
+        if (Played(ck)) continue;   // once per save
+        so = c;
+        li = cl;
+        key = ck;
+        break;
+    }
     if (!so) return false;
-    const int li = SoloLine(*so, order);
-    if (li < 0) return false;
-    const std::string key = so->id + "#" + std::to_string(order);
-    if (order != 1) {
-        auto it = g_lineLastAt.find(key);
+    if (order != 1) {   // the situational line's cooldown is the hero's, across all their solo scenes
+        const std::string cdKey = g_p[slot].role + "#" + std::to_string(order);
+        auto it = g_lineLastAt.find(cdKey);
         if (it != g_lineLastAt.end() && now - it->second < Cd(kSceneCdMs)) return false;
-        g_lineLastAt[key] = now;
+        g_lineLastAt[cdKey] = now;
     }
     Scene& s = g_scenes[static_cast<size_t>(so - g_scenes.data())];
     const int64_t keepLast = s.lastAt;   // a solo scene's own cooldown is the line's, not the scene's
     Begin(s, {{li, slot}}, now, why);
     s.lastAt = keepLast;
+    MarkPlayed(key);
     return true;
 }
 
@@ -487,7 +597,7 @@ bool TrySolo(int slot, int order, int64_t now, const char* why) {
 std::vector<Scene*> RestedOf(Kind kind, int64_t now) {
     std::vector<Scene*> cands;
     for (Scene& s : g_scenes)
-        if (s.kind == kind && !s.lines.empty() && SceneRested(s, now)) cands.push_back(&s);
+        if (s.kind == kind && !s.lines.empty() && SceneRested(s, now) && !Played(s.id)) cands.push_back(&s);
     std::shuffle(cands.begin(), cands.end(), g_rng);
     return cands;
 }
@@ -496,6 +606,11 @@ std::vector<Scene*> RestedOf(Kind kind, int64_t now) {
 bool TrySituation(Kind kind, int64_t now, const char* why, const std::vector<int>* allowedSlots = nullptr) {
     if (g_conv.on) {
         UE_LOGI("hero_chatter: %s while a conversation runs -- nothing said", why);
+        return false;
+    }
+    if (!AnyGapOk(now)) {
+        UE_LOGI("hero_chatter: %s within %llds of the last scene -- nothing said", why,
+                static_cast<long long>(Cd(kAnyGapMs) / 1000));
         return false;
     }
     for (Scene* s : RestedOf(kind, now)) {
@@ -513,6 +628,11 @@ bool TrySituation(Kind kind, int64_t now, const char* why, const std::vector<int
 bool TryPaired(Kind kind, int64_t now, const char* why, int minSpeakers = 1) {
     if (g_conv.on) {
         UE_LOGI("hero_chatter: %s while a conversation runs -- nothing said", why);
+        return false;
+    }
+    if (!AnyGapOk(now)) {
+        UE_LOGI("hero_chatter: %s within %llds of the last scene -- nothing said", why,
+                static_cast<long long>(Cd(kAnyGapMs) / 1000));
         return false;
     }
     for (Scene* s : RestedOf(kind, now)) {
@@ -673,11 +793,38 @@ void HostKills(int64_t now) {
     }
 }
 
+// The next casual scene: kCasualGapMs + up to kCasualSpreadMs after `from`, and logged.
+void ArmCasual(int64_t from, int64_t now, const char* why) {
+    g_nextCasualAt = from + Cd(kCasualGapMs) + Rand(static_cast<int>(Cd(kCasualSpreadMs)) + 1);
+    UE_LOGI("hero_chatter: next casual scene no sooner than %llds from now (%s); any scene no sooner than %llds",
+            static_cast<long long>((g_nextCasualAt - now) / 1000), why,
+            static_cast<long long>(std::max<int64_t>(0, g_lastAnyEnd == 0 ? 0 : g_lastAnyEnd + Cd(kAnyGapMs) - now) / 1000));
+}
+bool CasualDue(int64_t now) { return !g_conv.on && g_nextCasualAt != 0 && now >= g_nextCasualAt && AnyGapOk(now); }
+
+// Every casual scene and solo line this save has: spent. Logged once; the heroes then stay quiet (no loop).
+void NoteAllSpent() {
+    if (g_allSpentSaid) return;
+    for (const Scene& s : g_scenes) {
+        if (s.lines.empty() || s.kind == Kind::Event) continue;
+        if (s.kind == Kind::Solo) {
+            for (int li : s.lines)
+                if (!Played(s.id + "#" + std::to_string(g_lines[li].order))) return;
+        } else if (!Played(s.id)) {
+            return;
+        }
+    }
+    g_allSpentSaid = true;
+    UE_LOGI("hero_chatter: every scene has played on this save -- the heroes stay quiet now");
+}
+
 void HostBanter(int64_t now) {
-    if (g_conv.on || (g_lastBanterEnd != 0 && now - g_lastBanterEnd < Cd(kBanterGapMs))) return;
+    if (!CasualDue(now)) return;
     std::vector<std::pair<Scene*, std::vector<int>>> ok;
     for (Scene& s : g_scenes) {
-        if ((s.kind != Kind::Banter && s.kind != Kind::Group) || s.lines.empty() || s.roles.size() < 2 || !SceneRested(s, now)) continue;
+        if ((s.kind != Kind::Banter && s.kind != Kind::Group) || s.lines.empty() || s.roles.size() < 2 ||
+            !SceneRested(s, now) || Played(s.id))
+            continue;
         std::vector<int> slots;
         bool fits = true;
         for (const std::string& r : s.roles) {
@@ -708,7 +855,7 @@ void HostSolos(int64_t now) {
             p.nextSoloAt = now + Cd(kSoloMinMs) + Rand(static_cast<int>(Cd(kSoloMaxMs - kSoloMinMs)) + 1);
             continue;
         }
-        if (now < p.nextSoloAt || g_conv.on || !Alone(i)) continue;   // not alone: it waits until they are
+        if (now < p.nextSoloAt || !CasualDue(now) || !Alone(i)) continue;   // not alone: it waits until they are
         if (TrySolo(i, 1, now, "alone a while")) {
             p.nextSoloAt = now + Cd(kSoloMinMs) + Rand(static_cast<int>(Cd(kSoloMaxMs - kSoloMinMs)) + 1);
             return;
@@ -718,11 +865,20 @@ void HostSolos(int64_t now) {
 
 void EndConv(int64_t now, const char* why) {
     if (!g_conv.on) return;
-    if (g_conv.banter) g_lastBanterEnd = now;
+    const bool casual = g_conv.casual;
     UE_LOGI("hero_chatter: scene %s ends (%s)",
             g_conv.scene >= 0 && g_conv.scene < static_cast<int>(g_scenes.size()) ? g_scenes[g_conv.scene].id.c_str() : "?",
             why);
     g_conv = Conv{};
+    g_lastAnyEnd = now;
+    if (casual) {
+        ArmCasual(now, now, "a casual scene ended");
+    } else {
+        UE_LOGI("hero_chatter: next scene of any kind no sooner than %llds from now; next casual in %llds",
+                static_cast<long long>(Cd(kAnyGapMs) / 1000),
+                static_cast<long long>(std::max<int64_t>(Cd(kAnyGapMs), g_nextCasualAt - now) / 1000));
+    }
+    NoteAllSpent();
 }
 
 void HostRunConv(int64_t now) {
@@ -764,7 +920,10 @@ void ResetAll() {
     for (Player& p : g_p) p = Player{};
     g_conv = Conv{};
     g_nextCheck = g_nextSample = 0;
-    g_lastBanterEnd = 0;
+    g_nextCasualAt = 0;
+    g_lastAnyEnd = 0;
+    g_allSpentSaid = false;
+    g_playedRead = false;   // the next world's save slot is read afresh (TrackPlayedSlot)
     g_prevHour = -1;
     g_prevRain = -1;
     g_prevCell = g_prevLeave = -1;
@@ -802,6 +961,7 @@ void Tick() {
     if (!g_loaded) LoadData();
     if (!IsHost() || g_lines.empty()) return;
     if (!coop::players::Registry::Get().Local()) return;   // no world in yet
+    TrackPlayedSlot();
     if (now >= g_nextSample) {
         g_nextSample = now + kSampleMs;
         const bool on = RowOn();
@@ -823,7 +983,7 @@ void Tick() {
         } else if (g_conv.on) {
             EndConv(now, "hero_chatter turned off");
         }
-        if (g_lastBanterEnd == 0) g_lastBanterEnd = now;   // the first banter waits one gap after the world comes in
+        if (g_nextCasualAt == 0) ArmCasual(now, now, "the world came in");   // the first casual scene waits one gap
     }
     if (now >= g_nextCheck) {
         g_nextCheck = now + kCheckMs;

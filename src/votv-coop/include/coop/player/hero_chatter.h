@@ -5,14 +5,17 @@
 // scene) and roles.tsv (role -> the skin name prefix that wears it). The host alone decides: every ~8 s it looks at the
 // players' heroes and where they stand, and starts at most one conversation world-wide at a time:
 //   - banter: a scene whose heroes are all present, within 15 m of each other, alive and out of combat (no damage in
-//     the last 10 s); per scene 20 min, per hero 90 s, and 60 s between two banters;
+//     the last 10 s); per hero 90 s, and 9-13 min between two casual scenes (banter, group, a solo's idle line);
 //   - situations: the night falling, a signal caught, rain starting, Perfect Cell arriving and leaving -- one line of
 //     that scene by a hero who is present; a player under 25% health with a hero within 15 m, and a creature gone
 //     within 15 m of a player (a kill witnessed) -- one line by a nearby hero;
-//   - solos (<ROLE>_SOLO): a hero alone (no player within 15 m) says line 1 every 5-10 min, line 2 at nightfall when
+//   - solos (<ROLE>_SOLO): a hero alone (no player within 15 m) says line 1 after 10-20 min, line 2 at nightfall when
 //     no night scene line fits, line 3 after a kill nobody else saw, line 4 when hurt below 25% alone.
 // Each line is sent as a HeroChat cue (scene, order, speaker slot); every peer plays it through hero_voice's chatter
 // path at the speaker's body (silent at 30 m) and shows "<Hero>: <text>" as a passing chat line when within 30 m.
+// Once per save (Kam 12-11): every scene (a solo line by line) plays once for good on that save -- kept on the host
+// in <mod data dir>\hero_chatter_played.txt keyed by save slot -- and when all are spent the heroes stay quiet. No
+// scene starts within 5 min of the last one's end. Clients only play the host's cues (OnCue), never pick their own.
 // The next line starts after the clip's duration + 0.4 s; a line whose speaker left, or that has no clip, is skipped;
 // a speaker's death ends the conversation. VOTVCOOP_CHATTER_TEST=1 on the host makes every cooldown 10x shorter.
 // The [player] hero_chatter row turns it off (on the host: nobody talks; on a client: nothing is heard). Game thread.
