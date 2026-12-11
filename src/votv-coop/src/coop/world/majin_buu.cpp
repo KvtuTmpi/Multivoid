@@ -216,7 +216,7 @@ constexpr int64_t kTestAfterMs = 20000;       // VOTVCOOP_BUU_TEST: this long af
 // daily roll (nobody there: no visit yet) and the BUU_GOKU pick (no Goku there: no talk, "buu_goku" stays unmarked).
 constexpr float kBuuEarshotCm = 3000.f;       // hero_voice's kRangeCm: his BUU_* lines (ChatPlayAt, no range given)
                                               // and Goku's (ChatPlay at his body) are silent at 30 m, linear
-constexpr float kPerimeterMarginCm = 2000.f;  // the fence and yard round the base and the door path (an estimate)
+constexpr float kPerimeterMarginCm = 6000.f;  // the fence and yard round the base and the door path (an estimate)
 constexpr float kPerimeterZMin = 5600.f, kPerimeterZMax = 7600.f;   // the yard's ground up to the roof
 
 // ---- who is who (hero_chatter's roles.tsv prefixes) ----
