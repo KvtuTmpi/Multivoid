@@ -4680,6 +4680,9 @@ inline constexpr uint8_t kBuuSceneLast   = kBuuSceneReact;
 // vegeta_drop's clip ids: Piccolo's in the low 4 bits, Krillin's in the high 4. Scenes: chatter.tsv's PK_*.
 inline constexpr uint8_t kStoryEventPk = 2;     // coop/world/vegeta_drop (the PK visit)
 inline constexpr uint8_t kPkSpeakerKrillin = 0xFE;
+// The PK visit's second visitor pose (Kam 12-11: "2 diff entities"): x, y, z Krillin's own feet, yaw his own facing,
+// phase / clip / clipSeq / eventMs as the pose cue's. Krillin is placed apart from Piccolo once they land.
+inline constexpr uint8_t kStoryOpPose2 = 6;
 inline constexpr uint8_t kPkSceneArrive   = 0;  // PK_ARRIVE 1-3: they call for someone to come get the food
 inline constexpr uint8_t kPkSceneMeetJack = 1;  // PK_MEET_JACK: a Handsome Jack walks up (JACK at that body)
 inline constexpr uint8_t kPkSceneMeetMiku = 2;  // PK_MEET_MIKU

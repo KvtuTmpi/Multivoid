@@ -138,8 +138,20 @@ constexpr float kPkClipSec[2][kClips] = {
 };
 constexpr float kKindHeightCm[kKinds] = {187.4f, 231.4f, 128.3f};   // native cm (Vegeta's kHeightCm; pk: turban in)
 constexpr float kKindChestCm[kKinds] = {140.f, 170.f, 95.f};        // a line's place over the feet (kChestAboveFeet)
+// Each copy's scale (Kam 12-11 "he looks very small next to Piccolo"). Kakarot sets no per-character scale: its
+// AT_Character_cpl006_BP (Krillin) / cpl011_BP (Piccolo) leave the mesh at 1.0 and differ only in the capsule
+// (half-height 70 / 110 cm), so its own ratio is the meshes' 128.3 / 231.4 = 0.55. Canon instead (Krillin 153 cm,
+// Piccolo 226 cm, ratio 0.677): Krillin x1.221 -> 156.7 cm next to Piccolo's 231.4.
+constexpr float kKindScale[kKinds] = {1.f, 1.f, (153.f / 226.f) * 231.4f / 128.3f};
 constexpr float kPkSideCm = 160.f;        // Krillin stands this far to Piccolo's right (his own frame), flying too
 constexpr float kPkBackCm = 40.f;         // ...and this far behind
+// Krillin's Hand (C006A_CKG_Hand01) holds both feet 28.5 cm over his stand's (foot_z_min 34.7 vs StandV01Loop 6.2,
+// pk_event/out/krillin_clips.json): his copy goes down that much (x his scale) while it plays.
+constexpr float kKrillinHandDropCm = 28.5f;
+// His own spot once they land (Kam 12-11 "they should be 2 diff entities"): his own ground, no wall between them, room
+// over his head; else the other side, closer, or behind.
+constexpr float kPkSpotDzCm = 60.f;       // his ground within this of Piccolo's (never the garage roof, never a pit)
+constexpr float kPkTurnDegS = 220.f;      // his own turn toward who he faces
 static_assert(kClips <= 16, "the PK cue packs two clip ids in one byte");
 
 // ---- the places (UE cm; map_snapshots/actors_all_1117) ----
@@ -756,6 +768,10 @@ struct Copy {
     float feetOffset2 = 0.f;
     uint8_t clip2 = kFlyLoop;     // Krillin's clip (clipSeq is shared: a non-looping clip restarts on a bump)
     uint8_t shownClip2 = 0xFF, shownSeq2 = 0;
+    // Krillin's own feet and facing (the host's run; a client eases toward the host's kStoryOpPose2 once one came).
+    Pt k2Pos{}, k2Target{};
+    float k2Yaw = 0.f, k2TargetYaw = 0.f;
+    bool k2Synced = false;        // CLIENT: a Pose2 came (else he follows Piccolo's frame, as in flight)
     uint8_t voiceOf = N::kVegSpeakerVegeta;   // whose copy the placed line follows (Piccolo / Krillin)
 };
 Copy g_c;
@@ -839,6 +855,8 @@ struct Run {
     // the substitute (Kam 12-11)
     int pkArriveSaid = 0;         // PK_ARRIVE lines said (1..3)
     bool pkArriveOn = false;      // PK_ARRIVE may be said this visit (not spent in this save)
+    bool k2Anchored = false;      // Krillin's own spot is fixed (from the descent on): he no longer orbits Piccolo
+    Pt k2Land{}, k2From{};        // his own ground spot, and where his descent began
     int pkGokuPending = -1;       // a Goku came mid-meet: his talk once the meet is said out
     uint8_t pkTalker = 0;         // who says the running line (kStorySpeakerVisitor / kPkSpeakerKrillin / a slot)
 };
@@ -1076,21 +1094,25 @@ Pt KrillinAt(const Pt& feet, float yaw) {
 
 // The feet of the copy that says a visitor line (`speaker`: Krillin's byte, else the main copy).
 Pt VisitorFeet(uint8_t speaker) {
-    return g_c.pk && speaker == N::kPkSpeakerKrillin ? KrillinAt(g_c.pos, g_c.yaw) : g_c.pos;
+    return g_c.pk && speaker == N::kPkSpeakerKrillin ? g_c.k2Pos : g_c.pos;
 }
 float VisitorChest(uint8_t speaker) {
-    return kKindChestCm[g_c.pk ? (speaker == N::kPkSpeakerKrillin ? kKindKrillin : kKindPiccolo) : kKindVegeta];
+    const uint8_t kind = g_c.pk ? (speaker == N::kPkSpeakerKrillin ? kKindKrillin : kKindPiccolo) : kKindVegeta;
+    return kKindChestCm[kind] * kKindScale[kind];
 }
 
+// Piccolo / Vegeta at `feet` facing `yaw`; Krillin at his own g_c.k2Pos / k2Yaw (the PK visit).
 void PlaceActor(const Pt& feet, float yaw) {
     if (ActorLive()) {
         E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + g_c.feetOffset});
         E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
     }
     if (g_c.pk && Actor2Live()) {
-        const Pt k = KrillinAt(feet, yaw);
-        E::SetActorLocation(g_c.actor2, ue_wrap::FVector{k.x, k.y, k.z + g_c.feetOffset2});
-        E::SetActorRotation(g_c.actor2, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+        const Pt& k = g_c.k2Pos;
+        const float hand = g_c.clip2 == kHand && g_c.shownClip2 == kHand
+                               ? kKrillinHandDropCm * kKindScale[kKindKrillin] : 0.f;
+        E::SetActorLocation(g_c.actor2, ue_wrap::FVector{k.x, k.y, k.z + g_c.feetOffset2 - hand});
+        E::SetActorRotation(g_c.actor2, ue_wrap::FRotator{0.f, g_c.k2Yaw + kYawOffset, 0.f});
     }
 }
 
@@ -1207,13 +1229,15 @@ bool SpawnOne(uint8_t kind, const Pt& feet, void*& outActor, int32_t& outIdx, vo
     outIdx = R::InternalIndexOf(actor);
     outComp = comp;
     E::SetActorEnableCollision(actor, false);   // a visitor: no player is blocked by his bounds
-    E::SetActorScale3D(actor, ue_wrap::FVector{1.f, 1.f, 1.f});
+    const float sc = kKindScale[kind];   // the bounds below are read at this scale: the feet offset matches it
+    E::SetActorScale3D(actor, ue_wrap::FVector{sc, sc, sc});
     ue_wrap::FVector o{}, ext{};
     outFeet = 0.f;
     const Pt at = PlaceOf(actor);
     if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) outFeet = at.z - (o.Z - ext.Z);
-    UE_LOGI("vegeta_drop: the %ls copy stands (%p), bounds %.0f cm tall (native %.0f), feet %.0f cm under its origin",
-            kKindMesh[kind], actor, 2.f * ext.Z, kKindHeightCm[kind], outFeet);
+    UE_LOGI("vegeta_drop: the %ls copy stands (%p), scale %.3f, bounds %.0f cm tall (native %.0f x scale = %.0f), feet "
+            "%.0f cm under its origin",
+            kKindMesh[kind], actor, sc, 2.f * ext.Z, kKindHeightCm[kind], kKindHeightCm[kind] * sc, outFeet);
     LoadAnims(kind);
     return true;
 }
@@ -1234,7 +1258,7 @@ void SpawnCopy(const Pt& feet) {
     if (g_c.pk && !Actor2Live()) {   // Krillin beside him (his own pak mesh; a miss leaves Piccolo alone)
         bool missing2 = false;
         g_c.actor2 = nullptr;
-        if (!SpawnOne(kKindKrillin, KrillinAt(feet, g_c.yaw), g_c.actor2, g_c.actor2Idx, g_c.comp2, g_c.feetOffset2,
+        if (!SpawnOne(kKindKrillin, g_c.k2Pos, g_c.actor2, g_c.actor2Idx, g_c.comp2, g_c.feetOffset2,
                       missing2))
             g_c.actor2 = nullptr;
         g_c.shownClip2 = 0xFF;
@@ -1252,6 +1276,7 @@ void BeginLocal(const Pt& feet, uint32_t eventMs, bool pk = false) {
     g_c.pk = pk;
     g_c.startAt = NowMs() - static_cast<int64_t>(eventMs);
     g_c.pos = g_c.target = feet;
+    g_c.k2Pos = g_c.k2Target = KrillinAt(feet, g_c.yaw);
     SpawnCopy(feet);
     UE_LOGI("vegeta_drop: the %s visit began here at %u ms of its clock", pk ? "Piccolo + Krillin" : "Vegeta", eventMs);
 }
@@ -1373,6 +1398,20 @@ void TickCopy(int64_t dtMs, bool host) {
         g_c.pos.z += (g_c.target.z - g_c.pos.z) * k;
         const float dy = std::fmod(g_c.targetYaw - g_c.yaw + 540.f, 360.f) - 180.f;
         g_c.yaw += dy * k;
+        if (g_c.pk) {   // Krillin: toward the host's own pose of him, else beside Piccolo as in flight
+            if (!g_c.k2Synced) {
+                g_c.k2Pos = KrillinAt(g_c.pos, g_c.yaw);
+                g_c.k2Yaw = g_c.yaw;
+            } else {
+                const float d2 = Dist3D(g_c.k2Pos, g_c.k2Target);
+                const float k2 = d2 > 3000.f ? 1.f : std::min(1.f, static_cast<float>(dtMs) / 1000.f * 10.f);
+                g_c.k2Pos.x += (g_c.k2Target.x - g_c.k2Pos.x) * k2;
+                g_c.k2Pos.y += (g_c.k2Target.y - g_c.k2Pos.y) * k2;
+                g_c.k2Pos.z += (g_c.k2Target.z - g_c.k2Pos.z) * k2;
+                const float dy2 = std::fmod(g_c.k2TargetYaw - g_c.k2Yaw + 540.f, 360.f) - 180.f;
+                g_c.k2Yaw += dy2 * k2;
+            }
+        }
     }
     if (g_c.pk && !Actor2Live() && g_c.actor2) {   // Krillin gone under us: made again with Piccolo's next spawn
         g_c.actor2 = nullptr;
@@ -1525,6 +1564,20 @@ void Send(const N::VegetaEventPayload& p, int onlySlot = -1) {
     }
     if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::VegetaEvent, &p, sizeof(p));
     else s->SendReliable(N::ReliableKind::VegetaEvent, &p, sizeof(p));
+}
+
+// HOST (the PK visit): Krillin's own pose, beside each pose cue of Piccolo's.
+void SendPose2(int onlySlot = -1) {
+    auto* s = Sess();
+    if (!g_c.pk || !s || !s->connected()) return;
+    N::StoryEventPayload sp = ToStory(PoseNow(N::kVegOpPose));
+    sp.op = N::kStoryOpPose2;
+    sp.x = g_c.k2Pos.x;
+    sp.y = g_c.k2Pos.y;
+    sp.z = g_c.k2Pos.z;
+    sp.yaw = g_c.k2Yaw;
+    if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::StoryEvent, &sp, sizeof(sp));
+    else s->SendReliable(N::ReliableKind::StoryEvent, &sp, sizeof(sp));
 }
 
 // The main copy's clip (Vegeta / Piccolo); on the PK visit Krillin mirrors it (flight, landing, take-off) unless
@@ -1712,7 +1765,7 @@ void HostThrowBox(ThrowHow how) {
     }
     // The aim: a spot short of the Goku he came for when he is near, else the pad; on the ground there. The PK visit:
     // from Krillin's hand.
-    const Pt me = g_c.pk ? KrillinAt(g_c.pos, g_c.yaw) : g_c.pos;
+    const Pt me = g_c.pk ? g_c.k2Pos : g_c.pos;
     Pt aim = g_r.bay;
     bool atGoku = false;
     Pt goku{};
@@ -2211,6 +2264,8 @@ void HostStart(const Player& goku, uint8_t scene, const char* why, bool persist,
     }
     BeginLocal(g_r.from, 0, pk);
     g_c.yaw = YawTo(g_r.from, g_r.hover);
+    g_c.k2Pos = KrillinAt(g_c.pos, g_c.yaw);
+    g_c.k2Yaw = g_c.yaw;
     SetPhase(kPhFlyIn);
     SetClip(kFlyLoop, true);
     Send(PoseNow(N::kVegOpStart));
@@ -2682,7 +2737,7 @@ void PkTalkDone(int64_t ms) {
 // Miku and Link their own scene (spent: PK_MEET_ANY), anyone else PK_MEET_ANY; a spent scene: met, no lines.
 void PkMaybeStartMeet(int64_t ms) {
     if (g_r.meetSlot >= 0 || ms < g_r.waitLineEnd || ms < g_r.meetFreeAt || ms < g_r.lineEndAt) return;
-    const Pt kri = KrillinAt(g_c.pos, g_c.yaw);
+    const Pt kri = g_c.k2Pos;
     const Other* pick = nullptr;
     float pd = 1e30f;
     const std::vector<Other> others = LiveOthers();
@@ -2858,6 +2913,139 @@ void PkTalkTick(int64_t ms) {
     }
 }
 
+// ---- Krillin as his own visitor (HOST; Kam 12-11: "they should be 2 diff entities", "Krillin is clipping") ----
+
+// The walkable ground under `p` near `refZ` (a short trace from 1.5 m over it: a roof or an overhang over the spot is
+// not his ground).
+bool KrillinGround(const Pt& p, float refZ, float& z) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    const ue_wrap::FVector a{p.x, p.y, refZ + 150.f}, b{p.x, p.y, refZ - 300.f};
+    void* bodies[coop::players::kMaxPeers];
+    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    const uint8_t statDyn[] = {0, 1};
+    ue_wrap::trace::Hit h;
+    if (!ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, 2, bodies, nBodies, &h) || !h.blocked ||
+        !std::isfinite(h.point.Z) || h.normal.Z < kWalkableNormalZ)
+        return false;
+    z = h.point.Z;
+    return true;
+}
+
+// A line between two points is clear of level geometry and props (-1, could not trace: taken as clear).
+bool LineClear(const Pt& a, const Pt& b) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return true;
+    return ue_wrap::trace::LineBlockedStatDyn(ctx, ue_wrap::FVector{a.x, a.y, a.z}, ue_wrap::FVector{b.x, b.y, b.z}) != 1;
+}
+
+// His own spot beside Piccolo landing at `land` facing `yaw`: his own ground (within kPkSpotDzCm of Piccolo's), nothing
+// between them at knee and chest height, room over his head. The right side first, then the left, closer, behind.
+Pt PlanKrillinSpot(const Pt& land, float yaw) {
+    const float r = yaw * 3.14159265f / 180.f;
+    const float fx = std::cos(r), fy = std::sin(r), rx = -fy, ry = fx;
+    const float tall = kKindHeightCm[kKindKrillin] * kKindScale[kKindKrillin];
+    struct Off { float side, back; };
+    const Off offs[] = {{kPkSideCm, kPkBackCm}, {-kPkSideCm, kPkBackCm}, {130.f, 90.f}, {-130.f, 90.f}, {0.f, 170.f}};
+    Pt firstGround{};
+    bool haveFirst = false;
+    for (const Off& o : offs) {
+        Pt p{land.x + rx * o.side - fx * o.back, land.y + ry * o.side - fy * o.back, land.z};
+        float gz = 0.f;
+        if (!KrillinGround(p, land.z, gz) || std::fabs(gz - land.z) > kPkSpotDzCm) continue;
+        p.z = gz;
+        if (!haveFirst) { firstGround = p; haveFirst = true; }
+        bool clear = true;
+        for (float h : {45.f, 0.75f * tall}) {   // knee, chest: from Piccolo's middle to a little past his
+            const float dx = p.x - land.x, dy = p.y - land.y, dl = std::max(1.f, std::sqrt(dx * dx + dy * dy));
+            const Pt past{p.x + dx / dl * 40.f, p.y + dy / dl * 40.f, p.z + h};
+            if (!LineClear(Pt{land.x, land.y, land.z + h}, past)) clear = false;
+        }
+        if (clear && !LineClear(Pt{p.x, p.y, p.z + 30.f}, Pt{p.x, p.y, p.z + tall + 10.f})) clear = false;
+        if (!clear) continue;
+        UE_LOGI("vegeta_drop: Krillin's own spot (%.0f, %.0f, %.0f): side %.0f back %.0f, ground %+.0f cm from Piccolo's",
+                p.x, p.y, p.z, o.side, o.back, gz - land.z);
+        return p;
+    }
+    if (haveFirst) {
+        UE_LOGW("vegeta_drop: no clear spot beside Piccolo -- Krillin on his own ground at (%.0f, %.0f, %.0f)",
+                firstGround.x, firstGround.y, firstGround.z);
+        return firstGround;
+    }
+    UE_LOGW("vegeta_drop: no ground found beside Piccolo -- Krillin at Piccolo's height");
+    return KrillinAt(land, yaw);
+}
+
+// The way Krillin faces once down: the Goku in the talk, the player met, else the nearest player within 30 m, else
+// Piccolo's way.
+float KrillinFaceYaw() {
+    const Pt& me = g_c.k2Pos;
+    Pt at{};
+    if (g_c.phase == kPhTalk && g_r.gokuSlot >= 0 && BodyAt(g_r.gokuSlot, at) && Dist2D(me, at) > 30.f)
+        return YawTo(me, at);
+    if (g_r.meetSlot >= 0 && BodyAt(g_r.meetSlot, at) && Dist2D(me, at) > 30.f) return YawTo(me, at);
+    void* bodies[coop::players::kMaxPeers];
+    const int n = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    float best = 3000.f;
+    bool found = false;
+    for (int i = 0; i < n; ++i) {
+        if (!bodies[i] || !R::IsLive(bodies[i])) continue;
+        const Pt b = PlaceOf(bodies[i]);
+        const float d = Dist2D(me, b);
+        if (d > 30.f && d < best) { best = d; at = b; found = true; }
+    }
+    return found ? YawTo(me, at) : g_c.yaw;
+}
+
+// Turns `yaw` toward `want` at kPkTurnDegS.
+float TurnToward(float yaw, float want, int64_t dtMs) {
+    const float d = std::fmod(want - yaw + 540.f, 360.f) - 180.f;
+    const float step = kPkTurnDegS * static_cast<float>(dtMs) / 1000.f;
+    return yaw + std::clamp(d, -step, step);
+}
+
+// At the top of the descent: his spot is planned once (Piccolo's landing spot and the way he will face there).
+void AnchorKrillin() {
+    if (!g_c.pk || g_r.k2Anchored) return;
+    g_r.k2From = g_c.k2Pos;
+    g_r.k2Land = PlanKrillinSpot(g_r.land, WaitFaceYaw());
+    g_r.k2Anchored = true;
+}
+
+// HOST, every tick of the PK visit: Krillin's own feet and facing. In flight in he keeps Piccolo's frame; from the
+// descent on his place is his own (his spot, then risen and flown off by Piccolo's own travel, never turned with him).
+void HostKrillin(int64_t dtMs) {
+    if (!g_c.pk) return;
+    const int64_t inPhase = EventMs() - g_r.phaseAt;
+    if (!g_r.k2Anchored) {
+        g_c.k2Pos = KrillinAt(g_c.pos, g_c.yaw);
+        g_c.k2Yaw = TurnToward(g_c.k2Yaw, g_c.yaw, dtMs * 3);
+        return;
+    }
+    switch (g_c.phase) {
+    case kPhDescend: {
+        const float t = Smooth(std::min(1.f, static_cast<float>(inPhase) / static_cast<float>(kDescendMs)));
+        g_c.k2Pos = Pt{g_r.k2From.x + (g_r.k2Land.x - g_r.k2From.x) * t, g_r.k2From.y + (g_r.k2Land.y - g_r.k2From.y) * t,
+                       g_r.k2From.z + (g_r.k2Land.z - g_r.k2From.z) * t};
+        g_c.k2Yaw = TurnToward(g_c.k2Yaw, KrillinFaceYaw(), dtMs);
+        break;
+    }
+    case kPhFlyOut:   // alongside, as far from Piccolo as he stood
+        g_c.k2Pos = Pt{g_c.pos.x + g_r.k2Land.x - g_r.land.x, g_c.pos.y + g_r.k2Land.y - g_r.land.y,
+                       g_c.pos.z + g_r.k2Land.z - g_r.land.z};
+        g_c.k2Yaw = TurnToward(g_c.k2Yaw, g_c.yaw, dtMs);
+        break;
+    case kPhFloatUp:
+        g_c.k2Pos = Pt{g_r.k2Land.x + g_c.pos.x - g_r.land.x, g_r.k2Land.y + g_c.pos.y - g_r.land.y,
+                       g_r.k2Land.z + g_c.pos.z - g_r.land.z};
+        break;
+    default:   // down (the wait, the talk): his own spot, his own facing
+        g_c.k2Pos = g_r.k2Land;
+        g_c.k2Yaw = TurnToward(g_c.k2Yaw, KrillinFaceYaw(), dtMs);
+        break;
+    }
+}
+
 void HostRun(int64_t dtMs) {
     const int64_t ms = EventMs();
     const int64_t inPhase = ms - g_r.phaseAt;
@@ -2884,6 +3072,7 @@ void HostRun(int64_t dtMs) {
         const float step = kFlySpeed * static_cast<float>(dtMs) / 1000.f;
         if (d <= std::max(step, 5.f)) {
             g_c.pos = g_r.hover;
+            AnchorKrillin();   // the PK visit: Krillin's own spot, fixed from here on
             SetPhase(kPhDescend);
             SetClip(kFloatDown, true);
             break;
@@ -3127,6 +3316,7 @@ void HostRun(int64_t dtMs) {
     default:
         break;
     }
+    if (g_c.active) HostKrillin(dtMs);
 }
 
 // ---- the trigger (host) ----
@@ -3386,6 +3576,7 @@ void Tick() {
             if (g_c.active && now - g_c.lastPoseAt >= kPoseEveryMs) {
                 g_c.lastPoseAt = now;
                 Send(PoseNow(N::kVegOpPose));
+                SendPose2();
             }
         }
     }
@@ -3481,7 +3672,19 @@ void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
 void OnStoryCue(const coop::net::StoryEventPayload& sp) {
     auto* s = Sess();
     if (!s || s->role() == N::Role::Host || sp.event != N::kStoryEventPk) return;
-    if (sp.op != N::kStoryOpStart && sp.op != N::kStoryOpPose && sp.op != N::kStoryOpLine && sp.op != N::kStoryOpEnd)
+    if (sp.op == N::kStoryOpPose2) {   // Krillin's own pose (his visit's copy comes with Piccolo's cues)
+        const bool ok = std::isfinite(sp.x) && std::isfinite(sp.y) && std::isfinite(sp.z) && std::isfinite(sp.yaw) &&
+                        std::fabs(sp.x) <= 1e7f && std::fabs(sp.y) <= 1e7f && std::fabs(sp.z) <= 1e7f;
+        if (!ok || !g_c.active || !g_c.pk) return;
+        g_c.k2Target = Pt{sp.x, sp.y, sp.z};
+        g_c.k2TargetYaw = sp.yaw;
+        if (!g_c.k2Synced) {   // the first: from where he stands here now
+            g_c.k2Synced = true;
+            if (Dist3D(g_c.k2Pos, g_c.k2Target) > 3000.f) { g_c.k2Pos = g_c.k2Target; g_c.k2Yaw = sp.yaw; }
+        }
+        return;
+    }
+    if (sp.op !=N::kStoryOpStart && sp.op != N::kStoryOpPose && sp.op != N::kStoryOpLine && sp.op != N::kStoryOpEnd)
         return;
     if (sp.op == N::kStoryOpLine && sp.scene > N::kPkSceneLast) return;
     N::VegetaEventPayload p{};
@@ -3503,6 +3706,7 @@ void OnStoryCue(const coop::net::StoryEventPayload& sp) {
 void QueueConnectBroadcastForSlot(int slot) {
     if (!IsHost() || !g_c.active || g_c.phase == kPhEnded) return;
     Send(PoseNow(N::kVegOpStart), slot);
+    SendPose2(slot);
     UE_LOGI("vegeta_drop: joiner slot %d told of the visit in progress (phase %u, %u ms in)", slot,
             static_cast<unsigned>(g_c.phase), static_cast<unsigned>(EventMs()));
 }
