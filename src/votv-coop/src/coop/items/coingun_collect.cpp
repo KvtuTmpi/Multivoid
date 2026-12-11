@@ -16,6 +16,7 @@
 #include "coop/element/intent_authority.h"   // may this sender name this coin
 #include "coop/element/registry.h"
 #include "coop/net/protocol.h"
+#include "coop/player/hero_passives.h"   // CoinSellerScope: whose collect a coin's credit is
 #include "coop/player/players_registry.h"   // IsLocal, IsPuppet: who tripped the coin
 #include "coop/player/roster_ledger.h"   // PerSlotState: throttles that leave with their sender
 #include "coop/net/session.h"
@@ -382,7 +383,11 @@ void OnCoinCollect(const uint8_t* payload, int len, uint8_t senderSlot, void* lo
     // `action` is inert (kCoinCollectAction).
     f.Set<void*>(L"player", localPlayer);
     f.Set<uint8_t>(L"action", kCoinCollectAction);
-    const bool dispatched = ue_wrap::Call(coin, f);
+    bool dispatched;
+    {
+        const coop::hero_passives::CoinSellerScope seller(senderSlot);   // the credit is the collector's (Jack's bonus)
+        dispatched = ue_wrap::Call(coin, f);
+    }
 
     int32_t after = 0;
     const bool haveAfter = ue_wrap::economy::ReadPoints(&after);

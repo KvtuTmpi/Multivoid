@@ -111,6 +111,8 @@
 #include "coop/session/join_beacon.h"
 #include "coop/interactables/grime_sync.h"
 #include "coop/interactables/interactable_sync.h"
+#include "coop/player/hero_chatter.h"
+#include "coop/player/hero_voice.h"
 #include "coop/interactables/atv_part_intent.h"  // a client's work on an ATV's wheels, spare and battery
 #include "coop/interactables/atv_passenger.h"
 #include "coop/interactables/atv_sync.h"
@@ -273,6 +275,8 @@ void Install(coop::net::Session& session) {
     coop::fuse_tower_rows::Install(&session);  // the towers roll and judge on the host: their rows to every peer
     coop::fuse_tower_ops::Install(&session);  // a client's presses and fuse claims, and its refused rolls
     coop::atv_sync::Install(&session);  // ATV body pose (the syncer the host assigned streams a keyed pose)
+    coop::hero_voice::SetSession(&session);  // where this player's own hero voice cues go
+    coop::hero_chatter::SetSession(&session);  // HOST: where the hero chatter lines go
     coop::atv_part_intent::Install(&session);  // a client's wheel, spare and battery work: the four ATV_C watches
     coop::atv_trunk_sync::Install(&session);  // an ATV's trunk: the host's inventory component, mirrored on the clients
     coop::drone_sync::Install(&session);  // delivery drone body pose (host-authoritative singleton)

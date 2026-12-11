@@ -116,6 +116,31 @@ const wchar_t* BuiltinSkinPath(const std::string& name) {
     return nullptr;
 }
 
+std::string HeroFamily(const std::string& skin) {
+    if (skin.empty() || skin == kNativeSkinName || BuiltinSkinPath(skin)) return {};
+    for (const auto& b : kSkinBundles)   // the scientists: ordinary, shared bodies
+        for (const char* const* m = b.members; *m; ++m)
+            if (skin == *m) return {};
+    // One hero, many skins: every skin under a prefix is the same character. Lower-case compare, since a
+    // pak stem may arrive in any case.
+    struct HeroPrefix { const char* prefix; const char* family; };
+    static constexpr HeroPrefix kHeroFamilies[] = {
+        { "goku_kakarot_",       "goku" },          // skin01 + the Super Saiyan ssj_01
+        { "hatsune_miku_",       "miku" },
+        { "hd2_helldiver_",      "helldiver" },
+        { "halo3_masterchief",   "masterchief" },
+        { "bl2_handsomejack",    "handsomejack" },
+        { "cs2_counterterror",   "counterterrorist" },
+        { "oot_link_",           "link" },
+    };
+    std::string lower = skin;
+    for (char& c : lower)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    for (const auto& h : kHeroFamilies)
+        if (lower.rfind(h.prefix, 0) == 0) return h.family;
+    return lower;   // an unknown pak skin is a hero of its own
+}
+
 std::vector<std::wstring> PakDirs();  // defined below (the LogicMods subdir scan)
 
 std::string PickRandomStarterSkin() {

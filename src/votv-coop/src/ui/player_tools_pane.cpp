@@ -33,6 +33,8 @@ void RenderMyself() {
     if (ImGui::Button(l10n::Label(l10n::T("Unstuck"), "unstuck"))) coop::cheats::self_teleport::Unstuck();
     ImGui::SameLine();
     ImGui::TextDisabled("%s", l10n::T("(Unstuck lifts you 1.5 m straight up)"));
+    if (ImGui::Button(l10n::Label(l10n::T("Teleport to the Control Center"), "tp_control_center")))
+        coop::cheats::self_teleport::ToControlCenter();
 
     ImGui::SeparatorText(l10n::Label(l10n::T("Tools the host grants"), "myself_grants"));
     if (LG::Has(G::Projected::Freecam)) {

@@ -6,7 +6,8 @@
 // player's food for eight, not eight times). The game multiplies its hunger tick by mainPlayer_C's
 // foodDraining, which only the ariral vaccine's effect writes; each peer writes the scaled value on its
 // own player while the value is the game's default or this module's last write, and leaves it alone
-// while an effect is driving it. Stamina and sleep are untouched.
+// while an effect is driving it. Stamina and sleep are untouched. The worn hero's hunger factor
+// (hero_passives::FoodFactor, Goku 2x) multiplies the same value here, so it has one writer.
 
 #pragma once
 

@@ -9,6 +9,7 @@
 #include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/player/goku_quirks.h"
 #include "coop/player/players_registry.h"
 
 #include "ue_wrap/core/class_reask.h"
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <cstring>
 #include <cwchar>
+#include <optional>
 #include <string>
 
 namespace coop::player_hit {
@@ -169,6 +171,8 @@ void Apply(const coop::net::PlayerHitPayload& p) {
     bool ok = false;
     {
         const ApplyScope scope;
+        std::optional<coop::goku_quirks::CellHitScope> cell;   // Perfect Cell's hit: his own rules on Goku
+        if (p.cue == coop::net::kPlayerHitCueCell) cell.emplace();
         if (p.verb == coop::net::kPlayerHitVerbAddDamage)
             ok = EN::InvokeAddDamage(body, source, p.damage, Vec(p.v0));
         else

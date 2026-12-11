@@ -293,7 +293,13 @@ bool ApplyGrabToLocalPlayer(void* wispActor, void* localPlayer) {
 
 bool ReleaseGrabOnLocalPlayer(void* localPlayer) {
     if (!localPlayer || !R::IsLive(localPlayer)) return false;
-    if (g_grabStateResolve.load(std::memory_order_acquire) != 1) return false;  // never grabbed
+    // Resolved on demand: on the host and in single player the wisp's own graph grabs player 0,
+    // so ApplyGrabToLocalPlayer (the only other resolver) never ran there.
+    if (!EnsureGrabStateResolved(localPlayer)) return false;
+    void* parent = nullptr;
+    ue_wrap::engine::GetAttachParentActor(localPlayer, parent);
+    const bool held = (*(reinterpret_cast<uint8_t*>(localPlayer) + g_heldByte) & g_heldMask) != 0;
+    if (!held && !(parent && IsKillerWisp(parent))) return false;  // nothing holds him: no-op
     ue_wrap::engine::DetachActorFromParent(localPlayer);
     CallSetMovementMode(localPlayer, kMOVE_Walking);
     WriteBit(localPlayer, g_heldByte, g_heldMask, false);
@@ -303,6 +309,14 @@ bool ReleaseGrabOnLocalPlayer(void* localPlayer) {
     if (lagComp && R::IsLive(lagComp))
         WriteBit(lagComp, g_pawnCtrlByte, g_pawnCtrlMask, true);
     UE_LOGI("wisp: ReleaseGrab -- local player detached, movement + camera flags restored");
+    return true;
+}
+
+bool MarkKilledAndReleased(void* wisp) {
+    if (!wisp || !EnsureResolved() || !IsKillerWisp(wisp)) return false;
+    // Plain BP bools, written inline by the graph (LetBool): the byte write is its own mechanism.
+    *reinterpret_cast<bool*>(reinterpret_cast<uint8_t*>(wisp) + g_killedOff) = true;
+    *reinterpret_cast<bool*>(reinterpret_cast<uint8_t*>(wisp) + g_grabOff) = false;
     return true;
 }
 

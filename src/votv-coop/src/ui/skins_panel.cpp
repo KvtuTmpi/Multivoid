@@ -4,9 +4,11 @@
 
 #include "l10n/l10n.h"
 
+#include "coop/config/config.h"  // net.hero_passives: the tile's passive and debuff lines
 #include "coop/player/local_body.h"
 #include "coop/player/skin_registry.h"
 #include "coop/player/skin_preview.h"  // the live in-world mannequin preview on hover
+#include "coop/session/player_handshake.h"  // HeroTakenBy: one of each hero per server
 #include "ui/overlay_backend.h"
 #include "ui/scale.h"
 
@@ -100,13 +102,21 @@ void Render() {
         // entries per tick), not that the skin is bad, and hiding it would make the grid
         // shuffle while the player looks at it.
         if (coop::skins::UsabilityOf(e.name) == coop::skins::Usable::No) continue;
+        // Kam 12-10: the Super Saiyan form is earned by Goku's near-death save only, never picked here. It still shows
+        // while it is the one worn, so the grid doesn't hide the current skin.
+        if (e.name == "goku_kakarot_ssj_01" && e.name != current) continue;
         if (i % perRow != 0) ImGui::SameLine();
         ++i;
         ImGui::PushID(e.name.c_str());
         ImGui::BeginGroup();
 
         const bool isCurrent = (e.name == current);
+        // One of each hero per server (Kam 12-10): a hero another player wears is greyed and cannot be picked.
+        // The player who IS that hero sees its other forms as theirs (Goku's Super Saiyan stays his).
+        const std::string takenBy = isCurrent ? std::string() : coop::player_handshake::HeroTakenBy(e.name);
+        const bool taken = !takenBy.empty();
         const Preview& pv = PreviewFor(e);
+        if (taken) ImGui::BeginDisabled();
         if (isCurrent) {
             ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.16f, 0.42f, 0.20f, 1.0f));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.20f, 0.50f, 0.24f, 1.0f));
@@ -132,13 +142,39 @@ void Render() {
         // Hover -> live mannequin preview of this skin.
         if (ImGui::IsItemHovered()) hoveredName = e.name;
         if (isCurrent) ImGui::PopStyleColor(3);
+        if (taken) ImGui::EndDisabled();
         // Name line under the tile, clipped to the tile width.
         ImGui::PushTextWrapPos(ImGui::GetCursorPos().x + tileW);
         if (isCurrent) ImGui::TextColored(ImVec4(0.55f, 1.0f, 0.6f, 1.0f), "%s", e.name.c_str());
+        else if (taken) ImGui::TextDisabled("%s", e.name.c_str());
         else           ImGui::TextUnformatted(e.name.c_str());
+        if (taken) {
+            char takenLine[160];
+            if (l10n::Fmt(takenLine, sizeof(takenLine), l10n::T("Taken by %s"), takenBy.c_str()) >= 0)
+                ImGui::TextDisabled("%s", takenLine);
+        }
+        // The hero's passive and debuff (Kam 12-10; coop/player/hero_passives), shown only while the host's
+        // net.hero_passives rule gives them.
+        if (coop::config::ResolveFlag(::coop::config_registry::rows::net_hero_passives)) {
+            const std::string family = coop::skins::HeroFamily(e.name);
+            const char* passive = nullptr;
+            const char* debuff = nullptr;
+            if (family == "goku") {
+                passive = l10n::T("Passive: strong punch + Super Saiyan");
+                debuff = l10n::T("Debuff: gets hungry 2x faster");
+            } else if (family == "miku") {
+                passive = l10n::T("Passive: Super Sprint");
+                debuff = l10n::T("Debuff: hums at random -- nearby players and creatures hear her");
+            } else if (family == "handsomejack") {
+                passive = l10n::T("Passive: his pickups and sales pay 1.35x");
+                debuff = l10n::T("Debuff: sanity drains 2x faster when no one is near");
+            }
+            if (passive) ImGui::TextColored(ImVec4(0.55f, 0.85f, 1.0f, 1.0f), "%s", passive);
+            if (debuff) ImGui::TextColored(ImVec4(1.0f, 0.6f, 0.5f, 1.0f), "%s", debuff);
+        }
         ImGui::PopTextWrapPos();
 
-        if (clicked && !isCurrent) coop::local_body::RequestSkin(e.name);
+        if (clicked && !isCurrent && !taken) coop::local_body::RequestSkin(e.name);
         ImGui::EndGroup();
         ImGui::PopID();
     }

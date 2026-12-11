@@ -422,6 +422,18 @@ bool HandleJoinMessage(net::Session& session,
         skinFieldLen = ParseSkinField(nickStart + nickFieldLen,
                                       nickRemaining - nickFieldLen, &skin);
         if (skinFieldLen > 0 && !skin.empty()) {
+            // One of each hero: a joiner whose saved skin is a hero someone here already wears comes in as the
+            // stock body, and is told so (its saved choice is left alone for the next server).
+            if (session.role() == net::Role::Host) {
+                if (const int holder = HeroHolderSlot(skin, senderSlot, session.ProvedGuidForSlot(senderSlot));
+                    holder >= 0) {
+                    UE_LOGI("handshake: slot %d joined wearing hero skin '%s', which slot %d wears -- "
+                            "stored as '%s'", senderSlot, skin.c_str(), holder, coop::skins::kNativeSkinName);
+                    SendHeroCorrection(session, static_cast<uint8_t>(senderSlot), coop::skins::kNativeSkinName,
+                                       skin);
+                    skin = coop::skins::kNativeSkinName;
+                }
+            }
             StoreSkinForSlot(senderSlot, std::move(skin));
         } else if (skinFieldLen > 1) {
             UE_LOGW("handshake: peer sent an invalid skin name (%zu bytes) -- ignored", skinFieldLen - 1);

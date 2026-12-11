@@ -6,6 +6,7 @@
 #include "coop/dev/object_overlay.h"
 #include "coop/items/radio_walkie.h"
 #include "coop/dev/ragdoll_bone_overlay.h"
+#include "coop/player/miku_quirks.h"
 #include "coop/player/nameplate.h"
 #include "coop/text/utf8_codec.h"
 #include "coop/player/nick_color.h"
@@ -292,7 +293,8 @@ bool IsActive() {
            coop::dev::object_overlay::IsEnabled() ||
            coop::dev::ragdoll_bone_overlay::IsEnabled() ||
            coop::voice_chat::Enabled() ||  // the local mic indicator works before a join too
-           coop::radio_walkie::GetHud().show;
+           coop::radio_walkie::GetHud().show ||
+           coop::miku_quirks::GetHud().show;
 }
 
 // The local voice indicator: a compact bottom-left icon (talking, whispering, muted,
@@ -370,6 +372,23 @@ void DrawWalkie() {
     TextOutlined(dl, font, S(15.f), ImVec2(S(170.f), io.DisplaySize.y - S(62.f)), col, IM_COL32(0, 0, 0, 200), txt);
 }
 
+// Miku's run bar, bottom centre where nothing else draws: it fills blue over her 20 s charge, and once full (the
+// boost is on) it gets a white edge so the moment reads at a glance.
+void DrawMikuBar() {
+    const coop::miku_quirks::Hud h = coop::miku_quirks::GetHud();
+    if (!h.show) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    const float w = S(320.f), hgt = S(10.f);
+    const ImVec2 p0(io.DisplaySize.x * 0.5f - w * 0.5f, io.DisplaySize.y - S(110.f));
+    const ImVec2 p1(p0.x + w, p0.y + hgt);
+    const float frac = std::clamp(h.frac, 0.f, 1.f);
+    dl->AddRectFilled(p0, p1, IM_COL32(0, 0, 0, 150));
+    if (frac > 0.f) dl->AddRectFilled(p0, ImVec2(p0.x + w * frac, p1.y), IM_COL32(60, 150, 255, 235));
+    dl->AddRect(p0, p1, h.boosted ? IM_COL32(255, 255, 255, 235) : IM_COL32(0, 0, 0, 200), 0.f,
+                std::max(1.f, S(h.boosted ? 2.f : 1.f)));
+}
+
 void Render() {
     DrawObjectOverlay();   // first: debug labels sit UNDER the player nameplates
     DrawRagdollBones();    // skeleton lines under the nameplates too
@@ -377,6 +396,7 @@ void Render() {
     ui::chat_view::Draw();  // the feed + the T-activated history reveal (ui/chat_view.h)
     DrawLocalVoiceIcon();
     DrawWalkie();
+    DrawMikuBar();
 }
 
 }  // namespace ui::hud

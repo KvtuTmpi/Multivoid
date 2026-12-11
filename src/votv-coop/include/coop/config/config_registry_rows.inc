@@ -201,6 +201,10 @@ CFG_IDENTITY(player_skin, "player_skin", "player",
 CFG_FLAG(tv_links, "tv_links", "player", true, "VOTVCOOP_TV_LINKS",
     "Play the web video links players put on a TV, and send yours. 0: your game opens no address another "
     "player chose and sends none (restart the game after changing).")
+CFG_FLAG(radio_links, "radio_links", "player", true, "VOTVCOOP_RADIO_LINKS",
+    "Play the songs other players put on a music radio, and send yours; the pack's songs are copied into the "
+    "game's radio folder. 0: your music radios play only what you pick, nothing is copied (restart the game "
+    "after changing).")
 CFG_FLAG(nameplate, "nameplate", "player", true, nullptr,
     "Show nameplates over other players (also toggleable in the F1 menu).")
 CFG_INT(own_head_hide, "own_head_hide", "player", 3, 0, 3, nullptr,
@@ -210,6 +214,18 @@ CFG_INT(own_head_hide, "own_head_hide", "player", 3, 0, 3, nullptr,
     "changing).")
 CFG_STRING(nick_color, "nick_color", "player", "unset", nullptr, false,
     "Your nickname color as RRGGBB hex, or unset. Pick it in-game (F1 menu color picker).")
+CFG_STRING(hero_intros_said, "hero_intros_said", "player", "", nullptr, false,
+    "The heroes whose first-pick speech has already played on this install, comma-separated (written "
+    "automatically). Empty it to hear them again.")
+CFG_FLAG(hero_chatter, "hero_chatter", "player", true, "VOTVCOOP_HERO_CHATTER",
+    "Hero chatter: heroes standing together talk to each other now and then, and react to the night, rain, a "
+    "signal, a kill or a friend in trouble (clips in LogicMods\\multivoid\\chatter, played through the hero voice "
+    "output). On the host it decides whether anyone talks; on a client, whether you hear it. 0: off.")
+
+CFG_FLAG(vegeta_drops, "vegeta_drops", "player", true, "VOTVCOOP_VEGETA_DROPS",
+    "Vegeta's food drop: once every 7 in-game days, while a player wears a Goku skin, Vegeta flies in by the drone "
+    "bay, leaves a box of food and says something snarky (the first time, a longer talk with Goku). Read on the "
+    "host. 0: off.")
 
 // The [ui] section. The scale range is the user-preference clamp; the scale module consumes
 // this row's range and default, a single source.
@@ -303,6 +319,14 @@ CFG_FLAG(net_hunger_shared, "net.hunger_shared", "net", false, "VOTVCOOP_NET_HUN
     "matching mountain of food. Stamina and sleep are unchanged. Off by default."))
 CFG_ROWFLAGS(net_hunger_shared, kRowServer | kRowReplicated | kRowLive | kRowNotify)
 CFG_LABEL(net_hunger_shared, L10N_MARK("Slower hunger in larger groups"))
+// Each hero's passive and debuff (coop/player/hero_passives): the bonuses live in the heroes' quirks, the debuffs and
+// Jack's sale bonus there.
+CFG_FLAG(net_hero_passives, "net.hero_passives", "net", true, "VOTVCOOP_NET_HERO_PASSIVES",
+    L10N_MARK("Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku "
+    "hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his "
+    "sanity drains twice as fast while no other player is near. On by default."))
+CFG_ROWFLAGS(net_hero_passives, kRowServer | kRowReplicated | kRowLive | kRowNotify)
+CFG_LABEL(net_hero_passives, L10N_MARK("Hero passives and debuffs"))
 CFG_FLAG(net_share_build, "net.share_build", "net", true, "VOTVCOOP_NET_SHARE_BUILD",
     "Host: offer this game's Multivoid build to a joiner whose own differs, and send it when the joiner asks. "
     "0: a joiner on another build is refused as before.")
@@ -315,6 +339,13 @@ CFG_FLAG(net_tv_links_players, "net.tv_links_players", "net", true, "VOTVCOOP_NE
     "links and controls reach everyone. On by default."))
 CFG_ROWFLAGS(net_tv_links_players, kRowServer | kRowReplicated | kRowLive | kRowNotify)
 CFG_LABEL(net_tv_links_players, L10N_MARK("Let players put videos on TVs"))
+// The save's Custom Content rule held on in every peer's running game (coop/world/custom_content_force): the
+// GameInstance's copy only, the one the game reads; the save's own copy is never written.
+CFG_FLAG(net_force_custom_content, "net.force_custom_content", "net", false, "VOTVCOOP_FORCE_CUSTOM_CONTENT",
+    L10N_MARK("Turn the world rule Custom Content on for everyone in this game while it runs, so players' own songs "
+    "and videos play even when the save has the rule off. The save file keeps its own setting. Off by default."))
+CFG_ROWFLAGS(net_force_custom_content, kRowServer | kRowReplicated | kRowLive | kRowNotify)
+CFG_LABEL(net_force_custom_content, L10N_MARK("Force Custom Content on"))
 CFG_INT(voice_jitter_threshold, "voice.jitter_threshold", "voice", 3, 0, 60, nullptr,
     "Jitter buffer: late-packet tolerance in frames before a reset.")
 CFG_INT(voice_prebuffer_frames, "voice.prebuffer_frames", "voice", 5, 0, 60, nullptr,

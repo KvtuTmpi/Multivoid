@@ -131,6 +131,9 @@ constexpr bool IsClientRelayableReliableKind(ReliableKind k) {
     case ReliableKind::OvenRepairState:   // symmetric, one way
     case ReliableKind::OvenProgressState: // symmetric, bits only ever raised
     case ReliableKind::TvLink:            // symmetric, the last address wins
+    // RadioLink is not relayable: a client's pick, skip, pause or resume is a request to the host alone, and the host
+    // sends every peer the track it applied, sequence-stamped (radio_link_sync).
+    case ReliableKind::HeroCue:           // sender-authored: its own body's voice cue
     case ReliableKind::LockerDoorState:   // symmetric
     // DeskState is not relayable: adopt-only, host to joiner; live desk input rides DeskInput.
     case ReliableKind::DeskInput:         // presser-authored deltas

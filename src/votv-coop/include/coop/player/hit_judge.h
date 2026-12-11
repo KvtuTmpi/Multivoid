@@ -2,7 +2,8 @@
 // damage (a client's hit on a creature; a player's hit on a player is the next caller).
 //
 // A held tool's swing is one line trace from the player's arm as long as the held item's list_weapons row says, and
-// deals the row's damage (ue_wrap/world/weapon_catalog). The judge asks whether the slot's puppet holds an item that
+// deals the row's damage (ue_wrap/world/weapon_catalog); an empty hand swings the stock fist (damage 10, reach 200,
+// times Goku's own fist multipliers when the slot wears his skin). The judge asks whether the slot's puppet holds an item that
 // swings and has reach data and is alive (its streamed health above 0); whether the struck point lies within that
 // reach of the eye the host holds for the slot (plus the pose's latency) and in front of the swinger's aim; whether
 // nothing static stands between the eye and the
@@ -57,7 +58,7 @@ float FacingCosine(const ue_wrap::FVector& aim, const ue_wrap::FVector& eye, con
 
 // Judge a swing `slot` claims to have landed on `target` at `hitLoc`, from the eye `eye` and the unit aim vector `aim`
 // the host captured for it together. True on a pass, with `outDamage` the claim cut to the held item's most
-// (`min(claimedDamage, maxDamage)`). False with `outReason` a static string naming the check that stopped it:
+// (`min(claimedDamage, maxDamage)`), or the fist's for an empty hand. False with `outReason` a static string naming the check that stopped it:
 // "weapon table unreadable", "no swinging item", "no reach data", "puppet unreadable", "dead", "out of reach",
 // "not facing", "sight unreadable", "no sight", "target unreadable" or "not on target". A NaN fails every distance and
 // facing check.

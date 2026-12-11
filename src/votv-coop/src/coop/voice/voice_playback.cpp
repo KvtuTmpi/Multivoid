@@ -485,7 +485,7 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
                         gainL = gainR = rg;
                         const uint8_t mine = radioStatic_.load(std::memory_order_relaxed);
                         const uint8_t st = coop::net::RadioStaticOf(rb) > mine ? coop::net::RadioStaticOf(rb) : mine;
-                        static const float kNoise[4] = {0.012f, 0.06f, 0.14f, 0.28f};
+                        static const float kNoise[4] = {0.035f, 0.08f, 0.16f, 0.30f};
                         noiseAmp = kNoise[st];
                         voiceCut = 1.0f - 0.2f * static_cast<float>(st);
                     }
@@ -502,14 +502,24 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
             float s =
                 static_cast<float>(ch.ring[(read + i) % Channel::kRingSamples]) / 32768.0f;
             if (viaRadio) {
-                // A small speaker: 400 Hz high-pass, 2.8 kHz low-pass twice, overdriven, with battery hiss.
-                const float hp = 0.9502f * (ch.fHp + s - ch.fHpIn);
+                // A cheap walkie speaker (Kam 12-10: "sounds too clean"): 650 Hz high-pass twice, 2.3 kHz low-pass
+                // three times, driven hard into a clipper, then a lo-fi crunch (held to 8 kHz, 5-bit steps), with
+                // hiss that never goes fully quiet.
+                float hp = 0.9407f * (ch.fHp + s - ch.fHpIn);
                 ch.fHpIn = s;
                 ch.fHp = hp;
-                ch.fLp1 += 0.307f * (hp - ch.fLp1);
-                ch.fLp2 += 0.307f * (ch.fLp1 - ch.fLp2);
-                float d = ch.fLp2 * 3.0f;
-                d = d / (1.0f + std::fabs(d)) * 1.3f * voiceCut;
+                const float hp2 = 0.9407f * (ch.fHp2 + hp - ch.fHp2In);
+                ch.fHp2In = hp;
+                ch.fHp2 = hp2;
+                ch.fLp1 += 0.262f * (hp2 - ch.fLp1);
+                ch.fLp2 += 0.262f * (ch.fLp1 - ch.fLp2);
+                ch.fLp3 += 0.262f * (ch.fLp2 - ch.fLp3);
+                float d = ch.fLp3 * 9.0f;
+                d = d / (1.0f + std::fabs(d));
+                if (d > 0.7f) d = 0.7f; else if (d < -0.7f) d = -0.7f;
+                if (ch.holdN == 0) { ch.fHold = std::round(d * 16.0f) / 16.0f; ch.holdN = 6; }
+                --ch.holdN;
+                d = ch.fHold * 1.25f * voiceCut;
                 radioNoise_ ^= radioNoise_ << 13; radioNoise_ ^= radioNoise_ >> 17; radioNoise_ ^= radioNoise_ << 5;
                 s = d + noiseAmp * (static_cast<float>(radioNoise_ & 0xFFFF) / 32768.0f - 1.0f);
             }

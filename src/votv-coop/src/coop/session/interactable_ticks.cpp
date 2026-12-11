@@ -25,7 +25,10 @@
 #include "coop/interactables/window_sync.h"
 #include "coop/items/coingun_sync.h"
 #include "coop/items/order_sync.h"
+#include "coop/player/goku_quirks.h"
+#include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/miku_quirks.h"
 #include "coop/voice/voice_chat.h"
 #include "coop/world/daily_task_sync.h"
 #include "coop/world/email_sync.h"
@@ -56,6 +59,9 @@ void Tick() {
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:comp"}; coop::comp_sync::Tick(); }  // the refiner: the host's stream and comp_data edges, the mirror's world edges
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:voice"}; coop::voice_chat::Tick(); }  // voice frame pump (mic drain -> send; inbox -> jitter; positions; state edges)
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:hero_voice"}; coop::hero_voice::Tick(); }  // hero skin voices: clip warm-up, then the cues the poses recorded
+    { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:hero_chatter"}; coop::hero_chatter::Tick(); }  // hero chatter: HOST picks who talks and cues the lines; every peer plays them
+    { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:goku_quirks"}; coop::goku_quirks::Tick(); }  // Goku skin: punch strength, daily Super Saiyan save
+    { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:miku_quirks"}; coop::miku_quirks::Tick(); }  // Miku skin: music box, wake alarm, PoPiPo run
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:order"}; coop::order_sync::Tick(); }  // drone economy: host commits assembled client orders; the queue mirror's retry
     // The barrier for coingun_sync: the client's own coins are captured inside the gun's verb
     // bracket (reads only; an engine call mid-bytecode corrupts) and destroyed here, one pump tick

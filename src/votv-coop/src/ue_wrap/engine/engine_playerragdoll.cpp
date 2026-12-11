@@ -16,9 +16,11 @@
 
 #include "ue_wrap/engine/engine.h"
 
+#include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/cached_obj_ref.h"
+#include "ue_wrap/core/gc_pin.h"
 #include "ue_wrap/core/reflection.h"
 
 #include <cstdint>
@@ -214,9 +216,183 @@ void* RagdollMeshOf(void* ragdollActor) {
     return (mesh && R::IsLive(mesh)) ? mesh : nullptr;
 }
 
+void* MeshAssetOf(void* meshComp) {
+    if (!meshComp || !R::IsLive(meshComp)) return nullptr;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(meshComp), L"SkeletalMesh");
+    void* m = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(meshComp) + off) : nullptr;
+    return (m && R::IsLive(m)) ? m : nullptr;
+}
+
+void* PhysicsAssetOf(void* meshAsset) {
+    if (!meshAsset) return nullptr;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(meshAsset), L"PhysicsAsset");
+    void* p = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(meshAsset) + off) : nullptr;
+    return (p && R::IsLive(p)) ? p : nullptr;
+}
+
+// Declared on PrimitiveComponent: FindFunction reads one class's own list and does not climb.
+void* PrimFn(const wchar_t* name) {
+    void* c = R::FindClass(L"PrimitiveComponent");
+    return c ? R::FindFunction(c, name) : nullptr;
+}
+
+int32_t NumMaterials(void* comp) {
+    static void* fn = PrimFn(L"GetNumMaterials");
+    if (!fn) return 0;
+    ParamFrame f(fn);
+    return f.valid() && Call(comp, f) ? f.Get<int32_t>(L"ReturnValue") : 0;
+}
+
+void* MaterialAt(void* comp, int32_t i) {
+    static void* fn = PrimFn(L"GetMaterial");
+    if (!fn) return nullptr;
+    ParamFrame f(fn);
+    return f.valid() && f.Set<int32_t>(L"ElementIndex", i) && Call(comp, f) ? f.Get<void*>(L"ReturnValue") : nullptr;
+}
+
+// True when `comp` simulates a body named pelvis: the pelvis drive (SetPhysicsLinearVelocity by bone) needs a pelvis
+// BODY in the PhysicsAsset, not only a pelvis bone in the skeleton.
+bool PelvisSimulates(void* comp) {
+    static void* fn = PrimFn(L"IsSimulatingPhysics");
+    uint8_t pelvis[8] = {};
+    if (!fn || !FindBoneFName(comp, L"pelvis", pelvis)) return false;
+    ParamFrame f(fn);
+    if (!f.valid()) return false;
+    f.SetRaw(L"BoneName", pelvis, sizeof(pelvis));
+    return Call(comp, f) && f.Get<bool>(L"ReturnValue");
+}
+
+// USkinnedMeshComponent::SetPhysicsAsset(NewPhysicsAsset, bForceReInit): the component's PhysicsAssetOverride, so the
+// body sims from `phat` while the mesh asset itself is untouched. null clears the override (the mesh's own asset).
+bool SetComponentPhysicsAsset(void* comp, void* phat) {
+    static void* fn = nullptr;
+    if (!fn) {
+        if (void* c = R::FindClass(L"SkinnedMeshComponent")) fn = R::FindFunction(c, L"SetPhysicsAsset");
+        if (!fn) { UE_LOGW("ragdoll_body: SkinnedMeshComponent::SetPhysicsAsset unresolved"); return false; }
+    }
+    ParamFrame f(fn);
+    return f.valid() && f.Set<void*>(L"NewPhysicsAsset", phat) && f.Set<bool>(L"bForceReInit", true) && Call(comp, f);
+}
+
+// Hero skin paks carry no PhysicsAsset, but every hero is fitted onto the Kel skeleton (rootKerfur, pelvis, thigh_R,
+// chest, head ...), which is the Kerfur Omega skeleton: the game's own kerfurOmegaV1 ragdoll asset binds to those
+// bones by name. Read from the kerfurOmegaV1 mesh (the asset it really sims with), else loaded by name. Cached.
+// Pinned: loaded by path, so once the kerfurOmegaV1 mesh is gone nothing in the game may reference it, and a GC
+// between two flops would otherwise drop it and pay the sync load again.
+ue_wrap::GcPin g_kerfurPhatPin;
+
+void* KerfurPhysicsAsset() {
+    static int sFails = 0;
+    if (g_kerfurPhatPin.Held() && R::IsLive(g_kerfurPhatPin.Raw())) return g_kerfurPhatPin.Raw();
+    if (sFails >= 3) return nullptr;  // a cook without it: say so a few times, then stop paying the sync load
+    void* phat = PhysicsAssetOf(ue_wrap::asset_load::LoadObjectByPath(
+        L"/Game/meshes/kerfurAnthro/sk/kerfurOmegaV1.kerfurOmegaV1"));
+    if (!phat) phat = ue_wrap::asset_load::LoadObjectByPath(
+        L"/Game/meshes/kerfurAnthro/sk/kerfurOmegaV1_Physics.kerfurOmegaV1_Physics");
+    if (!phat) phat = ue_wrap::asset_load::LoadObjectByPath(
+        L"/Game/meshes/kerfurAnthro/sk/kerfurOmegaV1_PhysicsAsset.kerfurOmegaV1_PhysicsAsset");
+    if (phat && !R::IsLive(phat)) phat = nullptr;
+    if (!phat) {
+        ++sFails;
+        UE_LOGW("ragdoll_body: the Kerfur Omega PhysicsAsset could not be loaded (%d/3) -- skins without one stay plushies",
+                sFails);
+        return nullptr;
+    }
+    if (!g_kerfurPhatPin.Pin(phat))
+        UE_LOGW("ragdoll_body: the Kerfur Omega PhysicsAsset could not be GC-pinned -- a later GC may reload it");
+    UE_LOGI("ragdoll_body: borrowing PhysicsAsset %ls for Kel-skeleton skins", R::ToString(R::NameOf(phat)).c_str());
+    return phat;
+}
+
+// The component's PhysicsAssetOverride (USkinnedMeshComponent), so a revert puts back what was there. null on miss.
+void* PhysicsAssetOverrideOf(void* comp) {
+    if (!comp || !R::IsLive(comp)) return nullptr;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(comp), L"PhysicsAssetOverride");
+    void* p = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(comp) + off) : nullptr;
+    return (p && R::IsLive(p)) ? p : nullptr;
+}
+
+// True when `obj` lives in a package under /Game/Mods/ (our pak content), read from its outermost Outer: every hero
+// skin pak exports a mesh named kerfurOmega_KelSkin, so the name alone cannot tell a skin from the game's own body.
+bool IsModAsset(void* obj) {
+    void* pkg = obj;
+    for (int guard = 0; pkg && guard < 32; ++guard) {
+        void* up = R::OuterOf(pkg);
+        if (!up) break;
+        pkg = up;
+    }
+    if (!pkg || pkg == obj) return false;
+    return R::ToString(R::NameOf(pkg)).rfind(L"/Game/Mods/", 0) == 0;
+}
+
+// What WearLook did to the component, so a caller can undo it or restart the sim after a failure.
+struct WearResult {
+    bool touched = false;        // SetSkeletalMesh ran on the component (its bodies were rebuilt)
+    bool borrowed = false;       // the Kerfur Omega PhysicsAsset was set as the override
+    void* prevOverride = nullptr;  // the PhysicsAssetOverride before the borrow
+};
+
+// Back to the game's plushie: restore the override the borrow replaced, then the plushie mesh (rebuilds the bodies).
+void RevertToPlushie(void* comp, void* plush, const WearResult& w) {
+    if (w.borrowed) SetComponentPhysicsAsset(comp, w.prevOverride);
+    SetSkeletalMesh(comp, plush);
+}
+
+// The body wears `lookFrom`'s mesh and materials. False (the plushie kept) when that mesh has no PhysicsAsset or no
+// pelvis bone: the attach, the pelvis drive and the head read all name bones, and a mesh with no bodies cannot flop.
+// A mesh without its own PhysicsAsset that sits on the Kel skeleton (the hero skins, packaged under /Game/Mods/)
+// borrows the Kerfur Omega one; the game's own stock body is left to its plushie, as single-player shows it. `out`
+// says whether the mesh was touched (true even on a false return: the caller must restart the sim) and what borrowed.
+bool WearLook(void* comp, void* lookFrom, WearResult& out) {
+    out = WearResult{};
+    void* plush = MeshAssetOf(comp);
+    void* mesh = MeshAssetOf(lookFrom);
+    if (!plush || !mesh || mesh == plush) return false;
+    const std::wstring meshName = R::ToString(R::NameOf(mesh));
+    void* borrow = nullptr;
+    if (!PhysicsAssetOf(mesh)) {
+        if (!IsModAsset(mesh) || !(borrow = KerfurPhysicsAsset())) {
+            UE_LOGW("ragdoll_body: the player's mesh %ls has no PhysicsAsset -- the plushie stays", meshName.c_str());
+            return false;
+        }
+    }
+    out.touched = true;  // a failed SetSkeletalMesh may still have half-run: restart the sim either way
+    if (!SetSkeletalMesh(comp, mesh)) return false;
+    uint8_t pelvis[8] = {};
+    if (!FindBoneFName(comp, L"pelvis", pelvis)) {
+        UE_LOGW("ragdoll_body: the player's mesh %ls has no 'pelvis' bone -- the plushie stays", meshName.c_str());
+        SetSkeletalMesh(comp, plush);
+        return false;
+    }
+    if (borrow) {
+        uint8_t root[8] = {};
+        if (!FindBoneFName(comp, L"rootKerfur", root)) {
+            UE_LOGW("ragdoll_body: the player's mesh %ls has no PhysicsAsset and is not on the Kel skeleton -- the plushie stays",
+                    meshName.c_str());
+            SetSkeletalMesh(comp, plush);
+            return false;
+        }
+        out.prevOverride = PhysicsAssetOverrideOf(comp);
+        if (!SetComponentPhysicsAsset(comp, borrow)) {
+            // The call may have run partway: put the previous override back too.
+            WearResult undo = out;
+            undo.borrowed = true;
+            RevertToPlushie(comp, plush, undo);
+            return false;
+        }
+        out.borrowed = true;
+    }
+    const int32_t n = NumMaterials(lookFrom);
+    for (int32_t i = 0; i < n && i < 16; ++i)
+        if (void* m = MaterialAt(lookFrom, i)) SetComponentMaterial(comp, i, m);
+    UE_LOGI("ragdoll_body: the flop body wears the player's mesh %ls (%d material slots%s)", meshName.c_str(), n,
+            borrow ? ", Kerfur Omega PhysicsAsset" : "");
+    return true;
+}
+
 }  // namespace
 
-void* SpawnPlayerRagdollBody(void* ownerPlayer, const FVector& location, const FRotator& rotation) {
+void* SpawnPlayerRagdollBody(void* ownerPlayer, const FVector& location, const FRotator& rotation, void* lookFrom) {
     if (!ownerPlayer || !R::IsLive(ownerPlayer)) return nullptr;
     void* cls = ResolveRagdollClass();
     if (!cls) { UE_LOGW("ragdoll_body: playerRagdoll_C class unresolved -- cannot spawn"); return nullptr; }
@@ -233,7 +409,28 @@ void* SpawnPlayerRagdollBody(void* ownerPlayer, const FVector& location, const F
     // what single-player shows in mirrors. The caller hides the puppet's kel meshes for the flop
     // instead of coupling them, so there is no double image and no skeleton mapping at all.
     void* comp = RagdollMeshOf(body);
+    // The player's own look before the sim starts: SetSkeletalMesh rebuilds the bodies from the new mesh's PhysicsAsset.
+    void* plush = comp ? MeshAssetOf(comp) : nullptr;
+    WearResult worn{};
+    const bool wore = comp && R::IsLive(comp) && lookFrom && WearLook(comp, lookFrom, worn);
+    if (wore) {
+        // The character mesh sits under the capsule with its own offset (feet down, turned): the body starts where
+        // the player's visible mesh is, not at the capsule centre the plushie is authored for.
+        FVector at{};
+        FRotator rot{};
+        if (TryGetComponentLocation(lookFrom, at) && TryGetComponentWorldRotation(lookFrom, rot)) {
+            SetActorLocation(body, at);
+            SetActorRotation(body, rot);
+        }
+    }
     if (comp && R::IsLive(comp)) StartBodySim(comp);
+    if (wore && !PelvisSimulates(comp)) {
+        UE_LOGW("ragdoll_body: the player's mesh has no simulating pelvis body -- back to the plushie");
+        RevertToPlushie(comp, plush, worn);
+        SetActorLocation(body, location);
+        SetActorRotation(body, rotation);
+        StartBodySim(comp);
+    }
     UE_LOGI("ragdoll_body: spawned VISIBLE playerRagdoll_C flop body @%p (owner=%p) at (%.0f,%.0f,%.0f), sim started",
             body, ownerPlayer, location.X, location.Y, location.Z);
     return body;
@@ -280,6 +477,89 @@ void* GetRagdollBodyMesh(void* ragdollActor) {
 void* GetLocalRagdollBodyMesh(void* mainPlayer) {
     if (!mainPlayer || !R::IsLive(mainPlayer)) return nullptr;
     return RagdollMeshOf(LocalRagdollActorOf(mainPlayer));
+}
+
+void* GetLocalRagdollActor(void* mainPlayer) {
+    if (!mainPlayer || !R::IsLive(mainPlayer)) return nullptr;
+    void* a = LocalRagdollActorOf(mainPlayer);
+    return (a && R::IsLive(a)) ? a : nullptr;
+}
+
+namespace {
+
+// The pelvis body's linear (cm/s) and angular (deg/s) velocity on `comp`. False when it cannot be read.
+bool ReadPelvisVelocity(void* comp, FVector& lin, FVector& ang) {
+    lin = FVector{}; ang = FVector{};
+    if (!comp || !R::IsLive(comp) || !ResolvePhysicsFns() || !EnsurePelvisFName(comp)) return false;
+    { ParamFrame f(g_getLinVelFn); f.SetRaw(L"BoneName", g_pelvisFName, sizeof(g_pelvisFName));
+      if (!Call(comp, f)) return false; lin = f.Get<FVector>(L"ReturnValue"); }
+    { ParamFrame f(g_getAngVelFn); f.SetRaw(L"BoneName", g_pelvisFName, sizeof(g_pelvisFName));
+      if (!Call(comp, f)) return false; ang = f.Get<FVector>(L"ReturnValue"); }
+    return true;
+}
+
+// Overwrite (bAddToCurrent=false) the pelvis body's velocity, so a swap mid-fall keeps the fall's momentum.
+void WritePelvisVelocity(void* comp, const FVector& lin, const FVector& ang) {
+    if (!comp || !R::IsLive(comp) || !ResolvePhysicsFns() || !EnsurePelvisFName(comp)) return;
+    { ParamFrame f(g_setLinVelFn);
+      f.Set<FVector>(L"NewVel", lin);
+      f.Set<bool>(L"bAddToCurrent", false);
+      f.SetRaw(L"BoneName", g_pelvisFName, sizeof(g_pelvisFName));
+      Call(comp, f); }
+    { ParamFrame f(g_setAngVelFn);
+      f.Set<FVector>(L"NewAngVel", ang);
+      f.Set<bool>(L"bAddToCurrent", false);
+      f.SetRaw(L"BoneName", g_pelvisFName, sizeof(g_pelvisFName));
+      Call(comp, f); }
+}
+
+}  // namespace
+
+bool DressRagdollBody(void* ragdollActor, void* lookFrom) {
+    void* comp = RagdollMeshOf(ragdollActor);
+    if (!comp || !lookFrom || !R::IsLive(lookFrom)) return false;
+    void* plush = MeshAssetOf(comp);
+    FVector was{};
+    FRotator wasRot{};
+    const bool haveWas = TryGetActorLocation(ragdollActor, was) && TryGetActorRotation(ragdollActor, wasRot);
+    // The game may hide the plushie's head for the first-person view; the swap resets bone visibility, so carry it.
+    const bool headHidden = IsBoneHiddenByName(comp, L"head");
+    // The swap rebuilds the bodies at rest: carry the fall's pelvis momentum across it.
+    FVector linVel{}, angVel{};
+    const bool haveVel = ReadPelvisVelocity(comp, linVel, angVel);
+    // After any rebuild: sim on, momentum back, head as it was.
+    auto restart = [&] {
+        StartBodySim(comp);
+        if (haveVel) WritePelvisVelocity(comp, linVel, angVel);
+        if (headHidden) SetBoneHiddenByName(comp, L"head", true);
+    };
+    WearResult worn{};
+    if (!WearLook(comp, lookFrom, worn)) {
+        if (worn.touched) {
+            // WearLook rebuilt the bodies (and put the plushie back) before failing: they are frozen until restarted.
+            if (haveWas) { SetActorLocation(ragdollActor, was); SetActorRotation(ragdollActor, wasRot); }
+            restart();
+        }
+        return false;
+    }
+    // Where the player's visible mesh stands, as for a puppet: the plushie is authored at the capsule centre.
+    FVector at{};
+    FRotator rot{};
+    if (TryGetComponentLocation(lookFrom, at) && TryGetComponentWorldRotation(lookFrom, rot)) {
+        SetActorLocation(ragdollActor, at);
+        SetActorRotation(ragdollActor, rot);
+    }
+    StartBodySim(comp);
+    if (!PelvisSimulates(comp)) {
+        UE_LOGW("ragdoll_body: the local flop body has no simulating pelvis body -- back to the plushie");
+        RevertToPlushie(comp, plush, worn);
+        if (haveWas) { SetActorLocation(ragdollActor, was); SetActorRotation(ragdollActor, wasRot); }
+        restart();
+        return false;
+    }
+    if (haveVel) WritePelvisVelocity(comp, linVel, angVel);
+    if (headHidden) SetBoneHiddenByName(comp, L"head", true);
+    return true;
 }
 
 bool ReadLocalRagdollPelvisPhysics(void* mainPlayer, FVector& outLoc, FRotator& outRot,

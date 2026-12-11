@@ -87,4 +87,13 @@ bool AddHint(const std::wstring& text, uint8_t type, void* worldContext) {
            f.Set<void*>(L"__WorldContext", worldContext) && ue_wrap::Call(g_libCdo.Raw(), f);
 }
 
+bool SetEvent(bool active, bool deactivateAmbientTrack, void* worldContext) {
+    void* fn = worldContext ? Fn(L"setEvent") : nullptr;
+    if (!fn) return false;
+    ue_wrap::ParamFrame f(fn);
+    return f.valid() && f.Set<bool>(L"isEventActive", active) &&
+           f.Set<bool>(L"deactivateAmbientTrack", deactivateAmbientTrack) &&
+           f.Set<void*>(L"__WorldContext", worldContext) && ue_wrap::Call(g_libCdo.Raw(), f);
+}
+
 }  // namespace ue_wrap::votv_lib

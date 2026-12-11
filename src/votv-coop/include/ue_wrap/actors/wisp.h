@@ -95,9 +95,17 @@ bool ApplyGrabToLocalPlayer(void* wispActor, void* localPlayer);
 // Undo the grab template on the local player: detach, walking movement mode, the held flag
 // cleared, the two rotation-follow flags restored. Called right before the scheduled ragdoll
 // death fires (the native release detaches first, then ragdolls) and on session teardown, so a
-// mid-grab disconnect does not strand the player without movement. A safe no-op if never
-// grabbed. Game thread.
+// mid-grab disconnect does not strand the player without movement. The player members resolve
+// here on demand, so it also frees a player the wisp's own graph grabbed (the host and single
+// player, where ApplyGrabToLocalPlayer never ran). A safe no-op, false, when nothing holds him:
+// the held flag clear and no killer wisp as his attach parent. Game thread.
 bool ReleaseGrabOnLocalPlayer(void* localPlayer);
+
+// Mark the wisp's fatality as done and its grab as over: killed = true, grab = false, the two
+// fields its graph writes inline. With grab false its releasePlayer (also run from its
+// ReceiveDestroyed) does nothing, so a destroy after this never ragdolls the player. False if
+// unresolved or not a killerwisp. Game thread.
+bool MarkKilledAndReleased(void* wisp);
 
 // Dispatch the wisp's own releasePlayer verb, its canonical grab cancel: detaches the grabbed
 // player, clears the held flag, restores the controller, ragdolls the player (non-lethally if

@@ -124,7 +124,8 @@ private:
         std::atomic<bool> radio{false};
         std::atomic<uint8_t> radioByte{0};
         bool  radioBurst = false;
-        float fHp = 0, fHpIn = 0, fLp1 = 0, fLp2 = 0;
+        float fHp = 0, fHpIn = 0, fHp2 = 0, fHp2In = 0, fLp1 = 0, fLp2 = 0, fLp3 = 0, fHold = 0;
+        uint32_t holdN = 0;   // walkie crunch: samples left on the held value
     };
     bool RadioAudible(uint8_t radioByte, bool* crossDim) const;   // any thread: is that frame on my radio?
 

@@ -95,7 +95,11 @@ bool TakeAnyChannel(void* tv) {
 }
 
 bool OpenLink(void* tv, const std::wstring& name, const std::wstring& link) {
-    void* fn = Fn(tv, L"openLink");
+    return OpenLinkAs(tv, name, link, /*isUrl=*/true, /*pausePlayer=*/false);
+}
+
+bool OpenLinkAs(void* obj, const std::wstring& name, const std::wstring& link, bool isUrl, bool pausePlayer) {
+    void* fn = obj ? Fn(obj, L"openLink") : nullptr;
     if (!fn) return false;
     ue_wrap::ParamFrame f(fn);
     const int32_t off = f.valid() ? f.ParamOffset(L"Data") : -1;
@@ -109,9 +113,9 @@ bool OpenLink(void* tv, const std::wstring& name, const std::wstring& link) {
     uint8_t* frame = static_cast<uint8_t*>(f.data());
     std::memcpy(frame + off + kNameOff, &n, sizeof(n));
     std::memcpy(frame + off + kLinkOff, &l, sizeof(l));
-    frame[off + kIsUrlOff] = 1;
-    f.Set<bool>(L"pausePlayer", false);
-    const bool ran = ue_wrap::Call(tv, f);
+    frame[off + kIsUrlOff] = isUrl ? 1 : 0;
+    f.Set<bool>(L"pausePlayer", pausePlayer);
+    const bool ran = ue_wrap::Call(obj, f);
     // The frame is freed as bytes; the headers must not outlive the strings they point at.
     std::memset(frame + off, 0, static_cast<size_t>(kIsUrlOff + 1));
     return ran;

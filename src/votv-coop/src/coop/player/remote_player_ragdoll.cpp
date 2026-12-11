@@ -98,7 +98,9 @@ void RagdollDisplay::Start(void* puppetActor, int32_t puppetIdx) {
                 "(graceful)");
         return;
     }
-    void* body = E::SpawnPlayerRagdollBody(puppetActor, loc, rot);
+    // The body wears the puppet's own visible mesh (its skin, or the native body) when that mesh can ragdoll.
+    void* body = E::SpawnPlayerRagdollBody(puppetActor, loc, rot,
+                                           ue_wrap::puppet::GetMeshPlayerVisibleComponent(puppetActor));
     if (!body) {
         UE_LOGW("RagdollDisplay::Start: playerRagdoll_C spawn failed -- puppet stays upright (graceful)");
         return;

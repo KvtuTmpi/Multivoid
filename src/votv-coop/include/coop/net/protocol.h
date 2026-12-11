@@ -31,7 +31,19 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // rule names. One wire format, whose enum, payload structs and static_asserts are read together;
 // splitting it would put a kind's number in one file and its bytes in another.
 // Kam 12-09 local build: 290 -> 2901 (the blob chunk header widened); never mix with an upstream 290 peer.
-inline constexpr uint16_t kProtocolVersion = 2901;
+// Kam 12-10 local build: 2901 -> 2902 (walkie radio frames; AtvPartIntent ops kAddFuel/kAddHealth).
+// Kam 12-10 local build: 2902 -> 2903 (CellEvent, Perfect Cell's visit).
+// Kam 12-10 local build: 2903 -> 2904 (HeroChat, the hero chatter lines).
+// Kam 12-11 local build: 2905 -> 2906 (VegetaEvent, Vegeta's weekly food drop).
+// Kam 12-11 local build: 2906 -> 2907 (VegetaEvent: the wait scene kVegSceneWait and the ki blast op kVegOpBlast).
+// Kam 12-11 local build: 2907 -> 2908 (VegetaEvent: scenes kVegSceneArrive/Drop2/Goku/Angry, Kam's new Fish lines).
+// Kam 12-11 local build: 2908 -> 2909 (VegetaEvent: the meet scenes kVegSceneMeetJack/Miku/Link/Any; a hero line's
+// speaker is that player's slot).
+// Kam 12-11 local build: 2909 -> 2910 (VegetaEvent: the meet arc in the line cue's `arc` byte, the scenes
+// kVegSceneMeetCut / kVegSceneEdge, and the client's request kVegOpHit).
+// Kam 12-11 local build: 2910 -> 2911 (VegetaEvent: the Cell secret -- op kVegOpSecret, scenes kVegSceneCellSecret /
+// kVegSceneCellSecretReply).
+inline constexpr uint16_t kProtocolVersion = 2911;  // 2906 VegetaEvent .. 2910 arcs+edges; 2911 Cell secret
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1443,6 +1455,48 @@ enum class ReliableKind : uint8_t {
     // address wins.
     // Client-allowed; relayed. TvLinkPayload.
     TvLink = 248,
+
+    // Any peer to all (a client's through the host's relay): a hero voice cue of the sender's own body (hurt, death,
+    // jump, going down, a rare hurt) and the take it picked, so every peer plays the same clip at the sender's puppet.
+    // The sender alone decides when; receivers only play. Client-allowed; relayed. HeroCuePayload.
+    HeroCue = 249,
+
+    // Client to host: this player picked up an anchored grappling hook (hook_C's own pickup ran on the client's copy,
+    // which put the item in its inventory). The host removes its own copy, the canonical, by the hook's save key
+    // without minting a pickup, and its death sweep retires every other peer's mirror. Never relayed.
+    // HookRetrievePayload.
+    HookRetrieve = 250,
+
+    // Host-authoritative: a client's pick, skip, pause or resume of one music radio (prop_radio_internet_C, never a
+    // walkie) goes to the host alone as a request; the host applies it to its own radio and sends every peer what it
+    // applied, stamped with that radio's next sequence number (and a joiner the current state at its connect
+    // replay). A track is a file of the radio folder by its name alone, never a path and never a web address. A
+    // client plays only host-stamped messages, newest sequence only; the host alone picks a radio's next track.
+    // Client-allowed (as a request); not relayed. RadioLinkPayload.
+    RadioLink = 251,
+
+    // Host-authoritative: Perfect Cell's visit (coop/world/perfect_cell), a mod event the game's own table does not
+    // hold. The host runs it and sends every peer its start, its pose about ten times a second, each voice line, the
+    // radio it blew up and its end; each peer shows its own copy of him and plays its own music and lines from the
+    // event's clock. A joiner is sent the start and the current pose at its connect replay. A client sends two
+    // ops: kCellOpHit (its player struck him), as a request to the host alone, which answers with a flinch pose, and
+    // kCellOpRadioReq (its own radio reached the theme's 0:19), which the host checks and may answer with the visit.
+    // Client-allowed (as a request); not relayed. CellEventPayload.
+    CellEvent = 252,
+
+    // Host to all: one line of a hero chatter conversation (coop/player/hero_chatter) -- the scene, the line's order
+    // in it and the slot of the player who speaks it. The host alone decides who talks and when; each peer plays the
+    // line's clip from its own LogicMods\multivoid\chatter folder at the speaker's body and shows the subtitle. Order 0
+    // stops whatever chatter line plays. Never from a client; not relayed. Late join: none. HeroChatPayload.
+    HeroChat = 253,
+
+    // Host to all: Vegeta's weekly food drop for Goku (coop/world/vegeta_drop), a mod event. The host runs it and sends
+    // every peer its start, his pose about ten times a second, each line (his own at his copy, a Goku's at that
+    // player's body) and its end; each peer shows its own copy of him. The food box is a host prop (prop sync carries
+    // it). A joiner is sent the start and the current pose at its connect replay. A client sends one op, kVegOpHit (its
+    // player swung at him), as a request to the host alone; the host drops any other op. Client-allowed (as a
+    // request); not relayed. VegetaEventPayload.
+    VegetaEvent = 254,
 };
 
 #pragma pack(push, 1)
@@ -3560,7 +3614,9 @@ constexpr uint8_t kFitWheel = 2;       // the held wheel into the empty socket `
 constexpr uint8_t kStowSpare = 3;      // the held wheel into the spare box
 constexpr uint8_t kInsertBattery = 4;  // the held battery into an ATV that has none
 constexpr uint8_t kTakeSpare = 5;      // the spare out of its box
-constexpr uint8_t kOpCount = 6;
+constexpr uint8_t kAddFuel = 6;        // a held can's pour the client's copy took (gascanFuel): `durability` = the fuel gained
+constexpr uint8_t kAddHealth = 7;      // a toolbox fix the client's copy took (toolboxFix): run as the same fix, health 100
+constexpr uint8_t kOpCount = 8;
 }  // namespace atv_part
 struct AtvPartIntentPayload {
     WireKey key;         // 32 -- the ATV's Key
@@ -3837,7 +3893,8 @@ inline constexpr uint8_t kPlayerHitBoneCount     = 6;  // bone: None, chest, hea
 // cue: a sound the hit's maker plays in 2D beside the verb, which the host refused and the victim plays.
 inline constexpr uint8_t kPlayerHitCueNone       = 0;
 inline constexpr uint8_t kPlayerHitCueWalker     = 1;  // a walking mannequin's break_flesh_3
-inline constexpr uint8_t kPlayerHitCueCount      = 2;
+inline constexpr uint8_t kPlayerHitCueCell       = 2;  // no sound: Perfect Cell's hit (goku_quirks::CellHitScope)
+inline constexpr uint8_t kPlayerHitCueCount      = 3;
 
 struct PlayerHitPayload {
     uint32_t targetElementId;  // the VICTIM's Player Element id (host-stamped)
@@ -4431,6 +4488,21 @@ struct OvenProgressStatePayload {
 };
 static_assert(sizeof(OvenProgressStatePayload) == 36, "OvenProgressStatePayload must be 36 bytes");
 
+// One hero voice cue (HeroCue): the kind (0 hurt, 1 death, 2 jump, 3 going down, 4 rare hurt) and the take index the
+// sender played; 0xFF lets the receiver pick.
+struct HeroCuePayload {
+    uint8_t kind;     // 1
+    uint8_t pick;     // 1
+    uint8_t _pad[2];  // 2 -- zero
+};
+static_assert(sizeof(HeroCuePayload) == 4, "HeroCuePayload must be 4 bytes");
+
+// A grappling hook a client picked up (HookRetrieve): the hook's save key.
+struct HookRetrievePayload {
+    WireKey key;  // 32
+};
+static_assert(sizeof(HookRetrievePayload) == 32, "HookRetrievePayload must be 32 bytes");
+
 // One television's web video (TvLink): the set by key, what was done, the play position it was done at, and for a
 // play the address as typed, ASCII, not terminated. The address's length is what one reliable datagram leaves.
 inline constexpr int kTvLinkMax = 186;
@@ -4447,6 +4519,118 @@ struct TvLinkPayload {
     char     link[kTvLinkMax];  // 186 -- the address
 };
 static_assert(sizeof(TvLinkPayload) == 226, "TvLinkPayload must be 226 bytes");
+
+// One music radio's track (RadioLink): the radio by key, what was done, the play position it was done at, the host's
+// sequence number for that radio, and for a play the track: a file of the radio folder by its name ("Song.mp3", no
+// folder), ASCII, not terminated.
+inline constexpr int kRadioLinkMax = 182;
+inline constexpr uint8_t kRadioOpPlay = 0;    // open `track`; `posMs` is where the host's radio already is (a joiner's replay)
+inline constexpr uint8_t kRadioOpPause = 1;   // the interface's stop button
+inline constexpr uint8_t kRadioOpResume = 2;  // the interface's play button, from `posMs`
+inline constexpr uint8_t kRadioOpSkip = 3;    // client to host only: the interface's skip button; the host picks
+inline constexpr uint8_t kRadioFlagUrl = 1;   // never sent (web addresses do not cross); a message carrying it is dropped
+struct RadioLinkPayload {
+    WireKey  key;                  // 32  -- the radio's key
+    uint16_t trackLen;             // 2   -- characters of `track` in use (0 unless op is kRadioOpPlay)
+    uint8_t  op;                   // 1   -- kRadioOp*
+    uint8_t  flags;                // 1   -- 0 (kRadioFlagUrl is refused)
+    uint32_t posMs;                // 4   -- the play position, milliseconds
+    uint32_t seq;                  // 4   -- host to peers: the radio's sequence number, from 1; a client's request: 0
+    char     track[kRadioLinkMax]; // 182 -- the file name
+};
+static_assert(sizeof(RadioLinkPayload) == 226, "RadioLinkPayload must be 226 bytes");
+
+// One cue of Perfect Cell's visit (CellEvent). `eventMs` is the host's time since the visit began (the blast at the
+// radio), from which every peer places the music loop; the pose is where his copy stands (his feet), the way he faces
+// (yaw, degrees, his forward) and the clip he plays, by its id in perfect_cell's table; `clipSeq` changes whenever a
+// clip starts again, so a repeat of the same id restarts it. A voice cue names the hero_voice kind and take of the
+// line. A radio cue's place is the radio that blew up. A client's kCellOpHit carries nothing but its op.
+inline constexpr uint8_t kCellOpStart = 1;   // the visit began (also a joiner's replay): pose + phase
+inline constexpr uint8_t kCellOpPose  = 2;   // his pose and phase now
+inline constexpr uint8_t kCellOpVoice = 3;   // a line: voiceKind (hero_voice::Event) + voicePick, at the pose
+inline constexpr uint8_t kCellOpEnd   = 4;   // he is gone: the music fades, the copy goes
+inline constexpr uint8_t kCellOpRadio = 5;   // the radio at x, y, z blew up: a peer's own copy of it goes
+inline constexpr uint8_t kCellOpHit   = 6;   // client to host only: this player struck him
+// Kam 12-10 (2): appended, the payload unchanged. kCellOpRadioReq: client to host only, its own radio at x, y, z reached
+// 0:19 of the theme; the host checks its once-a-week rule and blows that radio (or the spot) up as its own. kCellOpReward:
+// host to all, he was beaten: each peer shows the reward line (the points themselves go through balance_sync).
+inline constexpr uint8_t kCellOpRadioReq = 7;
+inline constexpr uint8_t kCellOpReward   = 8;
+struct CellEventPayload {
+    uint8_t  op;         // 1 -- kCellOp*
+    uint8_t  phase;      // 1 -- perfect_cell's phase
+    uint8_t  clip;       // 1 -- perfect_cell's clip id
+    uint8_t  clipSeq;    // 1 -- bumped on every clip start
+    uint8_t  voiceKind;  // 1 -- hero_voice::Event, for kCellOpVoice
+    uint8_t  voicePick;  // 1 -- the take
+    uint8_t  _pad[2];    // 2 -- zero
+    uint32_t eventMs;    // 4 -- the host's time since the visit began
+    float    x, y, z;    // 12
+    float    yaw;        // 4
+};
+static_assert(sizeof(CellEventPayload) == 28, "CellEventPayload must be 28 bytes");
+
+// One hero chatter line (HeroChat): the scene id as chatter.tsv names it (NUL-padded, at most 15 characters), the
+// line's order in the scene (from 1; 0 stops the chatter voice), and the speaking player's peer slot.
+inline constexpr size_t kHeroChatSceneMax = 16;
+struct HeroChatPayload {
+    char    scene[kHeroChatSceneMax];  // 16
+    uint8_t order;                     // 1
+    uint8_t speaker;                   // 1 -- peer slot
+    uint8_t _pad[2];                   // 2 -- zero
+};
+static_assert(sizeof(HeroChatPayload) == 20, "HeroChatPayload must be 20 bytes");
+
+// One cue of Vegeta's food drop (VegetaEvent). `eventMs` is the host's time since the visit began; the pose is where
+// his copy stands (his feet), the way he faces (yaw, degrees, his forward) and the clip he plays, by its id in
+// vegeta_drop's table (`clipSeq` bumped on every clip start). A line cue names the scene (kVegSceneFirst /
+// kVegSceneDrop: chatter.tsv's VEG_FIRST / VEG_DROP), the line's order in it, and who says it: kVegSpeakerVegeta (at
+// his copy) or the speaking player's peer slot (a Goku, or a met Jack / Miku / Link: at that body).
+inline constexpr uint8_t kVegOpStart = 1;   // the visit began (also a joiner's replay): pose + phase
+inline constexpr uint8_t kVegOpPose  = 2;   // his pose and phase now
+inline constexpr uint8_t kVegOpLine  = 3;   // a line: scene + order + speaker, at the pose
+inline constexpr uint8_t kVegOpEnd   = 4;   // he is gone: the copy goes
+inline constexpr uint8_t kVegOpBlast = 5;   // his ki blast: x, y, z are the IMPACT point (not his pose), yaw his facing
+inline constexpr uint8_t kVegOpHit   = 6;   // CLIENT to host: its own player swung at him within reach
+// The Cell secret (Kam 12-11): a line with no visit of his (no copy, no pose): scene + order + speaker (a peer slot).
+inline constexpr uint8_t kVegOpSecret = 7;
+inline constexpr uint8_t kVegSceneFirst = 0;
+inline constexpr uint8_t kVegSceneDrop  = 1;
+inline constexpr uint8_t kVegSceneWait  = 2;   // chatter.tsv's VEG_WAIT: his waiting lines (1-18), the throw (19), the blast (20)
+inline constexpr uint8_t kVegSceneArrive = 3;  // chatter.tsv's VEG_ARRIVE: his first line when a Goku comes after the wait began
+inline constexpr uint8_t kVegSceneDrop2  = 4;  // chatter.tsv's VEG_DROP2: more of his VEG_DROP snark (1-12)
+inline constexpr uint8_t kVegSceneGoku   = 5;  // chatter.tsv's VEG_GOKU: more Goku replies (1-10)
+inline constexpr uint8_t kVegSceneAngry  = 6;  // chatter.tsv's VEG_ANGRY: no-show pairs, odd the throw, even the blast
+// The meets (Kam 12-11): a non-Goku player comes up to him while he waits. The hero lines (JACK / MIKU / LINK) carry
+// that player's slot as the speaker, and play at that body.
+// Jack / Miku / Link are arcs of kVegArcMax (Kam 12-11): the line cue's `arc` (1..10) names chatter.tsv's
+// VEG_MEET_<HERO>_<NN> (arc 1 also VEG_MEET_<HERO>, the first export's title).
+inline constexpr uint8_t kVegSceneMeetJack = 7;  // VEG_MEET_JACK_NN: Vegeta and a Handsome Jack
+inline constexpr uint8_t kVegSceneMeetMiku = 8;  // VEG_MEET_MIKU_NN: Miku and Vegeta
+inline constexpr uint8_t kVegSceneMeetLink = 9;  // VEG_MEET_LINK_NN: Vegeta and a Link
+inline constexpr uint8_t kVegSceneMeetAny  = 10; // chatter.tsv's VEG_MEET_ANY: one line of his to anyone else (1-6)
+inline constexpr uint8_t kVegSceneMeetCut  = 11; // VEG_MEET_CUT 1 "Silence.": a Goku came mid-meet; every peer cuts the line
+inline constexpr uint8_t kVegSceneEdge     = 12; // VEG_EDGE 1-7: the box taken, struck, the Goku walked off, Cell came
+// The Cell secret (Kam 12-11): a Super Saiyan Goku beat Perfect Cell before day 100. Lines at the players' bodies alone.
+inline constexpr uint8_t kVegSceneCellSecret      = 13; // CELL_SECRET 1-2 (the first time in a save) or 3-4: the Goku's
+inline constexpr uint8_t kVegSceneCellSecretReply = 14; // CELL_SECRET_REPLY 1 Jack, 2 Miku, 3 Link: each in the session answers
+inline constexpr uint8_t kVegSceneLast   = kVegSceneCellSecretReply;
+inline constexpr uint8_t kVegArcMax = 10;
+inline constexpr uint8_t kVegSpeakerVegeta = 0xFF;
+struct VegetaEventPayload {
+    uint8_t  op;         // 1 -- kVegOp*
+    uint8_t  phase;      // 1 -- vegeta_drop's phase
+    uint8_t  clip;       // 1 -- vegeta_drop's clip id
+    uint8_t  clipSeq;    // 1 -- bumped on every clip start
+    uint8_t  scene;      // 1 -- kVegScene*, for kVegOpLine
+    uint8_t  order;      // 1 -- the line's order in the scene, from 1
+    uint8_t  speaker;    // 1 -- kVegSpeakerVegeta, or a peer slot
+    uint8_t  arc;        // 1 -- a meet scene's arc (1..kVegArcMax) for kVegSceneMeetJack/Miku/Link; else zero
+    uint32_t eventMs;    // 4 -- the host's time since the visit began
+    float    x, y, z;    // 12
+    float    yaw;        // 4
+};
+static_assert(sizeof(VegetaEventPayload) == 28, "VegetaEventPayload must be 28 bytes");
 
 // A pry the host is asked to run (PropPryIntent): the prop by key, its eid as the fallback.
 struct PropPryIntentPayload {

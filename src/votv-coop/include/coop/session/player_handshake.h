@@ -73,8 +73,23 @@ void AnnounceLocalSkin(coop::net::Session& session, const std::string& name);
 // slot; an unchanged name costs a compare, and a changed one is stored, applied to the slot's
 // puppet and re-sent to the other clients at the kind's pace, the newest kept past it (TickPrefs).
 // Client: host-only sender, stored, applied. True when recognised.
+// ONE OF EACH HERO (skins::HeroFamily): the host refuses a change to a hero another player wears, and a Join
+// whose saved skin is a taken hero is stored as the stock body. Either way the host sends the player a
+// correction -- a SkinChange about its OWN slot, [slot][len][name][len][refused name] -- and that player puts
+// the corrected skin on (unless it has already moved off the refused one) with a chat line.
 bool HandleSkinChange(coop::net::Session& session,
                       const coop::net::Session::ReliableMessage& msg);
+
+// The slot of ANOTHER player (not `exceptSlot`) whose skin is the same hero as `skin`, or -1 when the hero is
+// free or `skin` is an ordinary body. Outside a session nothing is taken. A non-empty `askerGuid` (the host's
+// proved id of the asker) also skips any slot whose ledger row carries that same id: the asker's own old seat
+// after a crash and rejoin, not yet reaped. Game thread (reads the ledger).
+int HeroHolderSlot(const std::string& skin, int exceptSlot, const std::string& askerGuid = std::string());
+
+// The nickname (UTF-8) of the OTHER player wearing `skin`'s hero, or empty when it is free for the local
+// player. Reads a snapshot the game thread refreshes every tick; a stale one (no session ticking) reads as
+// free. Any thread (the skins panel draws on the render thread).
+std::string HeroTakenBy(const std::string& skin);
 
 // Announce the local plate visibility mid-session, with the same trust and relay shape as the
 // skin. The at-join state rides the prefs flags byte of the Join. Game thread only.

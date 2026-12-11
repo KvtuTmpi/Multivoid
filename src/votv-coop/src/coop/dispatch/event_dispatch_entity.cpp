@@ -464,6 +464,20 @@ bool HandleEntityEvent(net::Session& session,
         });
         break;
     }
+    case net::ReliableKind::HookRetrieve: {
+        // Client to host: the client picked up an anchored hook; the host removes its own copy.
+        if (msg.payloadLen < sizeof(net::HookRetrievePayload)) break;
+        net::HookRetrievePayload p{};
+        std::memcpy(&p, msg.payload, sizeof(p));
+        if (msg.senderPeerSlot == 0) {   // host to client: someone's pickup; this peer's copy goes
+            ue_wrap::game_thread::Post([p] { ::coop::hook_anchor::OnRetired(p); });
+            break;
+        }
+        if (msg.senderPeerSlot < 1 || msg.senderPeerSlot >= net::kMaxPeers) break;
+        const uint8_t slot = static_cast<uint8_t>(msg.senderPeerSlot);
+        ue_wrap::game_thread::Post([p, slot] { ::coop::hook_anchor::OnRetrieve(p, slot); });
+        break;
+    }
     case net::ReliableKind::HookAnchorCommit: {
         // Client to host only: a hook that anchored both ends and is being handed over. The
         // arbiter in hook_anchor decides what of the sender's record it is willing to apply.

@@ -18,6 +18,11 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/world/keyed_objects.h"
+#include "ue_wrap/core/script_gate.h"
+#include "ue_wrap/engine/engine_attach.h"
+#include "ue_wrap/facts/function_row.h"
+#include "coop/net/wire_key_util.h"
+#include "coop/player/remote_player.h"
 
 #include "hook_sync_detail.h"
 
@@ -232,10 +237,44 @@ void RegisterAdopted(void* actor, uint8_t ownerSlot, uint16_t seq) {
     g_adopted.push_back(a);
 }
 
+namespace SG = ue_wrap::script_gate;
+// Every actionOptionIndex: filtered to the hook family below (hook_C's variants override it).
+UE_FACT_FN(kRowHookAction, "hook_anchor", nullptr, L"actionOptionIndex", AnyClass);
+constexpr int kTagRetrieve = 0x484B5254;  // 'HKRT'
+constexpr float kRetrieveReachCm = 900.0f;
+bool g_retrieveWatched = false;
+
+// CLIENT: this player's pickup of a hook it does not own. The body runs (the item lands in this inventory, the copy
+// goes); the host is told by the hook's save key.
+SG::Verdict OnHookActionPre(const SG::Call& c) {
+    auto* s = Session();
+    if (!s || IsHost() || !s->connected() || !c.object || !H::IsHookFamily(c.object)) return SG::Verdict::Run;
+    void* me = coop::players::Registry::Get().Local();
+    if (me && H::ActiveHookOf(me) == c.object) return SG::Verdict::Run;   // its own flying hook: the owner lane
+    SaveRecord rec;
+    if (!H::CaptureRecord(c.object, rec) || rec.key.empty()) {
+        UE_LOGW("hook_anchor: this player picked up a hook whose save key does not read -- the host keeps its copy");
+        return SG::Verdict::Run;
+    }
+    coop::net::HookRetrievePayload p{};
+    coop::net::WireKeyFromString(rec.key, p.key);
+    const bool sent = s->SendReliable(coop::net::ReliableKind::HookRetrieve, &p, sizeof(p));
+    UE_LOGI("hook_anchor: CLIENT picked up hook '%ls' -- %s", rec.key.c_str(),
+            sent ? "the host is told to remove its copy" : "the send was refused; the host keeps its copy");
+    return SG::Verdict::Run;
+}
+
 }  // namespace
 
 void Install(coop::net::Session* session) {
     g_session.store(session, std::memory_order_release);
+    if (!g_retrieveWatched) {
+        // Retried on the next Install when refused (the gate not installed yet, or its table full).
+        g_retrieveWatched = SG::WatchName(kRowHookAction, kTagRetrieve, &OnHookActionPre, nullptr);
+        if (!g_retrieveWatched)
+            UE_LOGE("hook_anchor: the script gate refused the hook pickup watch -- a client's pickup of an anchored "
+                    "hook leaves the host's copy standing until the next session retries it");
+    }
     if (g_keyNonce == 0) {
         std::random_device rd;
         g_keyNonce = (static_cast<uint32_t>(rd()) | 1u);
@@ -406,7 +445,87 @@ void OnAnchoredChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot) {
     // never needs a pose on the wire. The two attached flags are deliberately NOT restored here --
     // see ue_wrap/actors/hook.h.
     H::AdoptRecord(m, rec);
-    E::SetActorEnableCollision(m, false);  // loadData re-enables both of the hook's spheres
+    // loadData re-enables both of the hook's spheres. The mirror keeps them for traces only (query, no physics), so
+    // this player can look at it and pick it up -- the pickup is OnHookActionPre's -- and it pushes nothing.
+    E::SetActorEnableCollision(m, true);
+    void* comps[16] = {};
+    const int n = E::OwnPrimitiveComponents(m, comps, 16);
+    for (int i = 0; i < n; ++i) E::SetComponentCollisionEnabled(comps[i], 1);
+}
+
+namespace {
+// The hook-family actor with this save key. The adopted rows (hooks), or the mirror table (mirrors), first: an actor
+// adopted this session is not in the game's key map until its lazy getKey runs, so the game's resolver misses it.
+// The resolver covers what the save loaded and level hooks.
+void* FindHookByKey(const std::wstring& key, bool hostRows) {
+    if (key.empty()) return nullptr;
+    SaveRecord r;
+    if (hostRows) {
+        for (auto& a : g_adopted)
+            if (a.ref.Alive() && H::CaptureRecord(a.ref.Raw(), r) && r.key == key) return a.ref.Raw();
+    } else {
+        for (void* m : D::MirrorActors())
+            if (m && ue_wrap::reflection::IsLive(m) && H::CaptureRecord(m, r) && r.key == key) return m;
+    }
+    void* hook = ue_wrap::keyed_objects::Available() ? static_cast<void*>(ue_wrap::keyed_objects::Resolve(key.c_str()))
+                                                     : nullptr;
+    return hook && H::IsHookFamily(hook) ? hook : nullptr;
+}
+}  // namespace
+
+// CLIENT: the host removed a picked-up hook; this peer's copy of it goes too (save-loaded and level hooks have no
+// adopted row, so the host's death sweep sends nothing for them, and a peer that booted an adopted hook from the save
+// holds it outside the mirror table).
+void OnRetired(const coop::net::HookRetrievePayload& p) {
+    if (!GT::IsGameThread() || IsHost()) return;
+    const std::wstring key = coop::net::StringFromWireKey(p.key);
+    void* hook = FindHookByKey(key, /*hostRows=*/false);
+    if (!hook) return;   // the picker's own copy is already gone
+    void* me = coop::players::Registry::Get().Local();
+    if (me && H::ActiveHookOf(me) == hook) return;
+    H::WriteAttachedFlags(hook, false, false);
+    E::DestroyActor(hook);
+    UE_LOGI("hook_anchor: CLIENT removed its copy of hook '%ls' -- another player picked it up", key.c_str());
+}
+
+void OnRetrieve(const coop::net::HookRetrievePayload& p, uint8_t senderSlot) {
+    if (!GT::IsGameThread() || !IsHost() || senderSlot < 1 || senderSlot >= coop::players::kMaxPeers) return;
+    const std::wstring key = coop::net::StringFromWireKey(p.key);
+    void* hook = FindHookByKey(key, /*hostRows=*/true);
+    if (!hook || !H::IsHookFamily(hook)) {
+        UE_LOGI("hook_anchor: slot %u picked up hook '%ls', which this host no longer has -- nothing to remove",
+                (unsigned)senderSlot, key.c_str());
+        return;
+    }
+    // A hook someone is still holding is that player's, not a pickup.
+    for (uint8_t sl = 0; sl < coop::players::kMaxPeers; ++sl) {
+        void* body = sl == 0 ? coop::players::Registry::Get().Local()
+                             : (coop::players::Registry::Get().Puppet(sl)
+                                    ? coop::players::Registry::Get().Puppet(sl)->GetActor() : nullptr);
+        if (body && H::ActiveHookOf(body) == hook) {
+            UE_LOGW("hook_anchor: slot %u asked to remove hook '%ls', which slot %u is still holding -- refused",
+                    (unsigned)senderSlot, key.c_str(), (unsigned)sl);
+            return;
+        }
+    }
+    coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(senderSlot);
+    void* body = rp ? rp->GetActor() : nullptr;
+    ue_wrap::FVector a{}, b{};
+    if (body && E::TryGetActorLocation(body, a) && E::TryGetActorLocation(hook, b)) {
+        const float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
+        // Logged, not refused: the client's copy and its item are already gone and given; refusing would leave two.
+        if (dx * dx + dy * dy + dz * dz > kRetrieveReachCm * kRetrieveReachCm)
+            UE_LOGW("hook_anchor: slot %u picked up hook '%ls' from %.0f cm away by this host's view", (unsigned)senderSlot,
+                    key.c_str(), std::sqrt(dx * dx + dy * dy + dz * dz));
+    }
+    // The hook's own destroy fires nothing; the flags matter only to unhook_, which an ANCHOR's OnDestroyed runs and
+    // which would drop a prop_hook_C pickup here. Cleared right before the destroy so no anchor death in between can.
+    H::WriteAttachedFlags(hook, false, false);
+    E::DestroyActor(hook);
+    // Every client drops its copy by key (the picker's is already gone): save-loaded hooks have no adopted row for the
+    // death sweep to announce.
+    if (auto* s = Session(); s && s->connected()) s->SendReliable(coop::net::ReliableKind::HookRetrieve, &p, sizeof(p));
+    UE_LOGI("hook_anchor: slot %u picked up hook '%ls' -- the host's copy is removed", (unsigned)senderSlot, key.c_str());
 }
 
 void TickHost(uint64_t nowMs) {

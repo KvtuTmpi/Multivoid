@@ -10,6 +10,7 @@
 #include "coop/world/copy_graph_gate.h"
 
 #include "ue_wrap/actors/int_objects.h"
+#include "ue_wrap/actors/kerfur.h"
 #include "ue_wrap/actors/zombie.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
@@ -57,17 +58,40 @@ void Predict(void* mirror, const FVector& hitLoc) {
     if (const wchar_t* played = ue_wrap::zombie::PlayHitFeedback(mirror, hitLoc)) SayPredicted(played);
 }
 
-// The creature the intent names: a live host Npc element of a parked family, or a live host element of a class
-// whose graph a client's copy does not run (a boar is a prop, a fire tank a world actor), else null.
+// The creature the intent names: a live host Npc element of any family (a parked one, or one whose mirror a client
+// still runs, such as kerfurOmega_C, whose copy would break on the client's own addDamage), or a live host element of
+// a class whose graph a client's copy does not run (a boar is a prop, a fire tank a world actor), else null.
 void* CreatureOf(uint32_t eid) {
     const EL::ElementId id = static_cast<EL::ElementId>(eid);
-    void* actor = EL::LiveActorOfType(id, EL::ElementType::Npc);
-    if (actor && coop::npc_mirror_brain::IsParkedClass(R::ClassOf(actor))) return actor;
-    for (const EL::ElementType type : {EL::ElementType::Npc, EL::ElementType::Prop, EL::ElementType::WorldActor}) {
+    // Host-range only: a client-range Npc element is that client's own, not another client's to hit through the host.
+    if (EL::Registry::IsHostId(id))
+        if (void* npc = EL::LiveActorOfType(id, EL::ElementType::Npc)) return npc;
+    for (const EL::ElementType type : {EL::ElementType::Prop, EL::ElementType::WorldActor}) {
         void* gated = EL::LiveActorOfType(id, type);
         if (gated && coop::copy_graph_gate::IsGatedClass(R::ClassOf(gated))) return gated;
     }
     return nullptr;
+}
+
+// A swing at the mirror of a host Npc element whose class is neither gated nor parked (kerfurOmega_C and its skins,
+// whose prop form prop_kerfurOmega is a Prop element and stays on the prop claim): the client's copy runs its own graph,
+// so its addDamage would kill and destroy the copy alone (an Omega Kerfur has no health: any blow above 1 is its
+// death). The swing is the host's to judge and apply, as a parked family's is. Only a host-range id bound to this very
+// actor as an Npc claims; a client-local element is this machine's own. The caller asks on a connected client only
+// (hit_intent's OnAddDamagePre), so a host and single player never reach it.
+uint32_t ClaimNpcMirror(const sg::Call& c, coop::hit_intent::Swing& swing) {
+    const EL::ElementId eid = EL::Registry::Get().EidForActor(c.object);
+    // An Omega Kerfur NPC mirror not bound yet is still the host's: swallow the swing rather than let the copy break
+    // alone (the same answer the gated branch gives an unbound copy).
+    if (eid == EL::kInvalidId && ue_wrap::kerfur::IsKerfurActor(c.object)) {
+        if (!coop::hit_intent::ReadLocalSwing(c, swing)) return EL::kInvalidId;
+        return coop::hit_intent::kClaimedUnsent;
+    }
+    if (!EL::Registry::IsHostId(eid) || EL::LiveActorOfType(eid, EL::ElementType::Npc) != c.object)
+        return EL::kInvalidId;
+    if (!coop::hit_intent::ReadLocalSwing(c, swing)) return EL::kInvalidId;
+    Predict(c.object, swing.hitLoc);
+    return static_cast<uint32_t>(eid);
 }
 
 }  // namespace
@@ -79,9 +103,9 @@ uint32_t ClientClaim(const sg::Call& c, coop::hit_intent::Swing& swing) {
         const EL::ElementId gated = EL::Registry::Get().EidForActor(c.object);
         return gated == EL::kInvalidId ? coop::hit_intent::kClaimedUnsent : static_cast<uint32_t>(gated);
     }
-    if (!c.object || !coop::npc_mirror_brain::IsMarkedMirror(c.object) ||
-        !coop::npc_mirror_brain::IsParkedClass(R::ClassOf(c.object)))
-        return EL::kInvalidId;
+    if (!c.object) return EL::kInvalidId;
+    if (!coop::npc_mirror_brain::IsParkedClass(R::ClassOf(c.object))) return ClaimNpcMirror(c, swing);
+    if (!coop::npc_mirror_brain::IsMarkedMirror(c.object)) return EL::kInvalidId;
 
     if (!coop::hit_intent::ReadLocalSwing(c, swing)) return EL::kInvalidId;
 

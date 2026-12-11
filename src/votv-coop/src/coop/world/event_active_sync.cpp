@@ -123,6 +123,7 @@ const LaneOwned kLaneOwnedClasses[] = {
     { "arirShipAppear_C", "event_world_sync (the Day-13 ship tower)" },
     { "analogDScreenTest_C", "event_world_sync (the red phone's ring)" },
     { "event_fleshRain_C", "event_world_sync (the meat rain)" },
+    { "SkeletalMeshActor", "perfect_cell (Perfect Cell's visit: his copy is the event's sender)" },
 };
 const char* LaneFor(const std::string& className) {
     for (const auto& e : kLaneOwnedClasses)

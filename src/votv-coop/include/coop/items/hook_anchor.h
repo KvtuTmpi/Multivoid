@@ -22,6 +22,7 @@
 namespace coop::net {
 class Session;
 struct BlobChunkPayload;
+struct HookRetrievePayload;
 }  // namespace coop::net
 
 namespace coop::hook_anchor {
@@ -68,6 +69,14 @@ void OnCommitChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot);
 // mirror; every other peer swaps its owner-phase mirror for the anchored one; a joiner whose save
 // already carries this hook does nothing.
 void OnAnchoredChunk(const coop::net::BlobChunkPayload& p, uint8_t senderSlot);
+
+// THE PICKUP. An anchored hook on a client is the host's (a mirror, or a copy the client's save boot built), so the
+// client's own pickup (hook_C.actionOptionIndex: drophook, the item into its inventory, the actor destroyed) runs on
+// its copy and the hook's save key goes to the host as HookRetrieve. HOST: the canonical goes, its attached flags
+// cleared first so it mints no pickup of its own; TickHost's death sweep then retires the other peers' mirrors.
+// CLIENT: the host removed a picked-up hook (the same payload, sent host to clients); this copy goes too.
+void OnRetired(const coop::net::HookRetrievePayload& p);
+void OnRetrieve(const coop::net::HookRetrievePayload& p, uint8_t senderSlot);
 
 // HOST: death-watch the hooks this host has adopted. When one dies -- the player retrieved it, a
 // lifespan, the anchor prop was destroyed -- announce it on the SAME (ownerSlot, seq) the handoff

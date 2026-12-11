@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <vector>
 
 namespace ue_wrap::scs_rig {
@@ -35,5 +36,10 @@ namespace ue_wrap::scs_rig {
 // TemplateFlag resolves BY NAME -- a byte heuristic cannot survive two flags in one packed byte.
 int InstantiateCosmetics(void* actor, void* meshComp, void* rootComp,
                          void* bpClass, std::vector<void*>& outComponents);
+
+// A plain point light on `actor`, attached to `meshComp` at `relZ` cm up: the same deferred add the
+// template lights use, with the colour (B,G,R,A bytes), intensity and radius given. No shadows.
+// The component, or null. Game thread.
+void* AddGlowLight(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relZ);
 
 }  // namespace ue_wrap::scs_rig

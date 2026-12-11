@@ -5,14 +5,17 @@
 #include "coop/creatures/boar_sync.h"
 #include "coop/dev/perf_probe.h"
 #include "coop/interactables/atv_fleet.h"
+#include "coop/interactables/radio_link_sync.h"
 #include "coop/interactables/tv_link_sync.h"
 #include "coop/net/build_share.h"
+#include "coop/player/hero_passives.h"
 #include "coop/player/hunger_share.h"
 #include "coop/net/session.h"
 #include "coop/props/fireext_thrust_sync.h"
 #include "coop/props/starter_suitcase.h"
 #include "coop/world/agrav_sync.h"
 #include "coop/world/copy_graph_gate.h"
+#include "coop/world/custom_content_force.h"
 #include "coop/world/basalt_pillar.h"
 #include "coop/world/easter_hunt.h"
 #include "coop/world/evil_ending.h"
@@ -22,8 +25,10 @@
 #include "coop/world/erie_sync.h"
 #include "coop/world/event_world_sync.h"
 #include "coop/world/obelisk_copy.h"
+#include "coop/world/perfect_cell.h"
 #include "coop/world/solto_sync.h"
 #include "coop/world/trash_fling_sync.h"
+#include "coop/world/vegeta_drop.h"
 #include "ue_wrap/core/walk_timer.h"  // per-sync [WALK-TIME] attribution (diagnostic)
 
 namespace coop::event_lanes {
@@ -31,6 +36,7 @@ namespace coop::event_lanes {
 void Install(coop::net::Session& session) {
     coop::trash_fling_sync::Install(&session);  // the trash prank's fling: a post watch on the trasher
     coop::tv_link_sync::Install(&session);  // a web video on a television: watches on the set and its remote
+    coop::radio_link_sync::Install(&session);  // a song on a music radio: watches on the radio and its interface
     coop::evil_ending::Install(&session);  // the Evil's ending, shown to every player
     coop::door_jam_sync::Install(&session);  // the jammed doors
     coop::erie_sync::Install(&session);  // the Erie plush: a client's hit on its copy asked of the host, the morph's achievement sent
@@ -39,11 +45,14 @@ void Install(coop::net::Session& session) {
     coop::easter_hunt::Install(&session);  // the Easter hunt: the well, the bunny's talk and eggs, the host's for everyone
     coop::basalt_pillar::Install(&session);  // the Basalt Pillars: a client's dig asked of the host, each pillar's height sent
     coop::solto_sync::Install(&session);  // the Soltomia craft's start and leave, for a client's copy
+    coop::perfect_cell::Install(&session);  // Perfect Cell's visit: a player's swing at him
+    coop::vegeta_drop::Install(&session);  // Vegeta's weekly food drop for Goku
     coop::event_world_sync::Install(&session);  // the lake, the ship tower, the radio-tower vanish, the red phone, the locker roll, the meat rain
 }
 
 void Tick(coop::net::Session& session, bool isHost) {
     coop::tv_link_sync::Tick();  // a link that waits for its set (returns at once when none does)
+    coop::radio_link_sync::Tick();  // a track that waits for its radio, a catch-up seek (returns at once when none does)
     coop::evil_ending::Tick();  // HOST: its Evil's ending seen (one class lookup when none was ever minted); CLIENT: a held cue
     coop::easter_hunt::Tick();  // HOST: the bunny's state twice a second; CLIENT: a state waiting for its copy (returns at once when no bunny stands)
     coop::basalt_pillar::Tick();  // HOST: every two seconds, the pillars that rose; CLIENT: a height waiting for its copy
@@ -53,7 +62,11 @@ void Tick(coop::net::Session& session, bool isHost) {
     coop::level_fixture_sync::Tick();  // HOST: a look at its fixtures once a second; CLIENT: a copy waiting to be unseen
     coop::solto_sync::Tick();  // a craft cue that waits for its copy (returns at once when none does)
     coop::event_world_sync::Tick();  // a cue that waits for its target on a client; the host's sound seam and a client's rain refusal armed
+    coop::perfect_cell::Tick();  // Perfect Cell's visit: HOST the radio watch and his run; every peer its copy and the music
+    coop::vegeta_drop::Tick();  // Vegeta's food drop: HOST the weekly watch and his run; every peer its copy and the lines
     coop::hunger_share::Tick(&session);  // the host's hunger rule on this peer's own player, once a second
+    coop::hero_passives::Tick(&session);  // the worn hero's debuff on this peer's own player (Miku's hum, Jack's sanity); Jack's sale watch
+    coop::custom_content_force::Tick();  // the host's Custom Content switch on this peer's rules, once a second
     if (!isHost) return;
     namespace PP = coop::dev::perf_probe;
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:trash_fling"}; coop::trash_fling_sync::Tick(&session); }  // the props the trash prank flung
@@ -72,6 +85,7 @@ void OnDisconnect() {
     coop::copy_graph_gate::OnDisconnect();  // what a client's copies were refused
     coop::obelisk_copy::OnDisconnect();  // the spawn hook disarmed
     coop::tv_link_sync::OnDisconnect();  // the parked links and each set's last address
+    coop::radio_link_sync::OnDisconnect();  // the parked tracks and each radio's sequence number
     coop::evil_ending::OnDisconnect();  // an ending in progress here, and a held cue
     coop::easter_hunt::OnDisconnect();  // the bunny's state sent and waiting
     coop::basalt_pillar::OnDisconnect();  // the heights sent and the ones waiting
@@ -80,11 +94,15 @@ void OnDisconnect() {
     coop::vending_sync::OnDisconnect();
     coop::level_fixture_sync::OnDisconnect();  // what the host named, and the stand-ins
     coop::solto_sync::OnDisconnect();  // a held craft cue and the sponge hook
+    coop::perfect_cell::OnDisconnect();  // his copy, the music and the event state
+    coop::vegeta_drop::OnDisconnect();  // Vegeta's copy and the visit
     coop::event_world_sync::OnDisconnect();  // the held cues, the announced lockers and the two seams
     coop::starter_suitcase::OnDisconnect();  // the suitcases still owed
     coop::atv_fleet::OnDisconnect();  // the session's ATV check starts over
     coop::net::build_share::OnDisconnect();  // a build exchange in flight is over
     coop::hunger_share::OnDisconnect();  // this player's hunger rate is the game's again
+    coop::hero_passives::OnDisconnect();  // and its sanity rate
+    coop::custom_content_force::OnDisconnect();  // a Custom Content rule it turned on is off again
 }
 
 }  // namespace coop::event_lanes

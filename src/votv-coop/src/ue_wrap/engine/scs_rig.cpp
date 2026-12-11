@@ -322,6 +322,47 @@ void* SpawnDecalAttachedNode(void* anchorComp, const Node& n, const R::FName& bo
 // template's light fields (pre-registration raw writes, the archetype copy the engine's own
 // construction-script instancing performs), finish, attach, then the post-registration
 // setters for the render-state-coupled bits.
+void* AddGlowLightImpl(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relZ) {
+    if (!actor || !meshComp) return nullptr;
+    ResolveThunks();   // the light class and add/attach functions; the thunk set it also needs may be partial
+    if (!g_addCompFn || !g_finishCompFn || !g_attachFn || !g_pointLightClass) return nullptr;
+    FTransform rel{};
+    rel.RotW = 1.f;
+    rel.TZ = relZ;
+    rel.SX = rel.SY = rel.SZ = 1.f;
+    ParamFrame add(g_addCompFn);
+    add.Set<void*>(L"Class", g_pointLightClass);
+    add.Set<bool>(L"bManualAttachment", true);
+    add.SetRaw(L"RelativeTransform", &rel, sizeof(rel));
+    add.Set<bool>(L"bDeferredFinish", true);
+    if (!Call(actor, add)) return nullptr;
+    void* comp = add.Get<void*>(L"ReturnValue");
+    if (!comp) return nullptr;
+    auto put = [&](const wchar_t* cls, const wchar_t* prop, const void* v, size_t n) {
+        const int32_t off = PropOff(cls, prop);
+        if (off >= 0) std::memcpy(reinterpret_cast<uint8_t*>(comp) + off, v, n);
+    };
+    put(L"LightComponentBase", L"Intensity", &intensity, sizeof(intensity));
+    put(L"PointLightComponent", L"AttenuationRadius", &radius, sizeof(radius));
+    put(L"LightComponentBase", L"LightColor", &colorBGRA, sizeof(colorBGRA));
+    ParamFrame fin(g_finishCompFn);
+    fin.Set<void*>(L"Component", comp);
+    fin.Set<bool>(L"bManualAttachment", true);
+    fin.SetRaw(L"RelativeTransform", &rel, sizeof(rel));
+    Call(actor, fin);
+    const R::FName none{};
+    ParamFrame att(g_attachFn);
+    att.Set<void*>(L"Parent", meshComp);
+    att.SetRaw(L"SocketName", &none, sizeof(none));
+    att.Set<uint8_t>(L"LocationRule", kAttachRuleKeepRelative);
+    att.Set<uint8_t>(L"RotationRule", kAttachRuleKeepRelative);
+    att.Set<uint8_t>(L"ScaleRule", kAttachRuleKeepRelative);
+    att.Set<bool>(L"bWeldSimulatedBodies", false);
+    Call(comp, att);
+    if (g_setCastShadowsFn) { ParamFrame cs(g_setCastShadowsFn); cs.Set<bool>(L"bNewValue", false); Call(comp, cs); }
+    return comp;
+}
+
 void* AddPointLightNode(void* actor, void* meshComp, const Node& n, const R::FName& bone) {
     if (!g_addCompFn || !g_finishCompFn || !g_attachFn || !g_pointLightClass) return nullptr;
     // Template-faithful visibility: the base skin's life light ships invisible (only the sentient
@@ -471,6 +512,10 @@ int InstantiateCosmetics(void* actor, void* meshComp, void* rootComp,
         }
     }
     return made;
+}
+
+void* AddGlowLight(void* actor, void* meshComp, uint32_t colorBGRA, float intensity, float radius, float relZ) {
+    return AddGlowLightImpl(actor, meshComp, colorBGRA, intensity, radius, relZ);
 }
 
 }  // namespace ue_wrap::scs_rig

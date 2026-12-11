@@ -8,6 +8,7 @@
 #include "coop/net/intent_queue.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/player/hero_passives.h"  // NoteDronePress: whose trip a sale is
 #include "coop/player/roster_ledger.h"  // PerSlotState
 #include "coop/props/active_drive.h"
 
@@ -171,6 +172,8 @@ bool Execute(coop::net::Session& s, const coop::net::DroneFlyIntentPayload& p, u
                 static_cast<unsigned>(slot), leaveAfter5min ? "indefinitely" : "five minutes");
         return true;
     }
+    // A wish only: the trip's sale is this player's (Handsome Jack's bonus) once the drone really takes off.
+    coop::hero_passives::NoteDronePress(slot);
     if (!D::TriggerFly(console)) {
         ++g_denied;
         UE_LOGW("[DRONE-CALL] slot=%u -- triggerFly did not dispatch (no drone reference or the "
@@ -187,13 +190,22 @@ bool Execute(coop::net::Session& s, const coop::net::DroneFlyIntentPayload& p, u
 // ---- the client's gate -----------------------------------------------------------------------
 sg::Verdict OnActionPre(const sg::Call& call) {
     auto* s = g_session.load(std::memory_order_acquire);
-    if (!s || !s->connected() || s->role() != coop::net::Role::Client || !call.object) return sg::Verdict::Run;
+    if (!call.object) return sg::Verdict::Run;
+    const bool client = s && s->connected() && s->role() == coop::net::Role::Client;
 
     static void*   sFn = nullptr;
     static int32_t sActionOff = -1;
     if (call.function != sFn) {
         sFn = call.function;
         sActionOff = R::FindParamOffset(call.function, L"action");
+    }
+    if (!client) {
+        // The host's own keyboard press runs natively: if it starts a trip, the trip's sale is the host's (Handsome
+        // Jack's bonus). Only a wish until the drone takes off (hero_passives).
+        if (sActionOff >= 0 && *reinterpret_cast<uint8_t*>(call.locals + sActionOff) == kActionUse &&
+            D::IsCursorOnKeyboard(call.object))
+            coop::hero_passives::NoteDronePress(0);
+        return sg::Verdict::Run;
     }
     if (sActionOff < 0) return sg::Verdict::Run;
     if (*reinterpret_cast<uint8_t*>(call.locals + sActionOff) != kActionUse)

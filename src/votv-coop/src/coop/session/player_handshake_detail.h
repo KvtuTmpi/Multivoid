@@ -36,6 +36,12 @@ void StoreSkinForSlot(int slot, std::string name);
 // package path component). Logs nothing; the caller says an invalid name.
 size_t ParseSkinField(const uint8_t* p, size_t remaining, std::string* out);
 
+// Host: tell `slot`'s player to wear `name` because `refused` is a hero another player has: a SkinChange about
+// its own slot, [slot][len][name][len][refused] (defined in player_handshake_prefs.cpp; the Join's fallback
+// sends it too).
+void SendHeroCorrection(coop::net::Session& session, uint8_t slot, const std::string& name,
+                        const std::string& refused);
+
 // The display prefs' refusal log closed at a session's reset, its open window's sum said (defined in
 // player_handshake_prefs.cpp).
 void ClearPrefRefusals();

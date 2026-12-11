@@ -297,6 +297,15 @@ void Tick() {
     DumpFunctions(L"prop_equipment_flashlight_C", {});
     DumpFunctions(L"mainPlayer_C", {L"use", L"click", L"mouse", L"lmb", L"rmb", L"hold", L"hand", L"equip", L"action",
                                     L"drop", L"throw", L"inv", L"slot", L"hotbar", L"fire", L"primary", L"second"});
+    {
+        const std::vector<std::wstring> k = {L"fuel", L"health", L"repair", L"weld", L"used", L"gas", L"fix", L"tape", L"heal", L"fill", L"pour"};
+        DumpFunctions(L"ATV_C", k);
+        DumpFields(L"ATV_C", {L"fuel", L"health", L"repair", L"weld"});
+        for (const wchar_t* c : {L"prop_gascan_C", L"prop_welder_C", L"prop_ducttape_C", L"prop_gasCan_C", L"prop_tool_welder_C"}) {
+            DumpFunctions(c, {});
+            DumpFields(c, {});
+        }
+    }
     UE_LOGI("radio_probe: DONE");
     g_state = 3;
 }

@@ -36,6 +36,13 @@ namespace coop::skin_effects {
 //     blue/pink/green.
 void Apply(void* bodyActor, const std::string& skinName);
 
+// Miku's blue glow on a body (Kam 12-10: it lights while her PoPiPo boost runs). A state, not a skin, so it is
+// switched here: miku_quirks for her own body, hero_voice's GlowOn/GlowOff cues for her puppet on the other peers.
+// On is idempotent (nothing happens while the light is live, so it can be asked every tick and a rebuilt body gets
+// it back); a change to a non-Miku skin or the body's destroy drops it. HasMikuGlow is for the test log.
+void SetMikuGlow(void* bodyActor, bool on);
+bool HasMikuGlow(void* bodyActor);
+
 // Tear the rig down before the body actor dies (destroys the face actor;
 // components go down with the actor). RemotePlayer::Destroy calls this right
 // before DestroyActor.

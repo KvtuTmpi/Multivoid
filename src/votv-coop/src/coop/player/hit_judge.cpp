@@ -5,6 +5,7 @@
 #include "coop/player/hand_item.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
+#include "coop/session/player_handshake.h"
 
 #include "ue_wrap/core/trace.h"
 #include "ue_wrap/engine/engine.h"
@@ -25,6 +26,32 @@ float Dist(const FVector& a, const FVector& b) {
     return std::sqrt(dx * dx + dy * dy + dz * dz);
 }
 
+// An empty hand swings the player's own fist: better_holdItem_mainhand, finding no list_weapons row, sets armLength
+// to 200 and weaponData to the StructConst {montage none, damage 10, reload 0.5, length 200, force 1000, attack true,
+// no matEff} (capture_0102.txt, mainplayer_c.better_holditem_mainhand, its statements 78-79). No material multiplier,
+// so the most it deals is its damage.
+constexpr float kFistDamage = 10.f;
+constexpr float kFistLength = 200.f;
+
+// Goku's fist (coop/player/goku_quirks.cpp kDamageMul, kSsjMul): his swinger scales the empty hand's damage by 10, and
+// Super Saiyan by 50 on top, before addDamage reads it; a held item is not scaled. The skin is the one the slot
+// announced (player_handshake::SkinForSlot, as hero_voice reads it): goku_kakarot_skin01, goku_kakarot_ssj_01.
+constexpr float kGokuDamageMul = 10.f;
+constexpr float kGokuSsjMul    = 50.f;
+
+// The fist of `slot`, with the cap its skin's own fist reaches.
+ue_wrap::weapon_catalog::Swing FistSwing(int slot) {
+    ue_wrap::weapon_catalog::Swing fist;
+    fist.canSwing = true;
+    fist.length = kFistLength;
+    fist.maxDamage = kFistDamage;
+    const std::string& skin = coop::player_handshake::SkinForSlot(slot);
+    // Any Goku skin gets the Super Saiyan cap: the SSJ boost starts before its skin change reaches the host, and a cap
+    // only bounds what his own swinger already scaled.
+    if (skin.rfind("goku_kakarot", 0) == 0) fist.maxDamage *= kGokuDamageMul * kGokuSsjMul;
+    return fist;
+}
+
 }  // namespace
 
 float FacingCosine(const FVector& aim, const FVector& eye, const FVector& hitLoc) {
@@ -38,10 +65,16 @@ bool JudgeHit(int slot, const FVector& eye, const FVector& aim, const FVector& h
               float claimedDamage, float& outDamage, const char*& outReason) {
     outDamage = 0.f;
     ue_wrap::weapon_catalog::Swing swing;
-    if (!ue_wrap::weapon_catalog::Lookup(coop::hand_item::HeldItem(static_cast<uint8_t>(slot)), swing)) {
+    const std::wstring held = coop::hand_item::HeldItem(static_cast<uint8_t>(slot));
+    if (held.empty()) {
+        swing = FistSwing(slot);
+    } else if (!ue_wrap::weapon_catalog::Lookup(held, swing)) {
         outReason = "weapon table unreadable";
         return false;
     }
+    // A held item with no list_weapons row swings the fist too (better_holdItem_mainhand's StructConst for any item
+    // the table does not name).
+    if (!swing.canSwing && !held.empty()) swing = FistSwing(slot);
     if (!swing.canSwing) {
         outReason = "no swinging item";
         return false;

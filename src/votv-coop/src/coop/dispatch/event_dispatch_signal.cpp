@@ -25,6 +25,12 @@
 #include "coop/interactables/desk_panel_sync.h"  // DeskPanelState
 #include "coop/interactables/oven_progress_sync.h"  // OvenProgressState
 #include "coop/interactables/tv_link_sync.h"  // TvLink
+#include "coop/interactables/radio_link_sync.h"  // RadioLink
+#include "coop/world/perfect_cell.h"  // CellEvent
+#include "coop/player/hero_chatter.h"  // HeroChat
+#include "coop/world/vegeta_drop.h"     // VegetaEvent
+#include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
+#include "coop/player/hero_voice.h"  // HeroCue
 #include "coop/interactables/sat_console_sync.h"  // SatConsole
 #include "coop/interactables/drive_payload_sync.h"  // DrivePayload
 #include "coop/interactables/drive_sync.h"       // DriveSlotState
@@ -139,6 +145,77 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
                 ? static_cast<uint8_t>(msg.senderPeerSlot)
                 : static_cast<uint8_t>(0xFF);
         coop::tv_link_sync::OnLink(tl, tlslot);
+        break;
+    }
+    case net::ReliableKind::RadioLink: {
+        // The track a music radio was asked to play on another peer, or its pause or resume; this peer's copy of the
+        // radio takes it.
+        if (msg.payloadLen < sizeof(net::RadioLinkPayload)) {
+            UE_LOGW("event_feed: RadioLink payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+                    sizeof(net::RadioLinkPayload));
+            break;
+        }
+        net::RadioLinkPayload rl{};
+        std::memcpy(&rl, msg.payload, sizeof(rl));
+        const uint8_t rlslot =
+            (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
+                ? static_cast<uint8_t>(msg.senderPeerSlot)
+                : static_cast<uint8_t>(0xFF);
+        coop::radio_link_sync::OnLink(rl, rlslot);
+        break;
+    }
+    case net::ReliableKind::CellEvent: {
+        // Perfect Cell's visit: on a client the host's cue, on the host a client's request (its player struck him).
+        if (msg.payloadLen < sizeof(net::CellEventPayload)) {
+            UE_LOGW("event_feed: CellEvent payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+                    sizeof(net::CellEventPayload));
+            break;
+        }
+        net::CellEventPayload ce{};
+        std::memcpy(&ce, msg.payload, sizeof(ce));
+        const uint8_t ceslot =
+            (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
+                ? static_cast<uint8_t>(msg.senderPeerSlot)
+                : static_cast<uint8_t>(0xFF);
+        coop::perfect_cell::OnCue(ce, ceslot);
+        break;
+    }
+    case net::ReliableKind::HeroCue: {
+        // Another player's hero voice cue: played at that player's puppet, the same take the sender played.
+        if (msg.payloadLen < sizeof(net::HeroCuePayload)) break;
+        net::HeroCuePayload hc{};
+        std::memcpy(&hc, msg.payload, sizeof(hc));
+        if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers) {
+            coop::hero_voice::OnCue(static_cast<uint8_t>(msg.senderPeerSlot), hc.kind, hc.pick);
+            // Miku's hum is also a noise the creatures hear, made on the host (hero_passives ignores it elsewhere).
+            if (coop::hero_voice::IsHumCue(hc.kind))
+                coop::hero_passives::OnPeerHum(static_cast<uint8_t>(msg.senderPeerSlot));
+        }
+        break;
+    }
+    case net::ReliableKind::HeroChat: {
+        // The host's hero chatter line: played here at the speaker's body, its subtitle shown when near.
+        if (msg.payloadLen < sizeof(net::HeroChatPayload)) break;
+        net::HeroChatPayload hp{};
+        std::memcpy(&hp, msg.payload, sizeof(hp));
+        coop::hero_chatter::OnCue(hp);
+        break;
+    }
+    case net::ReliableKind::VegetaEvent: {
+        // Vegeta's food drop: on a client the host's cue (its own copy of him, the lines); on the host a client's request
+        // (its player swung at him).
+        if (msg.payloadLen < sizeof(net::VegetaEventPayload)) {
+            UE_LOGW("event_feed: VegetaEvent payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+                    sizeof(net::VegetaEventPayload));
+            break;
+        }
+        net::VegetaEventPayload ve{};
+        std::memcpy(&ve, msg.payload, sizeof(ve));
+        const uint8_t veslot =
+            (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
+                ? static_cast<uint8_t>(msg.senderPeerSlot)
+                : static_cast<uint8_t>(0xFF);
+        coop::vegeta_drop::OnCue(ve, veslot);
         break;
     }
     case net::ReliableKind::OvenProgressState: {

@@ -20,6 +20,7 @@
 #include "coop/net/net_clock.h"
 #include "coop/net/refusal_tally.h"
 #include "coop/net/session.h"
+#include "coop/player/local_body.h"
 #include "coop/player/nameplate.h"
 #include "coop/player/nick_color.h"
 #include "coop/player/players_registry.h"
@@ -30,7 +31,9 @@
 #include "ue_wrap/core/log.h"
 
 #include <array>
+#include <chrono>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -132,10 +135,92 @@ void Refuse(int sender, const char* why) {
     g_refusals.Note(static_cast<uint8_t>(sender), why, net::RefusalTally::Clock::now());
 }
 
+// The heroes the OTHER players wear, for the skins panel on the render thread: (family, UTF-8 nick), rebuilt by
+// TickPrefs each tick. Stamped, so a panel drawn after the session stopped ticking reads every hero as free.
+struct HeroTaken { std::string family; std::string nick; };
+std::mutex             g_heroMu;
+std::vector<HeroTaken> g_heroTaken;
+int64_t                g_heroStampMs = 0;
+constexpr int64_t      kHeroStaleMs = 2000;
+
+int64_t SteadyMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// What `slot` wears now: the local player's own choice for its own slot, the ledger for everyone else.
+std::string WornBySlot(int slot, uint8_t self) {
+    if (slot == self) return coop::local_body::LocalSkinName();
+    const coop::roster_ledger::Row& r = coop::roster_ledger::Get(slot);
+    return r.occupied() ? r.skin : std::string();
+}
+
+void PublishHeroSnapshot() {
+    std::vector<HeroTaken> taken;
+    const uint8_t self = coop::players::Registry::Get().LocalPeerId();
+    if (self < net::kMaxPeers) {
+        for (int slot = 0; slot < net::kMaxPeers; ++slot) {
+            if (slot == self) continue;
+            const std::string fam = coop::skins::HeroFamily(WornBySlot(slot, self));
+            if (fam.empty()) continue;
+            taken.push_back({fam, coop::chat_feed::ToUtf8(NicknameForSlot(static_cast<uint8_t>(slot)))});
+        }
+    }
+    std::lock_guard<std::mutex> lk(g_heroMu);
+    g_heroTaken = std::move(taken);
+    g_heroStampMs = SteadyMs();
+}
+
+// Host: `slot` asked for `name`, a hero `holder` already wears. Nothing is stored or relayed; the asker is told
+// to put back what the host holds for it.
+void RefuseTakenHero(net::Session& session, uint8_t slot, const std::string& name, int holder) {
+    g_pendingSkin[slot].pace.Withdraw();
+    const std::string& held = coop::roster_ledger::Get(slot).skin;
+    SendHeroCorrection(session, slot, held.empty() ? std::string(coop::skins::kNativeSkinName) : held, name);
+    UE_LOGI("player_handshake: slot %u asked for hero skin '%s', which slot %d wears -- refused",
+            static_cast<unsigned>(slot), name.c_str(), holder);
+}
+
 }  // namespace
+
+void SendHeroCorrection(net::Session& session, uint8_t slot, const std::string& name,
+                        const std::string& refused) {
+    std::vector<uint8_t> p = BuildSkinChangePayload(slot, name);
+    const uint8_t len = static_cast<uint8_t>(refused.size() > 48 ? 48 : refused.size());
+    p.push_back(len);
+    p.insert(p.end(), refused.begin(), refused.begin() + len);
+    session.SendReliableToSlot(slot, net::ReliableKind::SkinChange, p.data(), static_cast<int>(p.size()));
+}
+
+int HeroHolderSlot(const std::string& skin, int exceptSlot, const std::string& askerGuid) {
+    UE_ASSERT_GAME_THREAD("HeroHolderSlot (ledger)");
+    const std::string fam = coop::skins::HeroFamily(skin);
+    if (fam.empty()) return -1;
+    const uint8_t self = coop::players::Registry::Get().LocalPeerId();
+    if (self >= net::kMaxPeers) return -1;  // not in a session: nobody else to have it
+    for (int slot = 0; slot < net::kMaxPeers; ++slot) {
+        if (slot == exceptSlot) continue;
+        // The asker's own stale seat (a crash and rejoin before the old one was reaped) is not another player.
+        if (!askerGuid.empty() && coop::roster_ledger::Get(slot).guid == askerGuid) continue;
+        const std::string worn = WornBySlot(slot, self);
+        if (!worn.empty() && coop::skins::HeroFamily(worn) == fam) return slot;
+    }
+    return -1;
+}
+
+std::string HeroTakenBy(const std::string& skin) {
+    const std::string fam = coop::skins::HeroFamily(skin);
+    if (fam.empty()) return {};
+    std::lock_guard<std::mutex> lk(g_heroMu);
+    if (SteadyMs() - g_heroStampMs > kHeroStaleMs) return {};
+    for (const HeroTaken& t : g_heroTaken)
+        if (t.family == fam) return t.nick;
+    return {};
+}
 
 void TickPrefs(net::Session& session) {
     g_refusals.Flush(net::RefusalTally::Clock::now());
+    PublishHeroSnapshot();  // both roles: the skins panel greys the heroes the others wear
     if (session.role() != net::Role::Host) return;
     uint64_t now = 0;  // read once, and only when a value is owed
     for (int slot = 1; slot < net::kMaxPeers; ++slot) {
@@ -145,7 +230,13 @@ void TickPrefs(net::Session& session) {
         if (!skin.pace.Owed() && !plate.pace.Owed() && !color.pace.Owed()) continue;
         if (now == 0) now = net::NowMs();
         const uint8_t s = static_cast<uint8_t>(slot);
-        if (skin.pace.Due(kSkinBudget, now)) ApplySkinChange(session, s, skin.value);
+        if (skin.pace.Due(kSkinBudget, now)) {
+            // Re-judged when paid: another player may have put the hero on while this change waited.
+            if (const int holder = HeroHolderSlot(skin.value, s, session.ProvedGuidForSlot(s)); holder >= 0)
+                RefuseTakenHero(session, s, skin.value, holder);
+            else
+                ApplySkinChange(session, s, skin.value);
+        }
         if (plate.pace.Due(kPrefBudget, now)) ApplyNameplateChange(session, s, plate.value);
         if (color.pace.Due(kPrefBudget, now)) ApplyNickColorChange(session, s, color.value);
     }
@@ -218,6 +309,12 @@ bool HandleSkinChange(net::Session& session,
             pend.pace.Withdraw();
             return true;
         }
+        // One of each hero: a hero another player wears is refused, and the asker is put back.
+        if (const int holder = HeroHolderSlot(name, describedSlot, session.ProvedGuidForSlot(describedSlot));
+            holder >= 0) {
+            RefuseTakenHero(session, describedSlot, name, holder);
+            return true;
+        }
         pend.value = name;
         if (pend.pace.Offer(kSkinBudget, net::NowMs())) ApplySkinChange(session, describedSlot, name);
         return true;
@@ -229,7 +326,19 @@ bool HandleSkinChange(net::Session& session,
                 msg.senderPeerSlot);
         return true;
     }
-    if (describedSlot == coop::players::Registry::Get().LocalPeerId()) return true;  // our own echo
+    if (describedSlot == coop::players::Registry::Get().LocalPeerId()) {
+        // The host never echoes our own change; a SkinChange about us that names a refused skin after the first
+        // field is its hero correction (SendHeroCorrection). Without that field it is an echo, dropped as before.
+        const size_t first = ParseSkinField(msg.payload + 1, static_cast<size_t>(msg.payloadLen) - 1, &name);
+        std::string refused;
+        const size_t off = 1 + first;
+        if (first > 0 && off < static_cast<size_t>(msg.payloadLen) &&
+            ParseSkinField(msg.payload + off, static_cast<size_t>(msg.payloadLen) - off, &refused) > 0 &&
+            !refused.empty()) {
+            coop::local_body::ApplyHostCorrection(name, refused);
+        }
+        return true;
+    }
     StoreSkinForSlot(describedSlot, name);
     PushSkinChangedLine(describedSlot, name);
     return true;

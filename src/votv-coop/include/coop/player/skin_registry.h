@@ -90,4 +90,13 @@ const std::vector<SkinEntry>& Entries(bool rescan = false);
 // Filesystem only; any thread.
 std::vector<std::wstring> PakDirs();
 
+// HEROES: one of each per server (Kam 12-10). A hero is a pak skin that is a character -- Goku, Miku, the
+// Helldiver, Master Chief -- and its variants are ONE hero: goku_kakarot_skin01 and goku_kakarot_ssj_01 are
+// both Goku, so the player who is Goku can go Super Saiyan and nobody else can put either on. The ordinary
+// bodies stay shared by anyone: dr_kel, the builtin kerfur skins and the scientists (the starter roll and
+// the scientists.pak bundle). Every other pak skin is a hero; a known prefix (kHeroFamilies) folds its
+// variants together, and an unknown pak skin is a hero of its own name. Returns the family key, or empty
+// for an ordinary skin. Pure; any thread.
+std::string HeroFamily(const std::string& skin);
+
 }  // namespace coop::skins

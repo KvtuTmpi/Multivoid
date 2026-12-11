@@ -77,6 +77,10 @@ msgid "%1$s added %2$d points"
 msgstr "[[%1$s added %2$d points]]"
 
 #, c-format
+msgid "%1$s already plays that hero -- one of each per server"
+msgstr "[[%1$s already plays that hero -- one of each per server]]"
+
+#, c-format
 msgid "%1$s appears %2$llu time with different values; the FIRST line (line %3$d) wins. Pick which one to keep:"
 msgid_plural "%1$s appears %2$llu times with different values; the FIRST line (line %3$d) wins. Pick which one to keep:"
 msgstr[0] "[[%1$s appears %2$llu time with different values; the FIRST line (line %3$d) wins. Pick which one to keep:]]"
@@ -145,6 +149,10 @@ msgstr "[[%1$s could not sell that: the host's store will not take it]]"
 #, c-format
 msgid "%1$s deleted an email: %2$s"
 msgstr "[[%1$s deleted an email: %2$s]]"
+
+#, c-format
+msgid "%1$s is a hero another player already has -- you are wearing %2$s"
+msgstr "[[%1$s is a hero another player already has -- you are wearing %2$s]]"
 
 #, c-format
 msgid "%1$s is asleep -- the world runs faster"
@@ -548,6 +556,15 @@ msgstr "[[DIRECT]]"
 msgid "DISCONNECTED"
 msgstr "[[DISCONNECTED]]"
 
+msgid "Debuff: gets hungry 2x faster"
+msgstr "[[Debuff: gets hungry 2x faster]]"
+
+msgid "Debuff: hums at random -- nearby players and creatures hear her"
+msgstr "[[Debuff: hums at random -- nearby players and creatures hear her]]"
+
+msgid "Debuff: sanity drains 2x faster when no one is near"
+msgstr "[[Debuff: sanity drains 2x faster when no one is near]]"
+
 msgid "Developer tools are hidden. Set [dev] devkeys=1 in multivoid.ini to show them."
 msgstr "[[Developer tools are hidden. Set [dev] devkeys=1 in multivoid.ini to show them.]]"
 
@@ -632,6 +649,9 @@ msgstr "[[Files that will be included]]"
 msgid "Finding a route to %s"
 msgstr "[[Finding a route to %s]]"
 
+msgid "Force Custom Content on"
+msgstr "[[Force Custom Content on]]"
+
 msgid "Free camera"
 msgstr "[[Free camera]]"
 
@@ -640,6 +660,9 @@ msgstr "[[Free camera: the host has not allowed this.]]"
 
 msgid "Gamemode:"
 msgstr "[[Gamemode:]]"
+
+msgid "Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his sanity drains twice as fast while no other player is near. On by default."
+msgstr "[[Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his sanity drains twice as fast while no other player is near. On by default.]]"
 
 #, c-format
 msgid "Graphics API: %s"
@@ -650,6 +673,18 @@ msgstr "[[HOME also toggles it. WASD move, Space and Ctrl up and down, Shift fas
 
 msgid "HOST"
 msgstr "[[HOST]]"
+
+msgid "Hero passives and debuffs"
+msgstr "[[Hero passives and debuffs]]"
+
+msgid "Hero voice sounds"
+msgstr "[[Hero voice sounds]]"
+
+msgid "Hero voice volume"
+msgstr "[[Hero voice volume]]"
+
+msgid "Hero voices"
+msgstr "[[Hero voices]]"
 
 #, c-format
 msgid ""
@@ -675,6 +710,13 @@ msgstr "[[Host identity: %s]]"
 
 msgid "Host tools"
 msgstr "[[Host tools]]"
+
+msgid ""
+"Hurt, death and jump shouts of hero skins. Local preference\n"
+"(voice.hero_enabled, voice.hero_volume)."
+msgstr ""
+"[[Hurt, death and jump shouts of hero skins. Local preference\n"
+"(voice.hero_enabled, voice.hero_volume).]]"
 
 msgid "ID"
 msgstr "[[ID]]"
@@ -942,6 +984,15 @@ msgstr "[[Overlay fonts (per surface):]]"
 msgid "PLAYERS"
 msgstr "[[PLAYERS]]"
 
+msgid "Passive: Super Sprint"
+msgstr "[[Passive: Super Sprint]]"
+
+msgid "Passive: his pickups and sales pay 1.35x"
+msgstr "[[Passive: his pickups and sales pay 1.35x]]"
+
+msgid "Passive: strong punch + Super Saiyan"
+msgstr "[[Passive: strong punch + Super Saiyan]]"
+
 msgid "Password  (leave empty if the server has none)"
 msgstr "[[Password  (leave empty if the server has none)]]"
 
@@ -958,6 +1009,10 @@ msgstr "[[Peers: %1$d,  worst ping %2$d ms]]"
 #, c-format
 msgid "Peers: %d"
 msgstr "[[Peers: %d]]"
+
+#, c-format
+msgid "Perfect Cell is beaten! Everyone gets %d points."
+msgstr "[[Perfect Cell is beaten! Everyone gets %d points.]]"
 
 #, c-format
 msgid "Permanently ban %s?"
@@ -1037,6 +1092,12 @@ msgstr "[[RANDOM rep-tiered ariral prank (summonArirPrank)]]"
 
 msgid "RELAY"
 msgstr "[[RELAY]]"
+
+msgid "Radio: a player's song was not played here. This save's Custom Content rule is off."
+msgstr "[[Radio: a player's song was not played here. This save's Custom Content rule is off.]]"
+
+msgid "Radio: another player is playing a song that is not in your radio folder."
+msgstr "[[Radio: another player is playing a song that is not in your radio folder.]]"
 
 msgid "Rain, fog and the rest of the weather are under Events > Weather."
 msgstr "[[Rain, fog and the rest of the weather are under Events > Weather.]]"
@@ -1328,6 +1389,10 @@ msgstr "[[TV: this install has no yt-dlp, so a YouTube link cannot play.]]"
 msgid "TV: this set has no power, so the link was not played."
 msgstr "[[TV: this set has no power, so the link was not played.]]"
 
+#, c-format
+msgid "Taken by %s"
+msgstr "[[Taken by %s]]"
+
 msgid "Takes effect at the next session."
 msgstr "[[Takes effect at the next session.]]"
 
@@ -1350,6 +1415,9 @@ msgstr "[[Teleport me to %s]]"
 
 msgid "Teleport to me"
 msgstr "[[Teleport to me]]"
+
+msgid "Teleport to the Control Center"
+msgstr "[[Teleport to the Control Center]]"
 
 msgid "Teleport to the host"
 msgstr "[[Teleport to the host]]"
@@ -1680,6 +1748,9 @@ msgstr "[[Trigger a game event. 'day N' is the day it unlocks; the blue time is 
 
 msgid "Try again in a moment."
 msgstr "[[Try again in a moment.]]"
+
+msgid "Turn the world rule Custom Content on for everyone in this game while it runs, so players' own songs and videos play even when the save has the rule off. The save file keeps its own setting. Off by default."
+msgstr "[[Turn the world rule Custom Content on for everyone in this game while it runs, so players' own songs and videos play even when the save has the rule off. The save file keeps its own setting. Off by default.]]"
 
 msgid "Type /help for the commands."
 msgstr "[[Type /help for the commands.]]"

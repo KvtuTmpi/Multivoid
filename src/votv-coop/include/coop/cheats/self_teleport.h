@@ -15,4 +15,7 @@ void ToPlayer(int slot);
 // Lift this machine's body 1.5 m straight up, to fall back onto whatever floor is there.
 void Unstuck();
 
+// Put this machine's body in the base's signal room (the control center), facing its main window newbaseWindow_2.
+void ToControlCenter();
+
 }  // namespace coop::cheats::self_teleport

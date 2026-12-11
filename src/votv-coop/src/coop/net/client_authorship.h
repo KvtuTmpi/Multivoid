@@ -168,6 +168,11 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::AtvPartIntent:
     case ReliableKind::OvenProgressState:
     case ReliableKind::TvLink:
+    case ReliableKind::HeroCue:
+    case ReliableKind::HookRetrieve:
+    case ReliableKind::RadioLink:
+    case ReliableKind::CellEvent:          // a client's kCellOpHit request alone; the host drops any other op
+    case ReliableKind::VegetaEvent:        // a client's kVegOpHit request alone; the host drops any other op
         return ClientAuthorship::Client;
     // The Host row matches MTA's protected element data, which a client may not write: opt-in there
     // (reference/mtasa-blue/Server/mods/deathmatch/logic/CGame.cpp:2743-2755), the only mode here.
@@ -272,6 +277,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::CheatResult:
     case ReliableKind::AtvPassengerAnswer:
     case ReliableKind::AtvPassengerTable:
+    case ReliableKind::HeroChat:          // the host alone decides who of the heroes talks
         return ClientAuthorship::Host;
     }
     return ClientAuthorship::NotAKind;  // a byte value that names no kind: refused like Host

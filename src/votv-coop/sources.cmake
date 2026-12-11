@@ -33,6 +33,9 @@ set(VOTVCOOP_SOURCES
     src/coop/player/client_model.cpp
     src/coop/player/skin_effects.cpp
     src/coop/player/hero_voice.cpp
+    src/coop/player/hero_chatter.cpp
+    src/coop/player/puppet_punch.cpp
+    src/coop/player/ki_fx.cpp
     src/coop/player/skin_registry.cpp
     src/coop/player/local_body.cpp
     src/coop/requester_feedback/requester_feedback.cpp
@@ -164,6 +167,9 @@ set(VOTVCOOP_SOURCES
     src/coop/items/order_sync.cpp
     src/coop/items/radio_item.cpp
     src/coop/items/radio_walkie.cpp
+    src/coop/items/atv_fuel_test.cpp
+    src/coop/player/goku_quirks.cpp
+    src/coop/player/miku_quirks.cpp
     src/coop/items/order_queue_sync.cpp
     src/coop/world/firefly_sync.cpp
     src/coop/world/spawn_authority.cpp
@@ -183,6 +189,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/agrav_sync.cpp
     src/coop/world/copy_graph_gate.cpp
     src/coop/world/event_lanes.cpp
+    src/coop/world/custom_content_force.cpp
     src/coop/world/obelisk_copy.cpp
     src/coop/world/ufo_shield_sync.cpp
     src/coop/creatures/boar_sync.cpp
@@ -288,6 +295,8 @@ set(VOTVCOOP_SOURCES
     src/coop/world/basalt_pillar.cpp
     src/coop/world/solto_sync.cpp
     src/coop/world/event_world_sync.cpp
+    src/coop/world/perfect_cell.cpp
+    src/coop/world/vegeta_drop.cpp
     src/coop/world/vent_crawler_sync.cpp
     src/coop/props/prop_food_sync.cpp
     src/coop/props/starter_suitcase.cpp
@@ -475,6 +484,9 @@ set(VOTVCOOP_SOURCES
     src/coop/interactables/tv_link_sync.cpp
     src/coop/interactables/tv_link_resolver.cpp
     src/ue_wrap/devices/tv.cpp
+    src/coop/interactables/radio_link_sync.cpp
+    src/coop/interactables/radio_songs.cpp
+    src/ue_wrap/devices/music_radio.cpp
     src/coop/interactables/drive_payload_sync.cpp
     src/coop/interactables/drive_sync.cpp
     src/coop/interactables/eraser_press_intent.cpp
@@ -643,6 +655,7 @@ set(VOTVCOOP_SOURCES
     src/coop/player/roster.cpp
     src/coop/player/roster_ledger.cpp
     src/coop/player/hunger_share.cpp
+    src/coop/player/hero_passives.cpp
     src/coop/moderation/ban_list.cpp
     src/coop/moderation/ban_list_selftest.cpp
     src/coop/moderation/cremate.cpp

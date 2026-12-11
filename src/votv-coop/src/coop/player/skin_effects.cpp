@@ -168,6 +168,49 @@ std::map<void*, Rig> g_rigs;
 
 // Drop entries whose body actor is gone (a world change, respawn churn). Bounded by the peer
 // count; the walk is trivial and runs only on Apply.
+// The Super Saiyan glow (Kam 12-10): a warm gold point light on a body wearing the SSJ Goku skin, on every peer,
+// since the skin itself is what the others receive. Keyed by body; dropped on a skin change or the body's death.
+constexpr const char* kSsjSkin = "goku_kakarot_ssj_01";
+struct Glow { void* comp = nullptr; int32_t idx = -1; };
+std::map<void*, Glow> g_glows;
+
+void DropGlow(void* bodyActor, bool actorDying) {
+    auto it = g_glows.find(bodyActor);
+    if (it == g_glows.end()) return;
+    if (!actorDying && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx))
+        E::DestroyComponent(it->second.comp, bodyActor);
+    g_glows.erase(it);
+}
+
+void ApplyGlow(void* bodyActor, const std::string& skinName) {
+    if (skinName != kSsjSkin) { DropGlow(bodyActor, false); return; }
+    auto it = g_glows.find(bodyActor);
+    if (it != g_glows.end() && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx)) return;
+    void* mesh = Pup::GetMeshPlayerVisibleComponent(bodyActor);
+    if (!mesh) mesh = Pup::GetNativeBodyMeshComponent(bodyActor);
+    if (!mesh) return;
+    // FColor bytes B,G,R,A: a golden yellow.
+    void* c = ue_wrap::scs_rig::AddGlowLight(bodyActor, mesh, 0xFFFFD040u, 8000.f, 450.f, 100.f);
+    if (!c) { UE_LOGW("skin_effects: the Super Saiyan glow could not be added to %p", bodyActor); return; }
+    g_glows[bodyActor] = Glow{c, R::InternalIndexOf(c)};
+    UE_LOGI("skin_effects: Super Saiyan glow on %p", bodyActor);
+}
+
+// Miku's blue glow (Kam 12-10): on while her PoPiPo boost runs, which is a state, not a skin, so it is switched by
+// miku_quirks on her own body and by her cues on the others' puppets. Kept apart from the Super Saiyan glow so
+// neither ever removes the other's light; a change to any other skin drops it.
+constexpr const char* kMikuPrefix = "hatsune_miku_";
+std::map<void*, Glow> g_mikuGlows;
+
+void DropMikuGlow(void* bodyActor, bool actorDying) {
+    auto it = g_mikuGlows.find(bodyActor);
+    if (it == g_mikuGlows.end()) return;
+    if (!actorDying && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx))
+        E::DestroyComponent(it->second.comp, bodyActor);
+    g_mikuGlows.erase(it);
+    UE_LOGI("skin_effects: Miku glow off %p", bodyActor);
+}
+
 void SweepDeadRigs() {
     for (auto it = g_rigs.begin(); it != g_rigs.end();) {
         if (!R::IsLiveByIndex(it->first, it->second.actorIdx)) {
@@ -357,6 +400,8 @@ void StepFx(void* bodyActor, const ue_wrap::FVector& pos, bool localBody) {
 void Apply(void* bodyActor, const std::string& skinName) {
     if (!bodyActor) return;
     SweepDeadRigs();
+    ApplyGlow(bodyActor, skinName);
+    if (skinName.rfind(kMikuPrefix, 0) != 0) DropMikuGlow(bodyActor, false);
 
     const Profile* prof = FindProfile(skinName);
     auto it = g_rigs.find(bodyActor);
@@ -479,7 +524,35 @@ void Apply(void* bodyActor, const std::string& skinName) {
     g_rigs.emplace(bodyActor, std::move(rig));
 }
 
+void SetMikuGlow(void* bodyActor, bool on) {
+    if (!bodyActor) return;
+    if (!on) { DropMikuGlow(bodyActor, !R::IsLive(bodyActor)); return; }
+    if (!R::IsLive(bodyActor)) return;
+    auto it = g_mikuGlows.find(bodyActor);
+    if (it != g_mikuGlows.end() && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx)) return;
+    void* mesh = Pup::GetMeshPlayerVisibleComponent(bodyActor);
+    if (!mesh) mesh = Pup::GetNativeBodyMeshComponent(bodyActor);
+    if (!mesh) return;
+    // Packed 0xAARRGGBB (the same packing as the gold glow above): a bright Miku blue.
+    void* c = ue_wrap::scs_rig::AddGlowLight(bodyActor, mesh, 0xFF40A0FFu, 8000.f, 450.f, 100.f);
+    if (!c) {
+        // Asked every tick while the boost runs, so one failure is logged once per body, not per frame.
+        static void* s_failed = nullptr;
+        if (s_failed != bodyActor) { s_failed = bodyActor; UE_LOGW("skin_effects: the Miku glow could not be added to %p", bodyActor); }
+        return;
+    }
+    g_mikuGlows[bodyActor] = Glow{c, R::InternalIndexOf(c)};
+    UE_LOGI("skin_effects: Miku glow on %p", bodyActor);
+}
+
+bool HasMikuGlow(void* bodyActor) {
+    auto it = g_mikuGlows.find(bodyActor);
+    return it != g_mikuGlows.end() && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx);
+}
+
 void OnBodyDestroyed(void* bodyActor) {
+    DropGlow(bodyActor, /*actorDying=*/true);
+    DropMikuGlow(bodyActor, /*actorDying=*/true);
     auto it = g_rigs.find(bodyActor);
     if (it == g_rigs.end()) return;
     TeardownRig(bodyActor, it->second, /*actorDying=*/true);

@@ -28,6 +28,10 @@ void Install(coop::net::Session* session);
 // HOST: a client's AtvPartIntent (router: event_dispatch_atv_part.cpp). Game thread.
 void OnIntent(coop::net::Session& session, const coop::net::AtvPartIntentPayload& payload, uint8_t senderSlot);
 
+// CLIENT: a refuel or repair the copy took while the host syncs the ATV is gathered per ATV and sent as one
+// kAddFuel / kAddHealth at most every few hundred ms (a pour can run its body every tick). Game thread, per pump tick.
+void Tick();
+
 // Counters for the session-end line and the drill.
 struct Stats {
     uint64_t asked;     // CLIENT: bodies cancelled here and asked of the host

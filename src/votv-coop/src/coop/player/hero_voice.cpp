@@ -4,10 +4,14 @@
 
 #include "coop/config/config.h"
 #include "coop/net/protocol.h"
+#include "coop/net/session.h"
 #include "coop/player/local_body.h"
+#include "coop/player/ki_fx.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/puppet_events.h"
+#include "coop/player/puppet_punch.h"
 #include "coop/player/remote_player.h"
+#include "coop/player/skin_effects.h"
 #include "coop/player/skin_registry.h"
 #include "coop/session/player_handshake.h"
 
@@ -39,10 +43,61 @@ namespace {
 namespace fs = std::filesystem;
 namespace CFG = coop::config;
 
-enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4, kKinds = 5 };
-const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt"};
+// 0..4 are inferred from the body; 5..11 are events a hero quirk plays (goku_quirks: the Super Saiyan change);
+// 12..18 are miku_quirks' (the wake alarm, the music box while she sleeps, PoPiPo while she runs, and the blue glow).
+// 19 is a hero's intro; 20 Miku's random hum (hero_passives).
+// They are appended, so the older kinds keep their wire values.
+// kHumStop, kSleepStop, kSongStop, kGlowOn and kGlowOff have no clip: they only end or switch something on the
+// body, so they are never looked for beside the paks.
+enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
+                  kRage = 5, kBurst = 6, kSsjLoop = 7, kPowerDown = 8, kPunch = 9, kRumble = 10, kHumStop = 11,
+                  kWake = 12, kSleepLoop = 13, kSong = 14, kSleepStop = 15, kSongStop = 16, kGlowOn = 17,
+                  kGlowOff = 18, kIntro = 19, kHum = 20,
+                  kKinds = 21 };
+const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt",
+                                          L"rage", L"burst", L"ssjloop", L"powerdown", L"punch", L"rumble",
+                                          L"humstop", L"wake", L"sleeploop", L"song", L"sleepstop", L"songstop",
+                                          L"glowon", L"glowoff", L"intro", L"hum"};
+bool WireOnly(int kind) {
+    return kind == kHumStop || kind == kSleepStop || kind == kSongStop || kind == kGlowOn || kind == kGlowOff;
+}
+// Kam: the rage, the power-up burst and the ground rumble are ambience heard around the world: no fall-off, no pan.
+bool WorldWide(int kind) { return kind == kRage || kind == kBurst || kind == kRumble; }
+// A quirk event has its own voice per body, so the burst lands on top of the rage and a punch never cuts a line.
+int OwnerOf(int kind, int idx) { return kind >= kRage ? ((kind << 12) | idx) : idx; }
+constexpr int kLoopOwner = 0x200;          // | body: the looping aura hum, its own voice so no line cuts it
+constexpr float kLoopGain = 0.2f;          // Kam: the Super Saiyan hum at 20%
+// Miku's two held sounds have a voice of their own per body too, and follow the body like the hum.
+constexpr int kSleepOwner = 0x400;         // | body: the music box while she sleeps
+constexpr int kSongOwner  = 0x800;         // | body: PoPiPo while she runs
+constexpr float kSleepGain = 0.2f;         // Kam: the music box quiet, at 20%
+// A hero's first-pick speech (Kam 12-10: Goku's "I'm here because Chi-Chi..."): <skin>.intro<N>.wav, held like the
+// song so it waits for its clips and follows the body, and heard by everyone: placed at the body but never quieter
+// than kIntroFloor, however far away the listener stands.
+constexpr int kIntroOwner = 0x1000;        // | body
+constexpr float kIntroFloor = 0.35f;
+// PoPiPo's level follows the time since it started, on every peer alike, so nothing but the start and the stop
+// crosses the wire: a faint fade-in to 20% over the first 20 s, then 40% from the "WEEE" (20.0 s into the file).
+constexpr float kSongRampS = 20.0f;
+constexpr float kSongRampGain = 0.2f;
+constexpr float kSongLoudGain = 0.4f;
+float SongGainAt(float s) {
+    if (!(s > 0.0f)) return 0.0f;
+    return s < kSongRampS ? kSongRampGain * s / kSongRampS : kSongLoudGain;
+}
 constexpr unsigned kRareOneIn = 12;       // a rare hurt line takes the place of a hurt clip this seldom
-constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200};
+constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+// Miku's random hum (hero_passives, Kam 12-10): <skin>.hum<N>.wav, a one-shot at her body heard within the voices'
+// range. A skin with no hum clip hums its music box (<skin>.sleeploop<N>.wav) once through instead.
+constexpr float kHumGain = 0.6f;
+// The music-box stand-in is a whole track: only its first kHumFallbackMs play, quieter, fading out over the last
+// kHumFallbackFadeMs, so a hum never turns into minutes of music box.
+constexpr float   kHumFallbackGain = 0.25f;
+constexpr int64_t kHumFallbackMs = 4000;
+constexpr int64_t kHumFallbackFadeMs = 1000;
+// A hum that arrives before its skin's clips (or the device) are ready waits this long for them, then gives up.
+constexpr int64_t kHumWarmMaxMs = 30000;
+constexpr int     kLocalHumWaitTicks = 600;  // the own hum's retries while its clip warms
 
 constexpr int     kSampleRate = 48000;
 constexpr int     kMaxVoices = 16;
@@ -71,6 +126,12 @@ constexpr int64_t kTeleportCooldownMs = 1500;
 constexpr int     kTeleportOwner = 0x100;    // its own voice per body, so it never cuts a spoken line
 constexpr size_t  kMaxFileBytes = 8u * 1024u * 1024u;
 constexpr size_t  kMaxClipFrames = 20u * kSampleRate;
+// Miku's song is a whole track (178.8 s, about 17 MB as 48 kHz mono s16), and her music box and alarm may run
+// long too, so those kinds alone get the bigger limits; every other clip keeps the 20 s / 8 MB guard.
+constexpr size_t  kMaxLongFileBytes = 24u * 1024u * 1024u;
+constexpr size_t  kMaxLongClipFrames = 190u * kSampleRate;
+bool LongKind(int kind) { return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro; }
+bool LoopKind(int kind) { return kind == kSsjLoop || kind == kSleepLoop; }
 
 int64_t NowMs() {
     using namespace std::chrono;
@@ -109,11 +170,36 @@ struct Voice {
     uint32_t frames = 0;
     uint32_t cursor = 0;
     bool  spatial = false;
+    float minAtt = 0.0f;  // a spatial voice's floor: the intro is heard at any distance
+    float range = kRangeCm;  // a spatial voice's silent distance (vegeta_drop's yells reach further)
+    bool  limit = false;  // a boosted voice (gain > 1): its own peaks soft-limited under kLimitCeil
     float x = 0, y = 0, z = 0;
     float gain = 1.0f;
+    bool  loop = false;  // starts over at the end until stopped
+    uint32_t fadeOut = 0;  // a one-shot's last this many frames fade to silence (the capped hum fallback); 0 none
     int   owner = -1;  // the body it speaks for; game thread only
+    bool  story = false;  // a story event's line on a body (ChatPlay's `story`): StopNonStory / ChatStop leave it
 };
 Voice g_voices[kMaxVoices];
+
+// ---- story priority (Kam 12-11 "Voice Log Priority"): the story events running now (SetStory's keys). Game thread.
+std::vector<std::string> g_story;
+bool StoryOn() { return !g_story.empty(); }
+// The kinds a story event silences: Miku's random hum, her wake line, music box and song, a hero's intro.
+bool NonStoryKind(int kind) {
+    return kind == kHum || kind == kWake || kind == kSleepLoop || kind == kSong || kind == kIntro;
+}
+
+// A boosted voice's own peak limit (Kam 12-11: louder "but not complete ear rape"): linear up to kLimitKnee, then a
+// soft knee that never passes kLimitCeil (0.9 full scale), before the mix's own knee.
+constexpr float kLimitKnee = 0.6f, kLimitCeil = 0.9f;
+inline float SoftLimit(float s) {
+    float a = std::fabs(s);
+    if (!(a > kLimitKnee)) return a == a ? s : 0.0f;
+    const float room = kLimitCeil - kLimitKnee;
+    a = kLimitKnee + (a - kLimitKnee) / (1.0f + (a - kLimitKnee) / room);
+    return s < 0.0f ? -a : a;
+}
 std::atomic<float> g_lx{0}, g_ly{0}, g_lz{0}, g_lyaw{0};
 float g_prevMaster = 0.0f;  // callback thread only
 
@@ -137,8 +223,9 @@ void Mix(float* out, uint32_t frameCount) {
             // The voice chat mixer's maths: 1 - distance / range, and a pan held within +-0.5.
             const float dx = v.x - lx, dy = v.y - ly, dz = v.z - lz;
             const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
-            float att = 1.0f - dist / kRangeCm;
+            float att = 1.0f - dist / (v.range > 1.0f ? v.range : kRangeCm);
             if (!(att > 0.0f)) att = 0.0f;  // also a NaN
+            if (att < v.minAtt) att = v.minAtt;
             const float fwd = dx * std::cos(yawRad) + dy * std::sin(yawRad);
             const float lat = -dx * std::sin(yawRad) + dy * std::cos(yawRad);
             float pan = 0.0f;
@@ -158,17 +245,36 @@ void Mix(float* out, uint32_t frameCount) {
         gainL *= v.gain;
         gainR *= v.gain;
         const bool stopping = v.stop.load(std::memory_order_relaxed);
-        const uint32_t left = v.frames - v.cursor;
-        const uint32_t take = left < frameCount ? left : frameCount;
-        for (uint32_t i = 0; i < take; ++i) {
-            float s = static_cast<float>(v.pcm[v.cursor + i]) / 32768.0f;
-            s *= m0 + mStep * static_cast<float>(i);
-            if (stopping) s *= 1.0f - static_cast<float>(i) / static_cast<float>(take);
-            out[2 * i + 0] += s * gainL;
-            out[2 * i + 1] += s * gainR;
+        if (v.frames == 0) { v.active.store(false, std::memory_order_release); continue; }
+        // A hum fills the whole block, going on from frame 0 where it wraps, so the seam has no silent gap.
+        // A one-shot fills what it has left. A stop fades across exactly what this block plays.
+        const uint32_t left0 = v.frames - v.cursor;
+        const uint32_t span = v.loop ? frameCount : (left0 < frameCount ? left0 : frameCount);
+        uint32_t i = 0;
+        while (i < span) {
+            if (v.cursor >= v.frames) v.cursor = 0;  // only a hum gets here
+            const uint32_t left = v.frames - v.cursor;
+            const uint32_t take = left < span - i ? left : span - i;
+            const int16_t* src = v.pcm + v.cursor;
+            for (uint32_t j = 0; j < take; ++j, ++i) {
+                float s = static_cast<float>(src[j]) / 32768.0f;
+                s *= m0 + mStep * static_cast<float>(i);
+                if (stopping) s *= 1.0f - static_cast<float>(i) / static_cast<float>(span);
+                if (v.fadeOut != 0 && !v.loop) {
+                    const uint32_t rem = v.frames - (v.cursor + j);
+                    if (rem < v.fadeOut) s *= static_cast<float>(rem) / static_cast<float>(v.fadeOut);
+                }
+                if (v.limit) {
+                    out[2 * i + 0] += SoftLimit(s * gainL);
+                    out[2 * i + 1] += SoftLimit(s * gainR);
+                } else {
+                    out[2 * i + 0] += s * gainL;
+                    out[2 * i + 1] += s * gainR;
+                }
+            }
+            v.cursor += take;
         }
-        v.cursor += take;
-        if (stopping || v.cursor >= v.frames) v.active.store(false, std::memory_order_release);
+        if (stopping || (!v.loop && v.cursor >= v.frames)) v.active.store(false, std::memory_order_release);
     }
     // A soft knee above 0.7 that never passes 1, so layered clips do not clip hard.
     const uint32_t n = 2 * frameCount;
@@ -191,6 +297,7 @@ ma_context* g_ctx = nullptr;
 ma_device*  g_dev = nullptr;
 bool g_deviceFailed = false;  // one try per session, or per change of the device row
 
+// Every voice is dropped here; a hum that was on is started again by RewantHums once the device is back.
 void StopDevice() {
     if (g_dev) { ma_device_uninit(g_dev); delete g_dev; g_dev = nullptr; }  // joins the callback
     if (g_ctx) { ma_context_uninit(g_ctx); delete g_ctx; g_ctx = nullptr; }
@@ -256,7 +363,8 @@ bool EnsureDevice() {
 // ---- the clips (game thread) ----
 struct SkinClips {
     std::vector<std::unique_ptr<std::vector<int16_t>>> k[kKinds];
-    int last[kKinds] = {-1, -1, -1, -1, -1};
+    int last[kKinds];
+    SkinClips() { for (int& l : last) l = -1; }
 };
 struct SkinFiles { std::vector<fs::path> k[kKinds]; };
 // Both keyed by the lowercase skin name. The index is one listing of the pak folders per session;
@@ -276,11 +384,14 @@ uint32_t RdU32(const uint8_t* p) {
 uint16_t RdU16(const uint8_t* p) { return static_cast<uint16_t>(p[0] | (p[1] << 8)); }
 
 // RIFF/WAVE, PCM 16-bit, 1 or 2 channels, 8..96 kHz -> mono s16 at 48 kHz with 5 ms fades.
-bool LoadWav(const fs::path& path, std::vector<int16_t>& out) {
+// A looping clip gets no fades: they would dip the sound at every seam.
+bool LoadWav(const fs::path& path, std::vector<int16_t>& out, bool fades = true, bool longClip = false) {
+    const size_t maxBytes = longClip ? kMaxLongFileBytes : kMaxFileBytes;
+    const size_t maxFrames = longClip ? kMaxLongClipFrames : kMaxClipFrames;
     std::ifstream f(path, std::ios::binary | std::ios::ate);
     if (!f) return false;
     const std::streamoff len = f.tellg();
-    if (len < 44 || static_cast<size_t>(len) > kMaxFileBytes) return false;
+    if (len < 44 || static_cast<size_t>(len) > maxBytes) return false;
     std::vector<uint8_t> b(static_cast<size_t>(len));
     f.seekg(0);
     if (!f.read(reinterpret_cast<char*>(b.data()), len)) return false;
@@ -317,11 +428,11 @@ bool LoadWav(const fs::path& path, std::vector<int16_t>& out) {
         mono[i] = s / static_cast<float>(ch);
     }
     size_t outFrames = static_cast<size_t>(static_cast<uint64_t>(inFrames) * kSampleRate / rate);
-    if (outFrames > kMaxClipFrames) outFrames = kMaxClipFrames;
+    if (outFrames > maxFrames) outFrames = maxFrames;
     if (outFrames < 2) return false;
     out.resize(outFrames);
     const double step = static_cast<double>(rate) / kSampleRate;
-    const size_t fade = std::min<size_t>(kSampleRate / 200, outFrames / 2);
+    const size_t fade = fades ? std::min<size_t>(kSampleRate / 200, outFrames / 2) : 0;
     for (size_t i = 0; i < outFrames; ++i) {
         const double pos = static_cast<double>(i) * step;
         size_t i0 = static_cast<size_t>(pos);
@@ -376,6 +487,7 @@ void BuildIndex() {
             if (!ascii || !coop::skins::IsValidSkinName(skin)) continue;
             const std::wstring rest = stem.substr(dot + 1);
             for (int k = 0; k < kKinds; ++k) {
+                if (WireOnly(k)) continue;  // a wire-only kind: a file of that name is not a clip
                 const std::wstring name = kKindName[k];
                 if (rest.compare(0, name.size(), name) != 0) continue;
                 const std::wstring digits = rest.substr(name.size());
@@ -406,14 +518,19 @@ void LoadSkin(const std::string& key) {
         for (const fs::path& p : fi->second.k[k]) {
             if (static_cast<int>(sc.k[k].size()) >= kMaxVariants) break;
             auto clip = std::make_unique<std::vector<int16_t>>();
-            if (LoadWav(p, *clip)) { sc.k[k].push_back(std::move(clip)); g_deviceWanted = true; }
-            else UE_LOGW("hero_voice: a clip of '%s' is not 16-bit PCM WAV -- skipped", key.c_str());
+            if (LoadWav(p, *clip, !LoopKind(k), LongKind(k))) { sc.k[k].push_back(std::move(clip)); g_deviceWanted = true; }
+            else UE_LOGW("hero_voice: a clip of '%s' is not 16-bit PCM WAV (or is too long) -- skipped", key.c_str());
         }
     }
     UE_LOGI("hero_voice: skin '%s' -> %d hurt, %d death, %d jump, %d ragdoll, %d rare hurt clip(s)", key.c_str(),
             static_cast<int>(sc.k[kHurt].size()), static_cast<int>(sc.k[kDeath].size()),
             static_cast<int>(sc.k[kJump].size()), static_cast<int>(sc.k[kRagdoll].size()),
             static_cast<int>(sc.k[kRareHurt].size()));
+    if (!sc.k[kWake].empty() || !sc.k[kSleepLoop].empty() || !sc.k[kSong].empty())
+        UE_LOGI("hero_voice: skin '%s' -> %d wake, %d sleeploop, %d song clip(s) (song %.1f s)", key.c_str(),
+                static_cast<int>(sc.k[kWake].size()), static_cast<int>(sc.k[kSleepLoop].size()),
+                static_cast<int>(sc.k[kSong].size()),
+                sc.k[kSong].empty() ? 0.0 : static_cast<double>(sc.k[kSong][0]->size()) / kSampleRate);
 }
 
 // ---- the detector (game thread). Index kMaxPeers is the own body. ----
@@ -432,7 +549,7 @@ struct Body {
     float   airZ = 0;
     int64_t airAt = 0;
     int64_t lastFeedMs = 0;
-    int64_t lastMs[kKinds] = {0, 0, 0, 0, 0};
+    int64_t lastMs[kKinds] = {};
     bool    ragdoll = false;
     uint8_t pending = 0;  // bit per Kind
     bool    teleported = false;
@@ -440,14 +557,116 @@ struct Body {
     float   x = 0, y = 0, z = 0;
 };
 Body g_body[coop::players::kMaxPeers + 1];
+// Cues another player's peer sent for its own body, kept until Tick plays them: kind + 1 (0 none) and the take.
+// A few per body, so cues sent in one moment (the rage and the rumble) all play.
+constexpr int kCueQ = 4;
+uint8_t g_cueKind[coop::players::kMaxPeers][kCueQ] = {};
+uint8_t g_cuePick[coop::players::kMaxPeers][kCueQ] = {};
+uint8_t g_cueN[coop::players::kMaxPeers] = {};
+// A hum cue that has not started yet. It is kept until the hum starts, a HumStop or PowerDown arrives, the body
+// resets or its skin changes; only a wait on clips that are still warming is cut short (kHumWarmMaxMs).
+int64_t g_loopRetry[coop::players::kMaxPeers] = {};  // when the hum began waiting for its clips to warm; 0 none
+bool g_loopWant[coop::players::kMaxPeers] = {};
+int  g_loopPick[coop::players::kMaxPeers] = {};       // the sender's take, so every peer hums the same one; -1 any
+int g_localLoopWait = 0;   // ticks left to retry the own hum while its clip warms
+int g_localLoopPick = -1;  // the take the own hum retries with; -1 any
+// Per body (index kLocalIdx is the own): its hum voice was started and not stopped since, and with which take.
+// A device reopen drops every voice; these say which hums to start again.
+bool g_humOn[coop::players::kMaxPeers + 1] = {};
+int  g_humPick[coop::players::kMaxPeers + 1] = {};
+// Miku's held sounds per body (index kLocalIdx is the own): the music box and the song. Wanted until started (its
+// clips or the device may still be warming), on until stopped or, for the song, until it plays out. The song keeps
+// when it began, so a late start (a warm-up, a device reopen) joins it where it is and its level follows that time.
+struct Held {
+    bool    want = false;
+    bool    on = false;
+    int64_t since = 0;      // the wish's first try with voices on: the warm-up wait is capped from here; 0 none yet
+    int64_t startedAt = 0;  // the song's own start, on this peer's clock
+    int     pick = -1;      // the sender's take; -1 any
+};
+Held g_sleepHeld[coop::players::kMaxPeers + 1];
+Held g_songHeld[coop::players::kMaxPeers + 1];
+Held g_introHeld[coop::players::kMaxPeers + 1];   // a hero's first-pick speech
+// Another player's intro is played only as the hero's: the skin the slot wore when the cue came, and whether the cue
+// is already the new hero's (the skin changed within kHumWarmMaxMs before it). A cue whose skin never changes after
+// (the host refused that hero) is dropped, so the old skin's speech is never heard in its place.
+std::string g_introCueSkin[coop::players::kMaxPeers];
+bool        g_introReady[coop::players::kMaxPeers] = {};
+int64_t     g_skinChangedAt[coop::players::kMaxPeers + 1] = {};   // the slot's last skin change here; 0 none
+bool g_glowOn[coop::players::kMaxPeers] = {};   // another player's blue glow, put back if their puppet is rebuilt
+bool g_wasOn = false;  // hero voices were on at the last Tick: the skins seen while off are queued when they come on
+std::atomic<coop::net::Session*> g_session{nullptr};
 std::string g_lastSkin[coop::players::kMaxPeers + 1];
 bool    g_installed = false;
 int64_t g_lastTickMs = 0;
 
-void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated, int64_t unprovenMs) {
+// Ends body idx's hum and any wish to start one. No key, range, clip or on/off check: a stop must always land,
+// and the callback fades the voice out, so it never clicks. Game thread.
+// Miku's random hum (kHum, or its music-box stand-in) has its own voice: it ends here too, so a skin change or a
+// forgotten slot never leaves it playing.
+void StopMikuHum(int idx) {
+    for (Voice& v : g_voices)
+        if (v.owner == OwnerOf(kHum, idx) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+}
+void StopHum(int idx) {
+    for (Voice& v : g_voices)
+        if (v.owner == (kLoopOwner | idx) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+    StopMikuHum(idx);
+    g_humOn[idx] = false;
+    if (idx == kLocalIdx) {
+        g_localLoopWait = 0;
+        g_localLoopPick = -1;
+    } else {
+        g_loopWant[idx] = false;
+        g_loopRetry[idx] = 0;
+        g_loopPick[idx] = -1;
+    }
+}
+
+// Ends one of body idx's held sounds (the music box or the song) and any wish to start it. Like StopHum, it always
+// lands and the callback fades the voice out. Game thread.
+void StopHeld(Held* held, int ownerBase, int idx) {
+    for (Voice& v : g_voices)
+        if (v.owner == (ownerBase | idx) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+    held[idx] = Held{};
+}
+
+// Another player's blue glow, on or off, on whatever puppet their slot has now. Game thread.
+void SetRemoteGlow(int idx, bool on) {
+    if (idx < 0 || idx >= coop::players::kMaxPeers) return;
+    const bool was = g_glowOn[idx];
+    g_glowOn[idx] = on;
+    if (!on && !was) return;
+    if (coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(idx)))
+        if (void* a = rp->GetActor()) coop::skin_effects::SetMikuGlow(a, on);
+}
+
+// Another player's slot changed hands or skins: the next one there inherits no hum and no queued cue.
+constexpr int64_t kLeaveGapMs = 15000;   // no pose this long: the player is gone, not stalled
+void ForgetSlot(int idx) {
+    StopHum(idx);
+    StopHeld(g_sleepHeld, kSleepOwner, idx);
+    StopHeld(g_songHeld, kSongOwner, idx);
+    StopHeld(g_introHeld, kIntroOwner, idx);
+    if (idx != kLocalIdx) {
+        g_cueN[idx] = 0;
+        SetRemoteGlow(idx, false);
+        g_introCueSkin[idx].clear();
+        g_introReady[idx] = false;
+    }
+}
+
+void Feed(int idx, const coop::net::PoseSnapshot& pose, bool seated, int64_t unprovenMs) {
     if (!std::isfinite(pose.x) || !std::isfinite(pose.y) || !std::isfinite(pose.z)) return;
+    Body& b = g_body[idx];
     const int64_t now = NowMs();
-    if (b.seeded && now - b.lastFeedMs > kPoseGapMs) b = Body{};  // a leave, a rebuilt puppet, a long stall
+    // A rebuilt puppet, a long stall, a loading screen: only the detector starts over. The hum, the music box, the
+    // song and the glow are kept (a stall is not a new player); the leave (kLeaveGapMs, in Tick) and a skin change
+    // forget the slot. The voices that follow this body jump to its new place below, before this pose returns.
+    if (b.seeded && now - b.lastFeedMs > kPoseGapMs) b = Body{};
     if (b.seeded && now - b.lastFeedMs < kTeleportGapMs) {
         const float jx = pose.x - b.x, jy = pose.y - b.y, jz = pose.z - b.z;
         const float j2 = jx * jx + jy * jy + jz * jz;
@@ -525,7 +744,7 @@ void Feed(Body& b, const coop::net::PoseSnapshot& pose, bool seated, int64_t unp
 void OnPuppetPose(uint8_t slot, const coop::net::PoseSnapshot& pose) {
     if (slot >= coop::players::kMaxPeers) return;
     coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(slot);
-    Feed(g_body[slot], pose, rp && rp->IsSeated(), kUnprovenMs);
+    Feed(slot, pose, rp && rp->IsSeated(), kUnprovenMs);
 }
 
 const std::string& SkinOf(int idx) {
@@ -543,47 +762,159 @@ bool HasClip(int idx, Kind kind) {
     return it != g_clips.end() && !it->second.k[kind].empty();
 }
 
-void Play(int idx, Kind kind) {
+// Returns the take played, or -1. `forced` (a sender's take) wins when the skin has it.
+// A skin without the asked kind falls back: going down and the rare hit to its hurt clip. `playedOut` gets the kind
+// actually played. The take, or -1.
+// `startFrame` starts the clip part of the way in (a song joined late); a clip shorter than that does not play.
+int Play(int idx, Kind kind, int forced = -1, Kind* playedOut = nullptr, uint32_t startFrame = 0) {
     const bool local = idx == kLocalIdx;
+    if (StoryOn() && NonStoryKind(kind)) return -1;   // a story event owns the voices (StopNonStory)
     const std::string key = Key(SkinOf(idx));
-    if (key.empty()) return;
+    if (key.empty() || WireOnly(kind)) return -1;
     const Body& b = g_body[idx];
-    if (!local) {
+    const bool loop = LoopKind(kind);
+    const bool held = kind == kSsjLoop || kind == kSleepLoop || kind == kSong || kind == kIntro;
+    // The hum (and Miku's music box and song) starts at any distance: it lasts minutes and the body may walk into
+    // earshot. The spatial gain is 0 beyond the range and comes back inside it, as its position follows the body
+    // each Tick.
+    if (!local && !WorldWide(kind) && !held) {
         const float dx = b.x - g_lx.load(std::memory_order_relaxed);
         const float dy = b.y - g_ly.load(std::memory_order_relaxed);
         const float dz = b.z - g_lz.load(std::memory_order_relaxed);
-        if (!(dx * dx + dy * dy + dz * dz < kRangeCm * kRangeCm)) return;  // out of earshot, or a NaN
+        if (!(dx * dx + dy * dy + dz * dz < kRangeCm * kRangeCm)) return -1;  // out of earshot, or a NaN
     }
+    // The power-down's stop of the hum is the callers' (StopHum), before any of these checks.
     auto it = g_clips.find(key);
-    if (it == g_clips.end()) { QueueWarm(key); return; }
+    if (it == g_clips.end()) { QueueWarm(key); return -1; }
     SkinClips& sc = it->second;
+    const Kind asked = kind;
+    if (sc.k[kind].empty() && (kind == kRagdoll || kind == kRareHurt)) kind = kHurt;
+    if (sc.k[kind].empty() && kind == kHum) kind = kSleepLoop;   // no hum clip: the music box, once, as her hum
     auto& list = sc.k[kind];
-    if (list.empty() || !g_dev) return;
+    if (list.empty() || !g_dev) return -1;
+    if (playedOut) *playedOut = kind;
     int pick = 0;
     const int n = static_cast<int>(list.size());
-    if (n > 1) {
+    if (forced >= 0 && forced < n) {
+        pick = forced;
+    } else if (n > 1) {
         pick = static_cast<int>(g_rng() % static_cast<unsigned>(n - (sc.last[kind] >= 0 ? 1 : 0)));
         if (sc.last[kind] >= 0 && pick >= sc.last[kind]) ++pick;  // never the same take twice running
     }
-    sc.last[kind] = pick;
     const std::vector<int16_t>& clip = *list[pick];
-    // One voice per body: its running clip is faded out by the callback, never cut from here.
+    if (startFrame >= clip.size()) return -1;
+    sc.last[kind] = pick;
+    const int owner = asked == kHum ? OwnerOf(kHum, idx)   // its own voice: never the music box's or a line's
+                    : kind == kSsjLoop ? (kLoopOwner | idx) : kind == kSleepLoop ? (kSleepOwner | idx)
+                    : kind == kSong ? (kSongOwner | idx) : kind == kIntro ? (kIntroOwner | idx)
+                    : OwnerOf(kind, idx);
+    // One voice per body (and one hum): the running clip is faded out by the callback, never cut from here.
     for (Voice& v : g_voices)
-        if (v.owner == idx && v.active.load(std::memory_order_acquire))
+        if (v.owner == owner && v.active.load(std::memory_order_acquire))
             v.stop.store(true, std::memory_order_relaxed);
     for (Voice& v : g_voices) {
         if (v.active.load(std::memory_order_acquire)) continue;
         v.stop.store(false, std::memory_order_relaxed);
-        v.owner = idx;
+        v.loop = loop;
+        v.owner = owner;
         v.pcm = clip.data();
         v.frames = static_cast<uint32_t>(clip.size());
-        v.cursor = 0;
-        v.spatial = !local;
+        v.fadeOut = 0;
+        const bool humFallback = asked == kHum && kind == kSleepLoop;
+        if (humFallback) {   // the music box as her hum: its first few seconds, fading out
+            const uint32_t cap = static_cast<uint32_t>(kHumFallbackMs * kSampleRate / 1000);
+            if (v.frames > cap) v.frames = cap;
+            const uint32_t fade = static_cast<uint32_t>(kHumFallbackFadeMs * kSampleRate / 1000);
+            v.fadeOut = fade < v.frames ? fade : v.frames;
+        }
+        v.cursor = startFrame;
+        v.spatial = !local && !WorldWide(kind);
+        v.minAtt = kind == kIntro ? kIntroFloor : 0.0f;
+        v.range = kRangeCm;
+        v.limit = false;
         v.x = b.x; v.y = b.y; v.z = b.z;
-        v.gain = local ? 0.8f : 1.0f;
+        // The song's level is the ramp's at the frame it starts from; Tick moves it on from there.
+        const float kindGain = humFallback ? kHumFallbackGain : asked == kHum ? kHumGain : kind == kSsjLoop ? kLoopGain : kind == kSleepLoop ? kSleepGain
+                             : kind == kSong ? SongGainAt(static_cast<float>(startFrame) / kSampleRate) : 1.0f;
+        v.gain = (local ? 0.8f : 1.0f) * kindGain;
         v.active.store(true, std::memory_order_release);
-        return;
+        if (kind == kSsjLoop) { g_humOn[idx] = true; g_humPick[idx] = pick; }
+        return pick;
     }
+    return -1;
+}
+
+// Why body idx's hum did not start. Warm: its clips or the device are still on the way (a capped wait).
+// Busy: everything is there but every voice is taken (keep trying). Never: this skin has no hum here.
+enum class HumWait { Warm, Busy, Never };
+HumWait WhyNoHum(int idx) {
+    const std::string key = Key(SkinOf(idx));
+    if (key.empty() || g_deviceFailed) return HumWait::Never;
+    const auto it = g_clips.find(key);
+    if (it == g_clips.end()) {
+        if (!g_indexed) return HumWait::Warm;
+        const auto fi = g_index.find(key);
+        return fi != g_index.end() && !fi->second.k[kSsjLoop].empty() ? HumWait::Warm : HumWait::Never;
+    }
+    if (it->second.k[kSsjLoop].empty()) return HumWait::Never;  // its files did not load
+    return g_dev ? HumWait::Busy : HumWait::Warm;
+}
+
+// The device was reopened, which dropped every voice: each hum that was on is wanted again, with its own take.
+void RewantHums() {
+    for (int i = 0; i <= kLocalIdx; ++i) {
+        if (!g_humOn[i]) continue;
+        g_humOn[i] = false;
+        if (i == kLocalIdx) {
+            g_localLoopWait = kLocalHumWaitTicks;
+            g_localLoopPick = g_humPick[i];
+        } else {
+            g_loopWant[i] = true;
+            g_loopRetry[i] = 0;
+            g_loopPick[i] = g_humPick[i];
+        }
+    }
+    // Miku's music box and song too, and a hero's intro; the song goes on from where its own clock says it is.
+    for (Held* held : {g_sleepHeld, g_songHeld, g_introHeld})
+        for (int i = 0; i <= kLocalIdx; ++i)
+            if (held[i].on) { held[i].on = false; held[i].want = true; held[i].since = 0; }
+}
+
+// The held sounds, once per Tick per body: a wish is tried until it starts (capped at kHumWarmMaxMs of warm-up),
+// a running one follows its body, and the song's level follows its time. Game thread.
+void TickHeld(Held* held, int ownerBase, Kind kind, int idx, const Body& b, bool on, int64_t now) {
+    Held& h = held[idx];
+    // The cap counts only tries made with voices on: a wish that waited with them off starts its count when they
+    // come on, so a cue that arrived long before is not given up at once.
+    // A story event holds the wish (it starts once the event is over), its warm-up count too.
+    if (h.want && (!on || StoryOn())) h.since = 0;
+    if (h.want && on && !StoryOn()) {
+        if (h.since == 0) h.since = now;
+        uint32_t from = 0;
+        if (kind == kSong) {
+            const int64_t ms = now - h.startedAt;
+            from = ms > 0 ? static_cast<uint32_t>(static_cast<uint64_t>(ms) * kSampleRate / 1000u) : 0u;
+        }
+        const int pick = Play(idx, kind, h.pick, nullptr, from);
+        if (pick >= 0) {
+            h.want = false;
+            h.on = true;
+            h.pick = pick;
+        } else if (now - h.since > kHumWarmMaxMs) {
+            UE_LOGW("hero_voice: body %d's %ls never started -- it stays silent", idx, kKindName[kind]);
+            h.want = false;
+        }
+    }
+    if (!h.on) return;
+    bool any = false;
+    const float s = static_cast<float>(now - h.startedAt) / 1000.0f;
+    for (Voice& v : g_voices) {
+        if (v.owner != (ownerBase | idx) || !v.active.load(std::memory_order_acquire)) continue;
+        any = true;
+        v.x = b.x; v.y = b.y; v.z = b.z;
+        if (kind == kSong) v.gain = (idx == kLocalIdx ? 0.8f : 1.0f) * SongGainAt(s);
+    }
+    if (!any) h.on = false;   // the song played out (a stop clears the whole entry itself)
 }
 
 // teleport.wav in a pak folder: one clip for every player, looked for once per session.
@@ -631,8 +962,12 @@ void PlayTeleport(int idx, int64_t now) {
         v.owner = kTeleportOwner + idx;
         v.pcm = g_teleportClip->data();
         v.frames = static_cast<uint32_t>(g_teleportClip->size());
+        v.fadeOut = 0;
         v.cursor = 0;
         v.spatial = !local;
+        v.minAtt = 0.0f;
+        v.range = kRangeCm;
+        v.limit = false;
         v.x = b.x; v.y = b.y; v.z = b.z;
         v.gain = local ? 0.8f : 1.0f;
         v.active.store(true, std::memory_order_release);
@@ -641,10 +976,19 @@ void PlayTeleport(int idx, int64_t now) {
     }
 }
 
+// Hero chatter's lines, by name (hero_chatter's clip names). One chatter voice at a time; its owner is kChatOwner | the
+// body it speaks from, so it never cuts that body's own hurt line or hum. Freed only after the device is stopped.
+constexpr int kChatOwner = 0x2000;   // | body; between the intro's 0x1000 and the quirk owners (kind << 12, kind >= 5)
+std::unordered_map<std::string, std::unique_ptr<std::vector<int16_t>>> g_chatClips;
+bool IsChatOwner(int owner) { return owner >= kChatOwner && owner <= (kChatOwner | kLocalIdx); }
+// A chatter line spoken at a place by no body (ChatPlayAt): past every body and world-channel owner.
+constexpr int kChatPlaceOwner = 0x200000;
+
 // A session ended and another began: nothing of the old one is kept, and the folder is listed again.
 void ResetSession() {
     StopDevice();  // the callback is joined before any clip is freed
     g_clips.clear();
+    g_chatClips.clear();
     g_teleportClip.reset();
     g_teleportTried = false;
     g_index.clear();
@@ -654,9 +998,77 @@ void ResetSession() {
     g_deviceFailed = false;
     for (Body& b : g_body) b = Body{};
     for (std::string& s : g_lastSkin) s.clear();
+    for (uint8_t& n : g_cueN) n = 0;
+    for (bool& l : g_loopWant) l = false;
+    for (int64_t& r : g_loopRetry) r = 0;
+    for (int& p : g_loopPick) p = -1;
+    for (bool& h : g_humOn) h = false;  // the voices went with the device: nothing to start again
+    for (int& p : g_humPick) p = -1;
+    for (Held& h : g_sleepHeld) h = Held{};
+    for (Held& h : g_songHeld) h = Held{};
+    for (Held& h : g_introHeld) h = Held{};
+    for (std::string& s : g_introCueSkin) s.clear();
+    for (bool& r : g_introReady) r = false;
+    for (int64_t& t : g_skinChangedAt) t = 0;
+    for (bool& g : g_glowOn) g = false;   // the puppets went with the old session
+    g_localLoopWait = 0;
+    g_localLoopPick = -1;
+    g_wasOn = false;
+}
+
+// Every non-story voice stops now (a story event began): chatter lines on bodies (not a story event's own), Miku's
+// hum and wake line, and the held sounds (music box, song, intro), whose wishes are kept so they come back once
+// the story is over (TickHeld holds them meanwhile). Hurts, jumps, deaths, the quirks' sounds and the world channels
+// play on. Game thread.
+void StopNonStoryVoices() {
+    for (Voice& v : g_voices) {
+        if (!v.active.load(std::memory_order_acquire)) continue;
+        bool stop = IsChatOwner(v.owner) && !v.story;
+        for (int i = 0; i <= kLocalIdx && !stop; ++i)
+            stop = v.owner == OwnerOf(kHum, i) || v.owner == OwnerOf(kWake, i);
+        if (stop) v.stop.store(true, std::memory_order_relaxed);
+    }
+    const struct { Held* held; int ownerBase; } helds[] = {
+        {g_sleepHeld, kSleepOwner}, {g_songHeld, kSongOwner}, {g_introHeld, kIntroOwner}};
+    for (const auto& hb : helds)
+        for (int i = 0; i <= kLocalIdx; ++i) {
+            Held& h = hb.held[i];
+            if (!h.on && !h.want) continue;
+            for (Voice& v : g_voices)
+                if (v.owner == (hb.ownerBase | i) && v.active.load(std::memory_order_acquire))
+                    v.stop.store(true, std::memory_order_relaxed);
+            h.on = false;
+            h.want = true;   // again once the story is over
+            h.since = 0;
+        }
 }
 
 }  // namespace
+
+void SetStory(const char* key, bool on) {
+    UE_ASSERT_GAME_THREAD("hero_voice::SetStory");
+    if (!key) return;
+    const auto it = std::find(g_story.begin(), g_story.end(), std::string(key));
+    if (on == (it != g_story.end())) return;
+    const bool was = StoryOn();
+    if (on) g_story.emplace_back(key);
+    else g_story.erase(it);
+    if (!was && StoryOn()) {
+        StopNonStoryVoices();
+        UE_LOGI("hero_voice: story event '%s' began -- every non-story voice stopped and held until it ends", key);
+    } else if (was && !StoryOn()) {
+        UE_LOGI("hero_voice: story event '%s' ended -- the other voices may play again", key);
+    } else {
+        UE_LOGI("hero_voice: story event '%s' %s (%zu running)", key, on ? "began" : "ended", g_story.size());
+    }
+}
+
+bool StoryActive() { return StoryOn(); }
+
+void StopNonStory() {
+    UE_ASSERT_GAME_THREAD("hero_voice::StopNonStory");
+    StopNonStoryVoices();
+}
 
 void SubscribeRows() {
     CFG::Subscribe(::coop::config_registry::rows::voice_hero_enabled, &OnEnabledRow);
@@ -682,7 +1094,135 @@ void FeedLocalPose(const coop::net::PoseSnapshot& pose) {
         UE_LOGI("hero_voice: own body fed after a real vitals read (h=%u)",
                 static_cast<unsigned>(pose.healthFrac));
     }
-    Feed(g_body[kLocalIdx], pose, false, kUnprovenLocalMs);
+    Feed(kLocalIdx, pose, false, kUnprovenLocalMs);
+}
+
+void SetSession(coop::net::Session* s) { g_session.store(s, std::memory_order_release); }
+
+bool IsHumCue(uint8_t kind) { return kind == kHum; }
+
+void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
+    UE_ASSERT_GAME_THREAD("hero_voice::OnCue");
+    if (slot >= coop::players::kMaxPeers || kind >= kKinds) return;
+    if (kind >= kRage)   // the quirk events are rare: each one is logged
+        UE_LOGI("hero_voice: slot %u cue %ls (take %u)", (unsigned)slot, kKindName[kind], (unsigned)pick);
+    uint8_t& n = g_cueN[slot];
+    if (n >= kCueQ) {   // full: the oldest goes
+        for (int q = 1; q < kCueQ; ++q) { g_cueKind[slot][q - 1] = g_cueKind[slot][q]; g_cuePick[slot][q - 1] = g_cuePick[slot][q]; }
+        n = kCueQ - 1;
+    }
+    g_cueKind[slot][n] = static_cast<uint8_t>(kind + 1);
+    g_cuePick[slot][n] = pick;
+    ++n;
+}
+
+void PlayEvent(Event e) {
+    UE_ASSERT_GAME_THREAD("hero_voice::PlayEvent");
+    EnsureLoaded();
+    Kind kind = kPowerDown;
+    switch (e) {
+    case Event::Rage:      kind = kRage; break;
+    case Event::Burst:     kind = kBurst; break;
+    case Event::SsjLoop:   kind = kSsjLoop; break;
+    case Event::PowerDown: kind = kPowerDown; break;
+    case Event::Punch:     kind = kPunch; break;
+    case Event::Rumble:    kind = kRumble; break;
+    case Event::HumStop:   kind = kHumStop; break;
+    case Event::Wake:      kind = kWake; break;
+    case Event::SleepLoop: kind = kSleepLoop; break;
+    case Event::Song:      kind = kSong; break;
+    case Event::SleepStop: kind = kSleepStop; break;
+    case Event::SongStop:  kind = kSongStop; break;
+    case Event::GlowOn:    kind = kGlowOn; break;
+    case Event::GlowOff:   kind = kGlowOff; break;
+    case Event::Intro:     kind = kIntro; break;
+    case Event::Hum:       kind = kHum; break;
+    }
+    // The hum ends with the power-down (or a bare HumStop) whether or not anything else here can play.
+    if (kind == kPowerDown || kind == kHumStop) StopHum(kLocalIdx);
+    const bool on = g_enabled.load(std::memory_order_relaxed);
+    const int64_t now = NowMs();
+    int pick = -1;
+    // Miku's held sounds: a start replaces whatever ran before and is then the Tick's to start, follow and fade;
+    // a stop always lands. Tried once here so the own sound starts in this frame when it is warm.
+    if (kind == kSleepLoop || kind == kSong) StopMikuHum(kLocalIdx);   // the music box or the song takes over
+    if (kind == kSleepLoop || kind == kSleepStop) StopHeld(g_sleepHeld, kSleepOwner, kLocalIdx);
+    if (kind == kSong || kind == kSongStop) StopHeld(g_songHeld, kSongOwner, kLocalIdx);
+    if (kind == kIntro) StopHeld(g_introHeld, kIntroOwner, kLocalIdx);
+    if (kind == kSleepLoop || kind == kSong || kind == kIntro) {
+        Held* held = kind == kSong ? g_songHeld : kind == kIntro ? g_introHeld : g_sleepHeld;
+        const int ownerBase = kind == kSong ? kSongOwner : kind == kIntro ? kIntroOwner : kSleepOwner;
+        Held& h = held[kLocalIdx];
+        h.want = true;
+        h.since = 0;   // TickHeld starts the warm-up count at its first try with voices on
+        h.startedAt = now;
+        if (on) QueueWarm(Key(SkinOf(kLocalIdx)));
+        TickHeld(held, ownerBase, kind, kLocalIdx, g_body[kLocalIdx], on, now);
+        pick = h.on ? h.pick : -1;
+    } else if (!WireOnly(kind)) {
+        if (on) QueueWarm(Key(SkinOf(kLocalIdx)));
+        if (kind == kSsjLoop) g_localLoopPick = -1;  // a fresh hum: any take
+        pick = on ? Play(kLocalIdx, kind) : -1;
+        if (on && pick < 0 && kind == kSsjLoop) g_localLoopWait = kLocalHumWaitTicks;  // not warm yet: Tick retries it
+    }
+    if (auto* s = g_session.load(std::memory_order_acquire); s && s->running() && s->connected()) {
+        coop::net::HeroCuePayload p{};
+        p.kind = static_cast<uint8_t>(kind);
+        p.pick = pick >= 0 ? static_cast<uint8_t>(pick) : static_cast<uint8_t>(0xFF);
+        s->SendReliable(coop::net::ReliableKind::HeroCue, &p, sizeof(p));
+    }
+}
+
+bool PlayIntro() {
+    UE_ASSERT_GAME_THREAD("hero_voice::PlayIntro");
+    // Looked for on disk here, not in the index: the index is built lazily on Tick and only with voices on, and
+    // whether the speech exists decides whether it counts as said. A rare call (one per hero pick).
+    const std::string key = Key(SkinOf(kLocalIdx));
+    if (key.empty()) return false;
+    bool found = false;
+    fs::path clipPath;
+    for (const std::wstring& dir : coop::skins::PakDirs()) {
+        std::error_code ec;
+        fs::directory_iterator it(fs::path(dir), ec);
+        const fs::directory_iterator end;
+        for (; !ec && it != end && !found; it.increment(ec)) {
+            std::error_code fe;
+            if (!it->is_regular_file(fe) || fe) continue;
+            const fs::path p = it->path();
+            if (Lower(p.extension().wstring()) != L".wav") continue;
+            const std::wstring stem = Lower(p.stem().wstring());   // "<skin>.intro<n>"
+            const std::wstring want = std::wstring(key.begin(), key.end()) + L".intro";
+            if (stem.compare(0, want.size(), want) != 0) continue;
+            const std::wstring digits = stem.substr(want.size());
+            found = digits.size() <= 2 && std::all_of(digits.begin(), digits.end(),
+                                                      [](wchar_t d) { return d >= L'0' && d <= L'9'; });
+            if (found) clipPath = p;
+        }
+        if (found) break;
+    }
+    if (!found) {
+        UE_LOGI("hero_voice: '%s' has no intro clip yet (<skin>.intro1.wav beside the pak) -- no speech", key.c_str());
+        return false;
+    }
+    // A clip that landed after the folder was listed: the listing is taken again (paths only), and a skin whose
+    // other clips are already loaded gets this one added. Nothing loaded is freed -- a voice may be playing it.
+    if (g_indexed && (!g_index.count(key) || g_index[key].k[kIntro].empty())) {
+        g_index.clear();
+        g_indexed = false;
+    }
+    if (auto it = g_clips.find(key); it != g_clips.end() && it->second.k[kIntro].empty()) {
+        auto clip = std::make_unique<std::vector<int16_t>>();
+        if (LoadWav(clipPath, *clip, true, true)) { it->second.k[kIntro].push_back(std::move(clip)); g_deviceWanted = true; }
+        else UE_LOGW("hero_voice: the intro clip of '%s' is not 16-bit PCM WAV (or is too long) -- skipped", key.c_str());
+    }
+    PlayEvent(Event::Intro);
+    UE_LOGI("hero_voice: '%s' intro played and sent", key.c_str());
+    return true;
+}
+
+void StopIntro() {
+    UE_ASSERT_GAME_THREAD("hero_voice::StopIntro");
+    StopHeld(g_introHeld, kIntroOwner, kLocalIdx);
 }
 
 void NoteLocalTeleport() { g_localTeleportAt.store(NowMs(), std::memory_order_relaxed); }
@@ -698,15 +1238,36 @@ void Tick() {
     }
     if (g_lastTickMs != 0 && now - g_lastTickMs > kSessionGapMs) ResetSession();
     g_lastTickMs = now;
-    if (g_reopen.exchange(false)) { StopDevice(); g_deviceFailed = false; }  // reopened below
+    coop::ki_fx::Tick();          // charge timeouts and the burst wave's fade, local and remote
+    coop::puppet_punch::Tick();   // other players' punch dust, when their fist lands
+    if (g_reopen.exchange(false)) {  // reopened below; the hums that were on start again once it is back
+        StopDevice();
+        g_deviceFailed = false;
+        RewantHums();
+    }
     const bool on = Enabled();
-    if (on) {
-        // A new or changed skin is queued, then one step per tick: the folder listing, one skin's
-        // files, the device. All of it happens when a player appears, not at the first hit.
-        for (int i = 0; i <= kLocalIdx; ++i) {
-            const std::string& s = SkinOf(i);
-            if (s != g_lastSkin[i]) { g_lastSkin[i] = s; QueueWarm(Key(s)); }
+    // A skin change ends the body's hum (the hum is the old skin's) and, for another player's slot, whatever it had
+    // queued: a new player in the slot inherits nothing. Watched with voices off too, so a stop is never missed.
+    for (int i = 0; i <= kLocalIdx; ++i) {
+        const std::string& s = SkinOf(i);
+        const bool changed = s != g_lastSkin[i];
+        // A skin change stops the hum but keeps queued cues: the Burst and the PowerDown are sent a frame before the
+        // Super Saiyan skin change and its undo, and both skins carry the same clips.
+        // Miku's music box, song and glow are the old skin's too.
+        if (changed) {
+            g_lastSkin[i] = s;
+            g_skinChangedAt[i] = now;   // an intro cue that came just after this is the new hero's (Kind kIntro below)
+            StopHum(i);
+            StopHeld(g_sleepHeld, kSleepOwner, i);
+            StopHeld(g_songHeld, kSongOwner, i);
+            if (i != kLocalIdx) SetRemoteGlow(i, false);
         }
+        // A new or changed skin is queued (or every skin, when voices have just come on), then one step per
+        // tick: the folder listing, one skin's files, the device. All of it happens when a player appears.
+        if (on && (changed || !g_wasOn)) QueueWarm(Key(s));
+    }
+    g_wasOn = on;
+    if (on) {
         if (!g_teleportTried) {
             LoadTeleportClip();
         } else if (!g_warmQueue.empty()) {
@@ -721,8 +1282,17 @@ void Tick() {
             EnsureDevice();
         }
     }
+    if (g_localLoopWait > 0) {
+        --g_localLoopWait;
+        if (on && Play(kLocalIdx, kSsjLoop, g_localLoopPick) >= 0) g_localLoopWait = 0;
+    }
     for (int i = 0; i <= kLocalIdx; ++i) {
         Body& b = g_body[i];
+        for (Voice& v : g_voices)   // the hums and a chatter line go where their body goes
+            if ((v.owner == (kLoopOwner | i) || v.owner == OwnerOf(kHum, i) || v.owner == (kChatOwner | i)) &&
+                v.active.load(std::memory_order_acquire)) {
+                v.x = b.x; v.y = b.y; v.z = b.z;
+            }
         if (i == kLocalIdx) {
             const int64_t at = g_localTeleportAt.load(std::memory_order_relaxed);
             if (at != 0 && now - at >= kTeleportSettleMs) {
@@ -734,25 +1304,412 @@ void Tick() {
             b.teleported = false;
             if (on) PlayTeleport(i, now);
         }
+        if (i != kLocalIdx) {
+            // A player who left sends no more poses: the slot is forgotten now, not when the next one's first
+            // pose arrives, so a hum never outlives its player.
+            if (b.seeded && now - b.lastFeedMs > kLeaveGapMs) {   // longer than a loading-screen stall
+                b = Body{};
+                ForgetSlot(i);
+            }
+            // Another player's body: only the cues its own peer sent play here, so every peer hears the same take
+            // at the same moment. The pose-read edges stay unused for it.
+            b.pending = 0;
+            const uint8_t n = g_cueN[i];
+            g_cueN[i] = 0;
+            for (uint8_t q = 0; q < n; ++q) {
+                const uint8_t k = g_cueKind[i][q];
+                const uint8_t pk = g_cuePick[i][q];
+                if (k == 0 || k > kKinds) continue;
+                const int forced = pk == 0xFF ? -1 : pk;
+                if (k - 1 == kHumStop) { StopHum(i); continue; }  // voices off or far away: it still stops
+                if (k - 1 == kSsjLoop) {   // started below, with the sender's take
+                    g_loopWant[i] = true;
+                    g_loopRetry[i] = 0;
+                    g_loopPick[i] = forced;
+                    continue;
+                }
+                // Miku's held sounds and glow: starts are wanted (and started below with the sender's take), stops
+                // and the glow land whether voices are on or not, at any distance.
+                if (k - 1 == kSleepLoop || k - 1 == kSong) {
+                    Held* held = k - 1 == kSong ? g_songHeld : g_sleepHeld;
+                    StopMikuHum(i);   // the music box or the song takes over from her hum
+                    StopHeld(held, k - 1 == kSong ? kSongOwner : kSleepOwner, i);
+                    held[i].want = true;
+                    held[i].since = 0;          // the warm-up count starts at the first try with voices on
+                    held[i].startedAt = now;   // the song's ramp runs from its arrival here
+                    held[i].pick = forced;
+                    continue;
+                }
+                // A hero's intro: wanted until it starts. It arrives beside the SkinChange that made them the hero,
+                // in either order, so it waits (capped) for that skin and its clips here; a skin change does not
+                // end it, and it is never cut short by distance.
+                if (k - 1 == kIntro) {
+                    StopHeld(g_introHeld, kIntroOwner, i);
+                    g_introHeld[i].want = true;
+                    g_introHeld[i].since = 0;
+                    g_introHeld[i].startedAt = now;
+                    g_introHeld[i].pick = forced;
+                    // The SkinChange came first (within the warm cap): it is the hero's skin now. Otherwise the
+                    // skin worn now is kept, and the intro waits below for the slot to leave it.
+                    g_introCueSkin[i] = SkinOf(i);
+                    g_introReady[i] = g_skinChangedAt[i] != 0 && now - g_skinChangedAt[i] <= kHumWarmMaxMs;
+                    continue;
+                }
+                if (k - 1 == kSleepStop) { StopHeld(g_sleepHeld, kSleepOwner, i); continue; }
+                if (k - 1 == kSongStop) { StopHeld(g_songHeld, kSongOwner, i); continue; }
+                if (k - 1 == kGlowOn || k - 1 == kGlowOff) { SetRemoteGlow(i, k - 1 == kGlowOn); continue; }
+                if (k - 1 == kPowerDown) StopHum(i);   // before the checks that may keep its clip silent
+                // The punch is also seen: their puppet throws it, voices on or off, near or far. The sender's
+                // Super Saiyan skin (goku_kakarot_ssj_01) makes it the heavy one.
+                if (k - 1 == kPunch) {
+                    const bool heavy = SkinOf(i).find("_ssj") != std::string::npos;
+                    if (coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(i)))
+                        coop::puppet_punch::PlayPunch(rp->GetActor(), heavy);
+                    coop::puppet_punch::QueueDust(static_cast<uint8_t>(i), heavy);   // and its dust, where it lands
+                }
+                // Goku's change is seen too: the Rage starts the ki windstorm on their puppet, the Burst bursts it.
+                if (k - 1 == kRage || k - 1 == kBurst) {
+                    if (coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(i))) {
+                        if (void* a = rp->GetActor()) {
+                            if (k - 1 == kRage) coop::ki_fx::KiCharge(a, nullptr, true);
+                            else coop::ki_fx::KiBurst(a);
+                        }
+                    }
+                }
+                if (on) Play(i, static_cast<Kind>(k - 1), forced);
+            }
+            TickHeld(g_sleepHeld, kSleepOwner, kSleepLoop, i, b, on, now);
+            TickHeld(g_songHeld, kSongOwner, kSong, i, b, on, now);
+            // The intro plays only once the slot wears the skin it was sent for: a skin that never moves off the
+            // one worn at the cue (the host refused that hero) drops it after the warm cap, unheard.
+            Held& intro = g_introHeld[i];
+            if (intro.want && !g_introReady[i]) {
+                if (SkinOf(i) != g_introCueSkin[i]) {
+                    g_introReady[i] = true;
+                } else if (now - intro.startedAt > kHumWarmMaxMs) {
+                    UE_LOGI("hero_voice: slot %d's intro came with no skin change -- dropped", i);
+                    intro.want = false;
+                }
+            }
+            if (!intro.want || g_introReady[i]) TickHeld(g_introHeld, kIntroOwner, kIntro, i, b, on, now);
+            // A rebuilt puppet is a new actor with no glow: SetMikuGlow puts it on (it does nothing while it is lit).
+            if (g_glowOn[i]) SetRemoteGlow(i, true);
+            // The hum arrives right after a skin change, before that skin's clips are warm, so it is wanted until it
+            // starts. Only the warm-up wait is capped; with voices off it waits for them to come on.
+            if (g_loopWant[i] && on) {
+                if (Play(i, kSsjLoop, g_loopPick[i]) >= 0) {
+                    g_loopWant[i] = false;
+                    g_loopRetry[i] = 0;
+                } else {
+                    switch (WhyNoHum(i)) {
+                    case HumWait::Never:
+                        g_loopWant[i] = false;
+                        g_loopRetry[i] = 0;
+                        break;
+                    case HumWait::Warm:
+                        if (g_loopRetry[i] == 0) {
+                            g_loopRetry[i] = now;
+                        } else if (now - g_loopRetry[i] > kHumWarmMaxMs) {
+                            UE_LOGW("hero_voice: slot %d's hum clip never warmed -- that hum stays silent", i);
+                            g_loopWant[i] = false;
+                            g_loopRetry[i] = 0;
+                        }
+                        break;
+                    case HumWait::Busy:
+                        g_loopRetry[i] = 0;   // all there, only no free voice: the next Tick tries again
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        TickHeld(g_sleepHeld, kSleepOwner, kSleepLoop, i, b, on, now);
+        TickHeld(g_songHeld, kSongOwner, kSong, i, b, on, now);
+        TickHeld(g_introHeld, kIntroOwner, kIntro, i, b, on, now);
         const uint8_t pend = b.pending;
         if (!pend) continue;
         b.pending = 0;
-        if (!on) continue;
         // One cue per tick: a death first, then going down (a skin without those clips falls
         // through to its hurt clip), then a hit, then a jump.
+        // Chosen from the bits alone, not from this peer's loaded clips: with voices off here, or the clips still
+        // warming, the others still get the cue, and each side's Play falls back to hurt where a skin lacks the kind.
         const Kind kind = (pend & (1u << kDeath)) ? kDeath
-                        : ((pend & (1u << kRagdoll)) && HasClip(i, kRagdoll)) ? kRagdoll
-                        : (pend & ((1u << kHurt) | (1u << kRagdoll))) ? kHurt : kJump;
-        if (kind == kHurt && !(pend & (1u << kHurt)) && !HasClip(i, kHurt)) continue;
+                        : (pend & (1u << kRagdoll)) ? kRagdoll
+                        : (pend & (1u << kHurt)) ? kHurt : kJump;
         if (now - b.lastMs[kind] < kCooldownMs[kind]) continue;
         b.lastMs[kind] = now;
-        const bool rare = kind == kHurt && HasClip(i, kRareHurt) && g_rng() % kRareOneIn == 0;
-        Play(i, rare ? kRareHurt : kind);
+        const bool rare = kind == kHurt && g_rng() % kRareOneIn == 0;
+        Kind played = rare ? kRareHurt : kind;
+        // Played here only when this peer's voices are on; the cue goes out regardless, so the others hear it.
+        const int pick = on ? Play(i, played, -1, &played) : -1;
+        if (auto* s = g_session.load(std::memory_order_acquire); s && s->running() && s->connected()) {
+            coop::net::HeroCuePayload p{};
+            p.kind = static_cast<uint8_t>(played);
+            p.pick = pick >= 0 ? static_cast<uint8_t>(pick) : static_cast<uint8_t>(0xFF);
+            s->SendReliable(coop::net::ReliableKind::HeroCue, &p, sizeof(p));
+        }
     }
 }
 
 bool Enabled() { EnsureLoaded(); return g_enabled.load(std::memory_order_relaxed); }
 float Volume() { EnsureLoaded(); return g_volume.load(std::memory_order_relaxed); }
 void PreviewVolume(float v) { EnsureLoaded(); g_volume.store(v, std::memory_order_relaxed); }
+
+float LocalSongGain() {
+    for (const Voice& v : g_voices)
+        if (v.owner == (kSongOwner | kLocalIdx) && v.active.load(std::memory_order_acquire)) return v.gain;
+    return -1.0f;
+}
+bool LocalSleepLoopOn() {
+    for (const Voice& v : g_voices)
+        if (v.owner == (kSleepOwner | kLocalIdx) && v.active.load(std::memory_order_acquire)) return true;
+    return false;
+}
+
+// ---- hero chatter's lines ----
+int ChatLoad(const std::string& name, const std::wstring& path) {
+    UE_ASSERT_GAME_THREAD("hero_voice::ChatLoad");
+    if (name.empty()) return -1;
+    auto it = g_chatClips.find(name);
+    if (it == g_chatClips.end()) {
+        auto clip = std::make_unique<std::vector<int16_t>>();
+        if (!LoadWav(fs::path(path), *clip)) {
+            UE_LOGW("hero_voice: chatter clip '%s' is not 16-bit PCM WAV (or is too long) -- skipped", name.c_str());
+            return -1;
+        }
+        it = g_chatClips.emplace(name, std::move(clip)).first;
+        g_deviceWanted = true;
+    }
+    return static_cast<int>(static_cast<uint64_t>(it->second->size()) * 1000u / kSampleRate);
+}
+
+bool ChatPlay(const std::string& name, int slot, bool local, bool story) {
+    UE_ASSERT_GAME_THREAD("hero_voice::ChatPlay");
+    EnsureLoaded();
+    if (!g_enabled.load(std::memory_order_relaxed)) return false;
+    if (!story && StoryOn()) return false;   // a story event owns the voices
+    if (!local && (slot < 0 || slot >= coop::players::kMaxPeers)) return false;
+    const int idx = local ? kLocalIdx : slot;
+    const Body& b = g_body[idx];
+    if (!local && !b.seeded) return false;   // no pose of that body yet: nowhere to place it
+    const auto it = g_chatClips.find(name);
+    if (it == g_chatClips.end() || it->second->empty() || !g_dev) return false;
+    for (Voice& v : g_voices)   // one chatter line at a time: the running one fades out in the callback
+        if (IsChatOwner(v.owner) && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.loop = false;
+        v.owner = kChatOwner | idx;
+        v.story = story;
+        v.pcm = it->second->data();
+        v.frames = static_cast<uint32_t>(it->second->size());
+        v.fadeOut = 0;
+        v.cursor = 0;
+        v.spatial = !local;
+        v.minAtt = 0.0f;
+        v.range = kRangeCm;
+        v.limit = false;
+        v.x = b.x; v.y = b.y; v.z = b.z;
+        v.gain = local ? 0.8f : 1.0f;
+        v.active.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void ChatStop() {
+    for (Voice& v : g_voices)   // hero chatter's own lines only: a story event's (story, or placed) play on
+        if (IsChatOwner(v.owner) && !v.story && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+}
+
+void ChatStopStory() {
+    for (Voice& v : g_voices)
+        if (((IsChatOwner(v.owner) && v.story) || v.owner == kChatPlaceOwner) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+}
+
+bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain, float rangeCm) {
+    UE_ASSERT_GAME_THREAD("hero_voice::ChatPlayAt");
+    EnsureLoaded();
+    if (!g_enabled.load(std::memory_order_relaxed)) return false;
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return false;
+    const auto it = g_chatClips.find(name);
+    if (it == g_chatClips.end() || it->second->empty() || !g_dev) return false;
+    for (Voice& v : g_voices)   // one placed line at a time: the running one fades out in the callback
+        if (v.owner == kChatPlaceOwner && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.loop = false;
+        v.owner = kChatPlaceOwner;
+        v.pcm = it->second->data();
+        v.frames = static_cast<uint32_t>(it->second->size());
+        v.fadeOut = 0;
+        v.cursor = 0;
+        v.spatial = true;
+        v.minAtt = 0.0f;
+        v.range = kRangeCm;
+        v.limit = false;
+        v.x = x; v.y = y; v.z = z;
+        v.gain = std::isfinite(gain) && gain > 0.0f ? gain : 1.0f;
+        v.range = std::isfinite(rangeCm) && rangeCm > 1.0f ? rangeCm : kRangeCm;
+        v.limit = v.gain > 1.0f;
+        v.active.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void ChatMoveAt(float x, float y, float z) {
+    if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+    for (Voice& v : g_voices)
+        if (v.owner == kChatPlaceOwner && v.active.load(std::memory_order_acquire)) { v.x = x; v.y = y; v.z = z; }
+}
+
+void ChatStopAt() {
+    UE_ASSERT_GAME_THREAD("hero_voice::ChatStopAt");
+    for (Voice& v : g_voices)
+        if (v.owner == kChatPlaceOwner && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+}
+
+// ---- a world event's own sounds (perfect_cell) ----
+namespace {
+constexpr int kWorldOwner = 0x100000;   // | channel: past every body owner (kind << 12 | idx stays under 0x15000)
+
+Kind KindOfEvent(Event e) {
+    switch (e) {
+    case Event::Rage:      return kRage;
+    case Event::Burst:     return kBurst;
+    case Event::SsjLoop:   return kSsjLoop;
+    case Event::PowerDown: return kPowerDown;
+    case Event::Punch:     return kPunch;
+    case Event::Rumble:    return kRumble;
+    case Event::HumStop:   return kHumStop;
+    case Event::Wake:      return kWake;
+    case Event::SleepLoop: return kSleepLoop;
+    case Event::Song:      return kSong;
+    case Event::SleepStop: return kSleepStop;
+    case Event::SongStop:  return kSongStop;
+    case Event::GlowOn:    return kGlowOn;
+    case Event::GlowOff:   return kGlowOff;
+    case Event::Intro:     return kIntro;
+    case Event::Hum:       return kHum;
+    }
+    return kHumStop;
+}
+
+// The loaded takes of `name`'s `kind`, or null.
+std::vector<std::unique_ptr<std::vector<int16_t>>>* WorldList(const char* name, Kind kind, SkinClips** scOut = nullptr) {
+    const std::string key = name ? Key(name) : std::string();
+    if (key.empty() || WireOnly(kind)) return nullptr;
+    const auto it = g_clips.find(key);
+    if (it == g_clips.end()) return nullptr;
+    if (scOut) *scOut = &it->second;
+    return &it->second.k[kind];
+}
+}  // namespace
+
+void WorldWarm(const char* name) {
+    UE_ASSERT_GAME_THREAD("hero_voice::WorldWarm");
+    EnsureLoaded();
+    if (name) QueueWarm(Key(name));
+}
+
+int WorldPlay(int channel, const char* name, Event e, int pick, bool worldWide, float x, float y, float z, float gain,
+              uint32_t startMs) {
+    UE_ASSERT_GAME_THREAD("hero_voice::WorldPlay");
+    EnsureLoaded();
+    if (channel < 0 || channel >= kWorldChannels || !g_enabled.load(std::memory_order_relaxed)) return -1;
+    const Kind kind = KindOfEvent(e);
+    SkinClips* sc = nullptr;
+    auto* list = WorldList(name, kind, &sc);
+    if (!list) { if (name) QueueWarm(Key(name)); return -1; }
+    if (list->empty() || !g_dev) return -1;
+    const int n = static_cast<int>(list->size());
+    int take = 0;
+    if (pick >= 0 && pick < n) {
+        take = pick;
+    } else if (n > 1) {
+        take = static_cast<int>(g_rng() % static_cast<unsigned>(n - (sc->last[kind] >= 0 ? 1 : 0)));
+        if (sc->last[kind] >= 0 && take >= sc->last[kind]) ++take;  // never the same take twice running
+    }
+    const std::vector<int16_t>& clip = *(*list)[take];
+    if (clip.empty()) return -1;
+    const bool loop = LoopKind(kind);
+    uint64_t from = static_cast<uint64_t>(startMs) * kSampleRate / 1000u;
+    if (loop) from %= clip.size();
+    else if (from >= clip.size()) return -1;
+    const int owner = kWorldOwner | channel;
+    for (Voice& v : g_voices)   // the channel's running clip fades out in the callback
+        if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.loop = loop;
+        v.owner = owner;
+        v.pcm = clip.data();
+        v.frames = static_cast<uint32_t>(clip.size());
+        v.fadeOut = 0;
+        v.cursor = static_cast<uint32_t>(from);
+        v.spatial = !worldWide;
+        v.minAtt = 0.0f;
+        v.range = kRangeCm;
+        v.limit = false;
+        v.x = x; v.y = y; v.z = z;
+        v.gain = gain;
+        v.active.store(true, std::memory_order_release);
+        sc->last[kind] = take;
+        return take;
+    }
+    return -1;
+}
+
+void WorldMove(int channel, float x, float y, float z) {
+    if (channel < 0 || channel >= kWorldChannels || !std::isfinite(x) || !std::isfinite(y) || !std::isfinite(z)) return;
+    for (Voice& v : g_voices)
+        if (v.owner == (kWorldOwner | channel) && v.active.load(std::memory_order_acquire)) { v.x = x; v.y = y; v.z = z; }
+}
+
+void WorldRange(int channel, float rangeCm) {
+    if (channel < 0 || channel >= kWorldChannels || !std::isfinite(rangeCm) || rangeCm <= 1.0f) return;
+    for (Voice& v : g_voices)
+        if (v.owner == (kWorldOwner | channel) && v.active.load(std::memory_order_acquire)) v.range = rangeCm;
+}
+
+void WorldGain(int channel, float gain) {
+    if (channel < 0 || channel >= kWorldChannels || !std::isfinite(gain)) return;
+    for (Voice& v : g_voices)
+        if (v.owner == (kWorldOwner | channel) && v.active.load(std::memory_order_acquire)) v.gain = gain;
+}
+
+void WorldStop(int channel) {
+    if (channel < 0 || channel >= kWorldChannels) return;
+    for (Voice& v : g_voices)
+        if (v.owner == (kWorldOwner | channel) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+}
+
+bool WorldPlaying(int channel) {
+    if (channel < 0 || channel >= kWorldChannels) return false;
+    for (const Voice& v : g_voices)
+        if (v.owner == (kWorldOwner | channel) && v.active.load(std::memory_order_acquire) &&
+            !v.stop.load(std::memory_order_relaxed))
+            return true;
+    return false;
+}
+
+int WorldClipMs(const char* name, Event e, int pick) {
+    auto* list = WorldList(name, KindOfEvent(e));
+    if (!list || pick < 0 || pick >= static_cast<int>(list->size())) return -1;
+    return static_cast<int>(static_cast<uint64_t>((*list)[pick]->size()) * 1000u / kSampleRate);
+}
+
+int WorldClipCount(const char* name, Event e) {
+    auto* list = WorldList(name, KindOfEvent(e));
+    return list ? static_cast<int>(list->size()) : 0;
+}
 
 }  // namespace coop::hero_voice

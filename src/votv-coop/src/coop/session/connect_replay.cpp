@@ -11,6 +11,7 @@
 #include "coop/interactables/desk_panel_sync.h"  // desk back panels lane
 #include "coop/interactables/oven_progress_sync.h"  // the oven's screws and lid
 #include "coop/interactables/tv_link_sync.h"  // each television's last web address
+#include "coop/interactables/radio_link_sync.h"  // each playing music radio's song and position
 #include "coop/items/order_queue_sync.h"  // the delivery order queue, the host's, mirrored
 #include "coop/interactables/drive_payload_sync.h"  // a drive's row, the host's
 #include "coop/interactables/drive_sync.h"  // the drive slots
@@ -87,7 +88,9 @@
 #include "coop/world/creature_event_relay.h"  // the host's creature events, carried to every client's count
 #include "coop/world/spill_sync.h"
 #include "coop/world/event_world_sync.h"
+#include "coop/world/perfect_cell.h"
 #include "coop/world/solto_sync.h"
+#include "coop/world/vegeta_drop.h"
 #include "coop/world/vent_crawler_sync.h"
 #include "coop/world/weather_sync.h"
 #include "ue_wrap/core/log.h"
@@ -149,6 +152,7 @@ void ConnectReplayForSlot(int slot) {
     coop::desk_panel_sync::QueueConnectBroadcastForSlot(slot);  // canonical back-panel masks
     coop::oven_progress_sync::QueueConnectBroadcastForSlot(slot);  // each oven's screws out and lid off
     coop::tv_link_sync::QueueConnectBroadcastForSlot(slot);  // each television's last web address
+    coop::radio_link_sync::QueueConnectBroadcastForSlot(slot);  // each playing music radio's song and position
     coop::props::prop_food_sync::QueueConnectBroadcastForSlot(slot);  // every world food's condition again
     coop::plant_sync::QueueConnectBroadcastForSlot(slot);  // every plant again
     coop::drive_sync::QueueConnectBroadcastForSlot(slot);  // slot lines
@@ -226,6 +230,8 @@ void ConnectReplayForSlot(int slot) {
     coop::spill_sync::QueueConnectBroadcastForSlot(slot);  // every live spill again
     coop::vent_crawler_sync::QueueConnectBroadcastForSlot(slot);  // the vent crawl's state, when one began in this world
     coop::solto_sync::QueueConnectBroadcastForSlot(slot);  // the Soltomia craft at work
+    coop::perfect_cell::QueueConnectBroadcastForSlot(slot);  // Perfect Cell's visit in progress
+    coop::vegeta_drop::QueueConnectBroadcastForSlot(slot);  // Vegeta's food drop in progress
     coop::event_world_sync::QueueConnectBroadcastForSlot(slot);  // the lake lit, the ship tower shown, a ring, a vanish, a rain, a locker's head
 }
 

@@ -22,6 +22,11 @@ constexpr float kBehindCm = 100.f;
 constexpr float kLiftCm = 50.f;
 constexpr float kUnstuckCm = 150.f;
 
+// The control center: the signal room (perfect_cell's base box x 100-460, y 1400-2250, feet z 6150-6600), on the line
+// of its main window newbaseWindow_2 (493, 1794, 6327) about 2 m in from it. The floor is ~6260; the place is the
+// capsule's centre, 100 over it, so the body settles onto the floor. Yaw 0 faces +X, the window (outside is +X).
+constexpr float kControlX = 280.f, kControlY = 1794.f, kControlZ = 6360.f, kControlYaw = 0.f;
+
 void MoveToPlayer(int slot) {
     if (slot < 0 || slot >= coop::players::kMaxPeers) return;
     auto& reg = coop::players::Registry::Get();
@@ -60,7 +65,24 @@ void Lift() {
     coop::teleport_client::ApplyLocally(args);
 }
 
+void MoveToControlCenter() {
+    if (!coop::players::Registry::Get().Local()) {
+        UE_LOGW("cheats: cannot teleport to the control center -- this player has no body yet");
+        return;
+    }
+    coop::teleport_client::ApplyArgs args{};
+    args.locX = kControlX;
+    args.locY = kControlY;
+    args.locZ = kControlZ;
+    args.rotYaw = kControlYaw;
+    UE_LOGI("cheats: teleport to the control center (%.0f, %.0f, %.0f) yaw %.0f", kControlX, kControlY, kControlZ,
+            kControlYaw);
+    coop::teleport_client::ApplyLocally(args);
+}
+
 }  // namespace
+
+void ToControlCenter() { GT::Post([] { MoveToControlCenter(); }); }
 
 void ToPlayer(int slot) { GT::Post([slot] { MoveToPlayer(slot); }); }
 

@@ -36,4 +36,11 @@ bool AddGloss(const std::wstring& name, int32_t level, void* worldContext);
 // it shows (lib.cpp:1616). False until lib_C resolves, or when the text cannot be minted. Game thread.
 bool AddHint(const std::wstring& text, uint8_t type, void* worldContext);
 
+// Dispatch lib_C::setEvent(isEventActive, deactivateAmbientTrack, worldContext): the gamemode's activeEvents count
+// (and, with deactivateAmbientTrack, its disableEventTrack count) up or down, `worldContext` added to or taken from
+// activeEvents_senders. While an event is active the pause menu does not pause and Save is off; with the track
+// deactivated the generic threat music stays quiet. Each true must be matched by one false with the same flag and
+// context. False until lib_C resolves. Game thread (ProcessEvent).
+bool SetEvent(bool active, bool deactivateAmbientTrack, void* worldContext);
+
 }  // namespace ue_wrap::votv_lib

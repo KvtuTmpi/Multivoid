@@ -4,6 +4,7 @@
 
 #include "coop/comms/chat_feed.h"
 #include "coop/player/client_model.h"
+#include "coop/player/hero_voice.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/skin_registry.h"
 #include "coop/session/player_handshake.h"
@@ -15,6 +16,7 @@
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/engine/engine_bones.h"
+#include "ue_wrap/engine/engine_playerragdoll.h"
 
 #include <atomic>
 #include <chrono>
@@ -47,6 +49,10 @@ std::string g_lastUnwearable;
 // The choice the verdict below belongs to, so a NEW choice is judged afresh.
 std::string g_wearVerdictFor;
 coop::client_model::Wearable g_wearVerdict = coop::client_model::Wearable::Unknown;
+
+// The hero family the last deliberate pick added to hero_intros_said (empty: that pick added none), so a host
+// refusal of that pick (a lost race) can take the mark back and the speech is heard on the next real pick.
+std::string g_introAddedFamily;
 
 std::mutex  g_uiMutex;          // guards g_skinUi only
 std::string g_skinUi;
@@ -139,6 +145,23 @@ void ReconcileOwnHead(void* local) {
                 changed, g_appliedSkin.c_str(), slots);
 }
 
+// THE LOCAL RAGDOLL WEARS THE SKIN. C or a faint spawns the game's own playerRagdoll_C, whose mesh is the plushie
+// (a white blob under a hero skin). Once per ragdoll actor, dress it in the local visible body; the stock body is
+// left to the game. One try each: a refusal keeps the plushie and is logged by the engine layer.
+void*   g_ragDressed = nullptr;   // the ragdoll actor already handled (compared, never read)
+int32_t g_ragDressedIdx = -1;
+
+void DressLocalRagdoll(void* local) {
+    void* rag = E::GetLocalRagdollActor(local);
+    if (!rag) { g_ragDressed = nullptr; g_ragDressedIdx = -1; return; }
+    if (rag == g_ragDressed && R::IsLiveByIndex(rag, g_ragDressedIdx)) return;
+    g_ragDressed = rag;
+    g_ragDressedIdx = R::InternalIndexOf(rag);
+    if (coop::client_model::IsNativeSkin(g_appliedSkin)) return;
+    if (E::DressRagdollBody(rag, Pup::GetMeshPlayerVisibleComponent(local)))
+        UE_LOGI("local_body: local ragdoll dressed in skin '%s'", g_appliedSkin.c_str());
+}
+
 }  // namespace
 
 void SetInitialSkin(const std::string& name) {
@@ -161,12 +184,12 @@ void* NativeBodyMesh() {
     return nullptr;
 }
 
-void RequestSkin(const std::string& name) {
+void RequestSkin(const std::string& name, bool persist) {
     if (!coop::skins::IsValidSkinName(name)) {
         UE_LOGW("local_body: RequestSkin('%s') rejected (invalid name)", name.c_str());
         return;
     }
-    ue_wrap::game_thread::Post([name] {
+    ue_wrap::game_thread::Post([name, persist] {
         // RESOLVE BEFORE COMMITTING, and the order is the point. A name we cannot load here
         // is usually one no peer can load either: the skin list offers the stem of every
         // .pak under LogicMods, so another mod's pak is offered as a skin and is a skin
@@ -192,14 +215,34 @@ void RequestSkin(const std::string& name) {
                 coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::Transient);
             return;
         }
+        // ONE OF EACH HERO PER SERVER (Kam 12-10). Refused before anything is persisted or announced, the
+        // same reason as above: the host would refuse it anyway, and our own body would wear a hero nobody
+        // else sees on us. The player who IS that hero passes (its own slot is excluded), so Goku's Super
+        // Saiyan change still lands. The host's refusal (player_handshake_prefs) is the backstop for a race.
+        const uint8_t selfSlot = coop::players::Registry::Get().LocalPeerId();
+        if (const int holder = coop::player_handshake::HeroHolderSlot(name, selfSlot); holder >= 0) {
+            const std::string nick = coop::chat_feed::ToUtf8(
+                coop::player_handshake::NicknameForSlot(static_cast<uint8_t>(holder)));
+            UE_LOGI("local_body: skin '%s' is a hero slot %d already wears -- keeping '%s'", name.c_str(),
+                    holder, g_skin.c_str());
+            char line[256];
+            if (l10n::Fmt(line, sizeof(line), l10n::T("%1$s already plays that hero -- one of each per server"),
+                          nick.c_str()) >= 0)
+                coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::Transient);
+            return;
+        }
+        const std::string prevFamily = coop::skins::HeroFamily(g_skin);
         // Persist only what resolved. (File IO from the game thread is what the ordering
-        // costs; it is one ini write per deliberate skin change, not a hot path.)
-        coop::config::WriteIniValue(coop::config_registry::rows::player_skin, name.c_str());
+        // costs; it is one ini write per deliberate skin change, not a hot path.) A passing
+        // form (persist=false) is worn and announced but never written, so a crash or quit
+        // mid-form does not start the next session in it.
+        if (persist) coop::config::WriteIniValue(coop::config_registry::rows::player_skin, name.c_str());
         SetSkinInternal(name);
         g_applied = false;  // Tick re-applies to the local pawn (also un-latches a pak-missing skip)
         g_headFails = 0;    // a new pick is judged afresh (g_headHiddenMesh is kept for a deferred apply)
         g_headFailMesh = nullptr;
-        UE_LOGI("local_body: skin -> '%s' (persisted; applying to local body + announcing)", name.c_str());
+        UE_LOGI("local_body: skin -> '%s' (%s; applying to local body + announcing)", name.c_str(),
+                persist ? "persisted" : "not persisted");
         if (coop::net::Session* s = g_session.load(std::memory_order_acquire))
             coop::player_handshake::AnnounceLocalSkin(*s, name);
         // Transient: this player's own UI confirmation. The line other peers see about
@@ -207,7 +250,67 @@ void RequestSkin(const std::string& name) {
         char line[256];
         if (l10n::Fmt(line, sizeof(line), l10n::T("Skin: %s"), name.c_str()) >= 0)
             coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::Transient);
+        // A hero picked for the first time on this install says hello to everyone (Kam 12-10: Goku's speech).
+        // Only a deliberate pick that CHANGES hero: Goku's Super Saiyan form and its undo stay the same hero.
+        // The flag is written only once the clip is actually on disk, so a speech still being recorded is
+        // heard the first time after it lands.
+        // Only in a running, connected session: alone (or between servers) nobody hears it, so it is not spent.
+        const std::string family = coop::skins::HeroFamily(name);
+        if (persist) g_introAddedFamily.clear();
+        coop::net::Session* live = g_session.load(std::memory_order_acquire);
+        const bool connected = live && live->running() && live->connected();
+        if (persist && connected && !family.empty() && family != prevFamily) {
+            std::string said = coop::config::ResolveString(coop::config_registry::rows::hero_intros_said);
+            const std::string token = "," + family + ",";
+            if (("," + said + ",").find(token) == std::string::npos && coop::hero_voice::PlayIntro()) {
+                said = said.empty() ? family : said + "," + family;
+                coop::config::SetValue(coop::config_registry::rows::hero_intros_said, said.c_str());
+                g_introAddedFamily = family;
+                UE_LOGI("local_body: first pick of hero '%s' -- intro played and remembered", family.c_str());
+            }
+        }
     });
+}
+
+void ApplyHostCorrection(const std::string& name, const std::string& refused) {
+    UE_ASSERT_GAME_THREAD("local_body::ApplyHostCorrection");
+    if (!coop::skins::IsValidSkinName(name)) return;
+    if (g_skin != refused) {
+        UE_LOGI("local_body: host refused hero skin '%s', but the choice is already '%s' -- ignored",
+                refused.c_str(), g_skin.c_str());
+        return;
+    }
+    // The refused hero's intro is not this player's to give here: it stops, and if this pick is what marked it
+    // said, the mark is taken back so the next real pick of that hero says it.
+    coop::hero_voice::StopIntro();
+    const std::string refusedFamily = coop::skins::HeroFamily(refused);
+    if (!refusedFamily.empty() && refusedFamily == g_introAddedFamily) {
+        const std::string said = coop::config::ResolveString(coop::config_registry::rows::hero_intros_said);
+        std::string kept;
+        size_t from = 0;
+        while (from <= said.size()) {
+            const size_t comma = said.find(',', from);
+            const std::string item = said.substr(from, comma == std::string::npos ? std::string::npos : comma - from);
+            if (!item.empty() && item != refusedFamily) kept = kept.empty() ? item : kept + "," + item;
+            if (comma == std::string::npos) break;
+            from = comma + 1;
+        }
+        coop::config::SetValue(coop::config_registry::rows::hero_intros_said, kept.c_str());
+        UE_LOGI("local_body: hero '%s' intro un-marked (the host refused that pick)", refusedFamily.c_str());
+    }
+    g_introAddedFamily.clear();
+    // Not persisted: the saved choice stays the player's for the next server, where the hero may be free.
+    SetSkinInternal(name);
+    g_applied = false;
+    g_headFails = 0;
+    g_headFailMesh = nullptr;
+    UE_LOGI("local_body: host refused hero skin '%s' (another player has it) -- wearing '%s'", refused.c_str(),
+            name.c_str());
+    char line[256];
+    if (l10n::Fmt(line, sizeof(line),
+                  l10n::T("%1$s is a hero another player already has -- you are wearing %2$s"),
+                  refused.c_str(), name.c_str()) >= 0)
+        coop::chat_feed::Push(std::string(line), coop::chat_feed::Keep::Transient);
 }
 
 void Install(coop::net::Session* session) {
@@ -241,6 +344,7 @@ void Tick() {
         g_nativeIdx = R::InternalIndexOf(mesh);
         UE_LOGI("local_body: native kel mesh captured (%p) for pawn %p", g_native, g_pawn);
     }
+    if (g_applied) DressLocalRagdoll(local);
 
     // THE CHOICE AND THE WORN BODY ARE TWO VALUES. `g_skin` is what the player CHOSE: it is
     // persisted, announced and restored from the ini, and nothing local may overwrite it.

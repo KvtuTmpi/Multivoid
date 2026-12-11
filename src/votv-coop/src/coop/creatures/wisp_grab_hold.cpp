@@ -96,6 +96,15 @@ void ReleaseSelf() {
     g_selfRetryUntil = 0;
 }
 
+void Disengage() {
+    if (g_selfWispEid == 0) return;
+    UE_LOGI("wisp_hold[self]: disengaged from wispEid=%u (attached=%d) -- no further attach "
+            "attempts for this grab; the caller frees the player", g_selfWispEid, g_selfAttached ? 1 : 0);
+    g_selfWispEid = 0;
+    g_selfAttached = false;
+    g_selfRetryUntil = 0;
+}
+
 void Tick() {
     // Victim-side attach retry (mirror spawn race), bounded by the kill deadline.
     if (g_selfWispEid != 0 && !g_selfAttached) {

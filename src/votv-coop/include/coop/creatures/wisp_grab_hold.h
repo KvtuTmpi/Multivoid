@@ -34,6 +34,11 @@ void EngagePuppet(uint32_t wispEid, uint8_t victimSlot);
 // not engaged. Game thread.
 void ReleaseSelf();
 
+// VICTIM peer: forget the self grab WITHOUT touching the player (the caller has already freed
+// him, e.g. goku_quirks' death save): stops Tick's attach retry for this grab, so a ride that
+// had not resolved yet can never attach him later. Safe no-op when not engaged. Game thread.
+void Disengage();
+
 // Per-tick pump: victim-side attach retry + every puppet hold (resolve wisp + puppet,
 // snap the puppet to the socket, self-release on liveness misses). MUST be called
 // AFTER the puppet pose apply loop (see the header note). Cheap no-op when idle.

@@ -167,7 +167,11 @@ void Open(void* tv, const std::wstring& key, const std::wstring& shown, const st
     UE_LOGI("tv_link: '%ls' handed to the set's openLink (%s): %d", shown.c_str(), from, ran ? 1 : 0);
     for (size_t i = g_catchUp.size(); i-- > 0;)
         if (g_catchUp[i].key == key) g_catchUp.erase(g_catchUp.begin() + static_cast<std::ptrdiff_t>(i));
-    if (ran && posMs >= kCatchUpFromMs) {
+    // Where the sender's set is by now, not where it was when the message was sent: a link parked for its set (or
+    // resolved by the tool) has run on there meanwhile. A link typed here (`posAtMs` 0) starts from the top.
+    const uint64_t nowMs = coop::net::NowMs();
+    const uint64_t since = (posAtMs != 0 && nowMs > posAtMs) ? nowMs - posAtMs : 0;
+    if (ran && static_cast<uint64_t>(posMs) + since >= kCatchUpFromMs) {
         Link c;
         c.key = key;
         c.posMs = posMs;

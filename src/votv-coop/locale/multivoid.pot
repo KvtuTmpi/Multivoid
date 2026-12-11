@@ -89,6 +89,11 @@ msgstr ""
 msgid "%1$s added %2$d points"
 msgstr ""
 
+#: src/coop/player/local_body.cpp
+#, c-format
+msgid "%1$s already plays that hero -- one of each per server"
+msgstr ""
+
 #: src/ui/config_review_panel.cpp
 #, c-format
 msgid "%1$s appears %2$llu time with different values; the FIRST line (line %3$d) wins. Pick which one to keep:"
@@ -174,6 +179,11 @@ msgstr ""
 #: src/coop/comms/peer_action_feed.cpp
 #, c-format
 msgid "%1$s deleted an email: %2$s"
+msgstr ""
+
+#: src/coop/player/local_body.cpp
+#, c-format
+msgid "%1$s is a hero another player already has -- you are wearing %2$s"
 msgstr ""
 
 #: src/coop/player/sleep_sync.cpp
@@ -689,6 +699,18 @@ msgstr ""
 msgid "DISCONNECTED"
 msgstr ""
 
+#: src/ui/skins_panel.cpp
+msgid "Debuff: gets hungry 2x faster"
+msgstr ""
+
+#: src/ui/skins_panel.cpp
+msgid "Debuff: hums at random -- nearby players and creatures hear her"
+msgstr ""
+
+#: src/ui/skins_panel.cpp
+msgid "Debuff: sanity drains 2x faster when no one is near"
+msgstr ""
+
 #: src/ui/dev_menu.cpp
 msgid "Developer tools are hidden. Set [dev] devkeys=1 in multivoid.ini to show them."
 msgstr ""
@@ -793,6 +815,10 @@ msgstr ""
 msgid "Finding a route to %s"
 msgstr ""
 
+#: include/coop/config/config_registry_rows.inc
+msgid "Force Custom Content on"
+msgstr ""
+
 #: src/ui/player_tools_pane.cpp
 msgid "Free camera"
 msgstr ""
@@ -803,6 +829,10 @@ msgstr ""
 
 #: src/ui/world_rules_panel.cpp
 msgid "Gamemode:"
+msgstr ""
+
+#: include/coop/config/config_registry_rows.inc
+msgid "Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his sanity drains twice as fast while no other player is near. On by default."
 msgstr ""
 
 #: src/ui/dev_menu.cpp
@@ -816,6 +846,22 @@ msgstr ""
 
 #: src/ui/scoreboard.cpp
 msgid "HOST"
+msgstr ""
+
+#: include/coop/config/config_registry_rows.inc
+msgid "Hero passives and debuffs"
+msgstr ""
+
+#: src/ui/dev_menu.cpp
+msgid "Hero voice sounds"
+msgstr ""
+
+#: src/ui/dev_menu.cpp
+msgid "Hero voice volume"
+msgstr ""
+
+#: src/ui/dev_menu.cpp
+msgid "Hero voices"
 msgstr ""
 
 #: src/ui/voice_panel.cpp
@@ -842,6 +888,12 @@ msgstr ""
 
 #: src/ui/dev_menu.cpp
 msgid "Host tools"
+msgstr ""
+
+#: src/ui/dev_menu.cpp
+msgid ""
+"Hurt, death and jump shouts of hero skins. Local preference\n"
+"(voice.hero_enabled, voice.hero_volume)."
 msgstr ""
 
 #: src/ui/admin_panel.cpp src/ui/scoreboard.cpp
@@ -1191,6 +1243,18 @@ msgstr ""
 msgid "PLAYERS"
 msgstr ""
 
+#: src/ui/skins_panel.cpp
+msgid "Passive: Super Sprint"
+msgstr ""
+
+#: src/ui/skins_panel.cpp
+msgid "Passive: his pickups and sales pay 1.35x"
+msgstr ""
+
+#: src/ui/skins_panel.cpp
+msgid "Passive: strong punch + Super Saiyan"
+msgstr ""
+
 #: src/ui/browser_input_screens.cpp
 msgid "Password  (leave empty if the server has none)"
 msgstr ""
@@ -1211,6 +1275,11 @@ msgstr ""
 #: src/ui/net_stats_panel.cpp
 #, c-format
 msgid "Peers: %d"
+msgstr ""
+
+#: src/coop/world/perfect_cell.cpp
+#, c-format
+msgid "Perfect Cell is beaten! Everyone gets %d points."
 msgstr ""
 
 #: src/ui/admin_panel.cpp src/ui/scoreboard.cpp
@@ -1311,6 +1380,14 @@ msgstr ""
 
 #: src/ui/link_format.cpp
 msgid "RELAY"
+msgstr ""
+
+#: src/coop/interactables/radio_link_sync.cpp
+msgid "Radio: a player's song was not played here. This save's Custom Content rule is off."
+msgstr ""
+
+#: src/coop/interactables/radio_link_sync.cpp
+msgid "Radio: another player is playing a song that is not in your radio folder."
 msgstr ""
 
 #: src/ui/cheat_world_pane.cpp
@@ -1664,6 +1741,11 @@ msgstr ""
 msgid "TV: this set has no power, so the link was not played."
 msgstr ""
 
+#: src/ui/skins_panel.cpp
+#, c-format
+msgid "Taken by %s"
+msgstr ""
+
 #: src/ui/server_settings_pane.cpp
 msgid "Takes effect at the next session."
 msgstr ""
@@ -1692,6 +1774,10 @@ msgstr ""
 
 #: src/ui/scoreboard.cpp
 msgid "Teleport to me"
+msgstr ""
+
+#: src/ui/player_tools_pane.cpp
+msgid "Teleport to the Control Center"
 msgstr ""
 
 #: src/ui/player_tools_pane.cpp
@@ -2123,6 +2209,10 @@ msgstr ""
 
 #: src/coop/props/container_act_request.cpp
 msgid "Try again in a moment."
+msgstr ""
+
+#: include/coop/config/config_registry_rows.inc
+msgid "Turn the world rule Custom Content on for everyone in this game while it runs, so players' own songs and videos play even when the save has the rule off. The save file keeps its own setting. Off by default."
 msgstr ""
 
 #: include/coop/commands/command_dispatcher.h

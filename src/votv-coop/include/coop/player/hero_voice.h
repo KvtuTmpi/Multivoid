@@ -1,11 +1,15 @@
 // coop/player/hero_voice.h -- a hero skin's own voice clip when its wearer is hurt, dies or jumps.
-// Nothing is sent: every peer reads the edges from the pose stream it already gets (a health drop,
-// health reaching zero, the in-air bit plus a rise) and plays a loose WAV found beside the skin pak
+// The wearer's own peer reads the edges from its own pose (a health drop, health reaching zero, the in-air bit plus
+// a rise, the ragdoll bit), picks the take and sends it as a HeroCue; every peer plays that same take at the
+// wearer's puppet. Each peer plays a loose WAV found beside the skin pak
 // (<skin>.hurt1.wav, <skin>.death1.wav, <skin>.jump1.wav) through an output device of its own.
 // The module installs itself on its first Tick and starts over after a gap in its ticks.
 #pragma once
 
-namespace coop::net { struct PoseSnapshot; }
+#include <cstdint>
+#include <string>
+
+namespace coop::net { struct PoseSnapshot; class Session; }
 
 namespace coop::hero_voice {
 
@@ -13,6 +17,94 @@ void SubscribeRows();                                     // boot, once
 void FeedLocalPose(const coop::net::PoseSnapshot& pose);  // game thread: the own body and the listener
 void NoteLocalTeleport();                                // any thread: this player was just placed by a teleport
 void Tick();                                              // game thread: warms clips, plays recorded cues
+void SetSession(coop::net::Session* s);                   // session start: where the own cues are sent
+void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);    // game thread: another player's cue from the wire
+// A hero quirk's sound on the local body, sent to the others like a cue: the skin's <name>.rage/burst/ssjloop/punch/rumble/
+// powerdown<N>.wav. SsjLoop hums at 20% until PowerDown or HumStop. HumStop plays nothing: it only ends the body's hum
+// on every peer (for a power-down with no clip), even with hero voices off and at any distance. Game thread.
+// Miku's (miku_quirks), appended so the older wire values hold: Wake plays <skin>.wake<N>.wav once; SleepLoop loops
+// <skin>.sleeploop<N>.wav at 20% on the body until SleepStop; Song plays <skin>.song<N>.wav once from its start, its
+// level a fade-in from 0 to 20% over the first 20 s and 40% after, worked out on every peer from when the cue came,
+// until it plays out or SongStop. GlowOn/GlowOff light the body's blue glow on the other peers (the own body's is
+// miku_quirks' to set); like the stops, they need no clip and land with hero voices off and at any distance.
+// Intro is a hero's first-pick speech, <skin>.intro<N>.wav (appended): held like the song until its clips are warm,
+// placed at the body and heard by every player at any distance (a floor under the fall-off).
+// Hum is Miku's random hum (hero_passives, appended): <skin>.hum<N>.wav once at the body, within the voices' range;
+// a skin with no hum clip plays its music box clip once through instead.
+enum class Event : uint8_t { Rage, Burst, SsjLoop, PowerDown, Punch, Rumble, HumStop,
+                             Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum };
+void PlayEvent(Event e);
+
+// Whether a HeroCue's kind off the wire is Event::Hum (the host makes it a noise the creatures hear). Any thread.
+bool IsHumCue(uint8_t kind);
+
+// The local player just became a hero for the first time: if the worn skin has an intro clip on disk
+// (<skin>.intro<N>.wav beside the paks), play it here and send it to everyone, and return true; with no clip,
+// do nothing and return false, so the caller does not mark the speech as said. Game thread.
+bool PlayIntro();
+// The host refused the hero the intro belonged to (a lost race): the own intro stops, or its wish is dropped. The
+// others drop it themselves, since that slot's skin never changes to the hero (OnCue's skin gate). Game thread.
+void StopIntro();
+
+// A world event's own sounds (perfect_cell): the clips of a name no body wears, <name>.<kind><N>.wav beside the paks
+// (the same folders and rules as a skin's), played on one of kWorldChannels channels of their own -- world-wide (no
+// fall-off, no pan) or at a place -- on this peer alone: nothing is sent, each peer is cued by the event's own lane.
+// WorldWarm queues the name's clips (cheap once they are loaded). WorldPlay starts take `pick` of `e`'s clip (-1: any,
+// never the last one twice) `startMs` into it -- a looping kind (SleepLoop) wraps the offset and loops -- replacing what
+// the channel played; it returns the take, or -1 when hero voices are off or the clip, the device or a free voice is
+// not ready yet (the caller tries again). WorldMove moves a placed channel, WorldGain sets a channel's level (a fade is
+// the caller's), WorldStop fades it out. WorldPlaying: the channel sounds now. WorldClipMs: a take's length in ms, -1
+// when it is not loaded; WorldClipCount: the loaded takes. Game thread.
+inline constexpr int kWorldChannels = 4;
+void WorldWarm(const char* name);
+int  WorldPlay(int channel, const char* name, Event e, int pick, bool worldWide, float x, float y, float z, float gain,
+               uint32_t startMs);
+void WorldMove(int channel, float x, float y, float z);
+void WorldGain(int channel, float gain);
+void WorldRange(int channel, float rangeCm);   // a placed channel's silent distance (default 30 m)
+void WorldStop(int channel);
+bool WorldPlaying(int channel);
+int  WorldClipMs(const char* name, Event e, int pick);
+int  WorldClipCount(const char* name, Event e);
+
+// Hero chatter's lines (coop/player/hero_chatter): a loose clip by its own path, kept by name for the session (freed
+// only with the device, so a voice never outlives its clip), loaded through the same WAV reader and 20 s / 8 MB
+// limits as a skin's clips. ChatLoad loads it once and returns its length in ms (-1: not a 16-bit PCM WAV, or too
+// long); ChatPlay starts it on the body of peer slot `slot` (`local` = this player's own, heard unplaced) with the hero
+// voices' fall-off (silent at 30 m), following the body; one chatter line at a time, the running one fading out.
+// It returns false when hero voices are off or the clip, the device or a free voice is not ready. ChatStop fades out
+// hero chatter's own lines (never a story event's). `story`: a story event's line on a body (vegeta_drop's Goku and
+// met heroes), played while the story runs and left alone by ChatStop / StopNonStory; a non-story line returns false
+// while a story event runs. ChatStopStory fades out the story lines (on bodies and placed). Game thread.
+int  ChatLoad(const std::string& name, const std::wstring& path);
+bool ChatPlay(const std::string& name, int slot, bool local, bool story = false);
+void ChatStop();
+void ChatStopStory();
+
+// Story priority (Kam 12-11 "Voice Log Priority ... make sure all sounds stop to let the important ones play"): a story
+// event (perfect_cell, vegeta_drop; a future one the same way) calls SetStory(its key, running?) every tick on every
+// peer. While any is on, StoryActive() is true: the first one on stops every non-story voice at once (StopNonStory),
+// and they stay quiet until the last one ends -- hero chatter's lines (ChatPlay without `story`), Miku's random hum
+// and wake line, her music box and song and a hero's intro (the held ones come back afterwards). Player reactions
+// (hurt, jump, death, teleport), the hero quirks' sounds and the world channels (the events' own) play on. Game thread.
+void SetStory(const char* key, bool on);
+bool StoryActive();
+void StopNonStory();
+// A chatter clip (ChatLoad'ed) spoken by no player: a world event's speaker (vegeta_drop's Vegeta) at x, y, z, with the
+// hero voices' fall-off; ChatMoveAt moves it with him. One such line at a time (the running one fades out); it does not
+// cut a body's chatter line; ChatStopAt / ChatStopStory stop it. False when hero voices are off or the clip, the device or a
+// free voice is not ready. Game thread.
+// `gain` above 1 soft-limits the voice's own peaks under 0.9 full scale; `rangeCm` is its silent distance (0: the
+// voices' 30 m) -- vegeta_drop's waiting yells grow louder and carry further.
+bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain = 1.0f, float rangeCm = 0.0f);
+void ChatMoveAt(float x, float y, float z);
+// Stops only the placed line (ChatPlayAt's), never a body's chatter line: his visit ended under it.
+void ChatStopAt();
+
+// For miku_quirks' test log: the level the own song voice is playing at now (-1 when none plays), and whether the own
+// music box is playing. Game thread.
+float LocalSongGain();
+bool  LocalSleepLoopOn();
 
 bool  Enabled();               // any thread
 float Volume();                // any thread

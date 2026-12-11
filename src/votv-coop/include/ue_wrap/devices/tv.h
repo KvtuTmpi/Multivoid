@@ -33,6 +33,12 @@ bool TakeAnyChannel(void* tv);
 // whether the address opens and writes Loading, Successful or Error on the set's remote.
 bool OpenLink(void* tv, const std::wstring& name, const std::wstring& link);
 
+// The same struct_tv handed to `obj`'s own openLink with the isUrl and pausePlayer given: the music radio
+// (prop_radio_internet_C) takes the same struct, and a file of the custom-content folder opens with isUrl false
+// (UMediaPlayer::OpenFile). The player verbs below read the object's `MediaPlayer` member, so they serve that
+// radio as well.
+bool OpenLinkAs(void* obj, const std::wstring& name, const std::wstring& link, bool isUrl, bool pausePlayer);
+
 // openLink's arguments, read from its frame (`function` is the UFunction, `locals` its locals).
 bool ReadOpenLinkArgs(void* function, const unsigned char* locals, std::wstring* name, std::wstring* link,
                       bool* isUrl);

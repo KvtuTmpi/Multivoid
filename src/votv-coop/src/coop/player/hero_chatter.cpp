@@ -1,0 +1,859 @@
+// coop/player/hero_chatter.cpp -- see coop/player/hero_chatter.h.
+//
+// Reused (template rule): hero_voice's output, mixer, fall-off, WAV reader and limits (its new chatter path, ChatLoad /
+// ChatPlay); perfect_cell's host view of the players (the local body's save_health read, the puppets' streamed health)
+// and its Active/Leaving for the Cell lines; the night from daynightcycle's timeZ hour, the rain from weather_rain's
+// isRaining read, a caught signal from signal_catch_sync's catch counters, a kill from the host's Npc elements going
+// away near a player (element registry snapshot); the subtitle is a transient chat_feed line.
+
+#include "coop/player/hero_chatter.h"
+
+#include "coop/comms/chat_feed.h"
+#include "coop/config/config.h"
+#include "coop/element/element.h"
+#include "coop/element/registry.h"
+#include "coop/interactables/signal_catch_sync.h"
+#include "coop/net/protocol.h"
+#include "coop/net/session.h"
+#include "coop/player/hero_voice.h"
+#include "coop/player/local_body.h"
+#include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
+#include "coop/player/skin_registry.h"
+#include "coop/session/player_handshake.h"
+#include "coop/world/perfect_cell.h"
+#include "coop/world/vegeta_drop.h"
+#include "coop/world/weather_rain.h"
+
+#include "ue_wrap/core/hot_path_guard.h"
+#include "ue_wrap/core/log.h"
+#include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"
+#include "ue_wrap/core/types.h"
+#include "ue_wrap/engine/engine.h"
+#include "ue_wrap/world/daynightcycle.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace coop::hero_chatter {
+namespace {
+
+namespace fs = std::filesystem;
+namespace N  = coop::net;
+namespace HV = coop::hero_voice;
+namespace R  = ue_wrap::reflection;
+namespace CFG = coop::config;
+
+constexpr int     kMaxPeers = coop::players::kMaxPeers;
+constexpr int64_t kCheckMs = 8000;            // the host's look for banter and solos
+constexpr int64_t kSampleMs = 1000;           // the host's read of the players and the world edges
+constexpr float   kNearCm = 1500.0f;          // "together": every speaker within 15 m of the others
+constexpr float   kHearCm = 3000.0f;          // a subtitle is shown within 30 m of the speaker (the voice's range)
+constexpr float   kTrackCm = 2000.0f;         // creatures followed for a kill within 20 m of a player
+constexpr int64_t kCombatMs = 10000;          // damage this recent: in combat
+constexpr int64_t kLineGapMs = 400;           // between one line's end and the next's start
+constexpr float   kLowHp = 0.25f;
+constexpr float   kLowHpRearm = 0.5f;         // a player back above half may be "low" again
+constexpr int     kMaxGoneAtOnce = 3;         // more creatures gone in one read: a world swap, not kills
+// The cooldowns (Kam's design), divided by 10 with VOTVCOOP_CHATTER_TEST=1.
+constexpr int64_t kSceneCdMs = 20 * 60 * 1000;
+constexpr int64_t kHeroCdMs = 90 * 1000;
+constexpr int64_t kBanterGapMs = 60 * 1000;
+constexpr int64_t kSoloMinMs = 5 * 60 * 1000;
+constexpr int64_t kSoloMaxMs = 10 * 60 * 1000;
+constexpr int64_t kSessionGapMs = 5000;       // no Tick this long: the session ended
+
+int64_t NowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+std::minstd_rand g_rng{std::random_device{}()};
+int Rand(int n) { return n > 1 ? static_cast<int>(g_rng() % static_cast<unsigned>(n)) : 0; }
+
+int g_testEnv = -1;
+int64_t Cd(int64_t ms) {
+    if (g_testEnv < 0) {
+        char* v = nullptr;
+        size_t n = 0;
+        g_testEnv = (_dupenv_s(&v, &n, "VOTVCOOP_CHATTER_TEST") == 0 && v && v[0] == '1') ? 1 : 0;
+        std::free(v);
+        if (g_testEnv) UE_LOGI("hero_chatter: VOTVCOOP_CHATTER_TEST=1 -- every cooldown is 10x shorter");
+    }
+    return g_testEnv ? ms / 10 : ms;
+}
+
+bool RowOn() { return CFG::ResolveFlag(coop::config_registry::rows::hero_chatter); }
+
+// ---- the data (chatter.tsv and friends) ----
+// Event: a world event's own script (VEG_*, CELL_SECRET*: vegeta_drop plays it through FindEventLine), never picked here.
+enum class Kind : uint8_t { Banter, Group, Night, Signal, Rain, CellIn, CellOut, LowHp, Kill, Solo, Event };
+struct Line {
+    std::string scene, role, file, text;
+    int order = 0;
+    int durMs = 0;
+};
+struct Scene {
+    std::string id;
+    Kind kind = Kind::Banter;
+    std::vector<std::string> roles;   // everyone in the scene, the lines with no take included
+    std::vector<int> lines;           // into g_lines, by order
+    int64_t lastAt = 0;               // 0: never
+};
+struct Role {
+    std::string name;     // GOKU
+    std::string prefix;   // goku_kakarot (a skin wears the role when its lowercase name starts with this)
+};
+std::vector<Line> g_lines;
+std::vector<Scene> g_scenes;
+std::vector<Role> g_roles;
+fs::path g_dir;
+bool g_loaded = false;
+std::unordered_map<std::string, int64_t> g_lineLastAt;   // a solo's situational line ("GK_SOLO#3"): its own cooldown
+
+std::vector<std::string> SplitTab(const std::string& s) {
+    std::vector<std::string> out;
+    size_t at = 0;
+    for (;;) {
+        const size_t t = s.find('\t', at);
+        out.push_back(s.substr(at, t == std::string::npos ? std::string::npos : t - at));
+        if (t == std::string::npos) break;
+        at = t + 1;
+    }
+    return out;
+}
+
+std::vector<std::vector<std::string>> ReadTsv(const fs::path& p) {
+    std::vector<std::vector<std::string>> rows;
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return rows;
+    std::string line;
+    bool first = true;
+    while (std::getline(f, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (first) {   // the header row (and a UTF-8 byte-order mark)
+            first = false;
+            continue;
+        }
+        if (line.empty()) continue;
+        rows.push_back(SplitTab(line));
+    }
+    return rows;
+}
+
+std::string Upper(std::string s) {
+    for (char& c : s)
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return s;
+}
+std::string Lower(std::string s) {
+    for (char& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return s;
+}
+bool EndsWith(const std::string& s, const char* tail) {
+    const size_t n = std::strlen(tail);
+    return s.size() >= n && s.compare(s.size() - n, n, tail) == 0;
+}
+
+// A clip name from the table: a bare file name of [A-Za-z0-9_.-] ending in .wav, never a path.
+bool SafeFile(const std::string& f) {
+    if (f.empty() || f.size() > 64 || !EndsWith(Lower(f), ".wav") || f.find("..") != std::string::npos) return false;
+    for (char c : f)
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-' ||
+              c == '.'))
+            return false;
+    return true;
+}
+
+// The kind of a scene, from its name in chatter.tsv (the script's scene titles) only: NIGHT_*, SIGNAL_*, RAIN_*,
+// CELL_01 (Cell arrives), CELL_02 (Cell leaves), LOWHP_*, KILL_*, *_SOLO (line 1 idle, 2 night, 3 kill, 4 hurt),
+// GROUP_* (every speaker there); anything else is banter between its roles, in line order.
+Kind KindOf(const std::string& id) {
+    const std::string u = Upper(id);
+    if (u.rfind("VEG_", 0) == 0) return Kind::Event;
+    if (u.rfind("CELL_SECRET", 0) == 0) return Kind::Event;   // vegeta_drop's Cell secret (Kam 12-11)
+    if (u.rfind("NIGHT_", 0) == 0) return Kind::Night;
+    if (u.rfind("SIGNAL_", 0) == 0) return Kind::Signal;
+    if (u.rfind("RAIN_", 0) == 0) return Kind::Rain;
+    if (u == "CELL_01") return Kind::CellIn;
+    if (u == "CELL_02") return Kind::CellOut;
+    if (u.rfind("LOWHP_", 0) == 0) return Kind::LowHp;
+    if (u.rfind("KILL_", 0) == 0) return Kind::Kill;
+    if (EndsWith(u, "_SOLO")) return Kind::Solo;
+    if (u.rfind("GROUP_", 0) == 0) return Kind::Group;
+    return Kind::Banter;
+}
+
+Scene* SceneById(const std::string& id) {
+    for (Scene& s : g_scenes)
+        if (s.id == id) return &s;
+    return nullptr;
+}
+Scene& SceneFor(const std::string& id) {
+    if (Scene* s = SceneById(id)) return *s;
+    Scene s;
+    s.id = id;
+    s.kind = KindOf(id);
+    g_scenes.push_back(std::move(s));
+    return g_scenes.back();
+}
+void AddRole(Scene& s, const std::string& role) {
+    if (!role.empty() && std::find(s.roles.begin(), s.roles.end(), role) == s.roles.end()) s.roles.push_back(role);
+}
+
+// The folder (LogicMods\<dir>\chatter, multivoid first) and its tables, once per session.
+void LoadData() {
+    g_loaded = true;
+    g_lines.clear();
+    g_scenes.clear();
+    g_roles.clear();
+    g_dir.clear();
+    for (const std::wstring& dir : coop::skins::PakDirs()) {
+        const fs::path d = fs::path(dir) / L"chatter";
+        std::error_code ec;
+        if (fs::is_regular_file(d / L"chatter.tsv", ec) && !ec) { g_dir = d; break; }
+    }
+    if (g_dir.empty()) {
+        UE_LOGI("hero_chatter: no chatter\\chatter.tsv in any LogicMods folder -- the heroes stay quiet");
+        return;
+    }
+    for (const auto& r : ReadTsv(g_dir / L"chatter.tsv")) {
+        if (r.size() < 6) continue;
+        Line l;
+        l.scene = r[0];
+        l.order = std::atoi(r[1].c_str());
+        l.role = Upper(r[2]);
+        l.file = r[3];
+        l.durMs = std::atoi(r[4].c_str());
+        l.text = r[5];
+        if (l.scene.empty() || l.scene.size() >= N::kHeroChatSceneMax || l.order < 1 || l.order > 255 ||
+            l.role.empty() || !SafeFile(l.file) || l.durMs <= 0 || l.durMs > 20000) {
+            UE_LOGW("hero_chatter: chatter.tsv row '%s' %s is malformed -- skipped", r[0].c_str(), r[1].c_str());
+            continue;
+        }
+        g_lines.push_back(std::move(l));
+    }
+    for (int i = 0; i < static_cast<int>(g_lines.size()); ++i) {
+        Scene& s = SceneFor(g_lines[i].scene);
+        s.lines.push_back(i);
+        AddRole(s, g_lines[i].role);
+    }
+    // A line with no take still puts its hero in the scene: Goku asking Link to spar needs Link there.
+    for (const auto& r : ReadTsv(g_dir / L"missing.tsv"))
+        if (r.size() >= 3)
+            if (Scene* s = SceneById(r[0])) AddRole(*s, Upper(r[2]));
+    for (Scene& s : g_scenes)
+        std::sort(s.lines.begin(), s.lines.end(), [](int a, int b) { return g_lines[a].order < g_lines[b].order; });
+    for (const auto& r : ReadTsv(g_dir / L"roles.tsv"))
+        if (r.size() >= 2 && !r[0].empty() && !r[1].empty()) g_roles.push_back({Upper(r[0]), Lower(r[1])});
+    if (g_roles.empty())   // the export's own table
+        g_roles = {{"GOKU", "goku_kakarot"}, {"MIKU", "hatsune_miku"}, {"JACK", "bl2_handsomejack"}, {"LINK", "oot_link"}};
+    // One clip now, so hero_voice opens its output before the first line is due (the rest load as they are cued).
+    if (!g_lines.empty()) HV::ChatLoad(g_lines.front().file, (g_dir / fs::path(g_lines.front().file)).wstring());
+    UE_LOGI("hero_chatter: %d line(s) in %d scene(s), %d hero role(s) from %ls", static_cast<int>(g_lines.size()),
+            static_cast<int>(g_scenes.size()), static_cast<int>(g_roles.size()), g_dir.wstring().c_str());
+}
+
+const Line* FindLine(const std::string& scene, int order) {
+    for (const Line& l : g_lines)
+        if (l.order == order && l.scene == scene) return &l;
+    return nullptr;
+}
+
+std::string RoleOfSkin(const std::string& skin) {
+    if (skin.empty() || coop::skins::HeroFamily(skin).empty()) return {};
+    const std::string low = Lower(skin);
+    for (const Role& r : g_roles)
+        if (low.rfind(r.prefix, 0) == 0) return r.name;
+    return {};
+}
+
+std::string HeroName(const std::string& role) {
+    if (role == "GOKU") return "Goku";
+    if (role == "MIKU") return "Miku";
+    if (role == "JACK") return "Handsome Jack";
+    if (role == "LINK") return "Link";
+    std::string n = Lower(role);
+    if (!n.empty() && n[0] >= 'a' && n[0] <= 'z') n[0] = static_cast<char>(n[0] - 'a' + 'A');
+    return n;
+}
+
+// ---- where the bodies are (both roles) ----
+struct Pt { float x = 0, y = 0, z = 0; };
+float Dist(const Pt& a, const Pt& b) {
+    const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+bool PlaceOf(void* actor, Pt& out) {
+    ue_wrap::FVector v{};
+    if (!actor || !ue_wrap::engine::TryGetActorLocation(actor, v)) return false;
+    if (!std::isfinite(v.X) || !std::isfinite(v.Y) || !std::isfinite(v.Z)) return false;
+    out = {v.X, v.Y, v.Z};
+    return true;
+}
+// Peer slot `slot`'s body here: this player's own, or that slot's puppet.
+bool BodyAt(int slot, Pt& out) {
+    auto& reg = coop::players::Registry::Get();
+    if (slot == reg.LocalPeerId()) {
+        void* me = reg.Local();
+        return me && R::IsLive(me) && PlaceOf(me, out);
+    }
+    if (slot < 0 || slot >= kMaxPeers) return false;
+    coop::RemotePlayer* rp = reg.Puppet(static_cast<uint8_t>(slot));
+    void* a = rp ? rp->GetActor() : nullptr;
+    return a && R::IsLive(a) && PlaceOf(a, out);
+}
+
+// The local body's health fraction: perfect_cell's read (save_health / save_maxHealth on the player class).
+bool LocalHealthFrac(void* me, float& frac) {
+    static void* s_cls = nullptr;
+    static int32_t s_h = -1, s_m = -1;
+    void* cls = me ? R::ClassOf(me) : nullptr;
+    if (!cls) return false;
+    if (cls != s_cls) {
+        s_cls = cls;
+        s_h = R::FindPropertyOffset(cls, L"save_health");
+        s_m = R::FindPropertyOffset(cls, L"save_maxHealth");
+    }
+    if (s_h < 0 || s_m < 0) return false;
+    float hp = 0.f, mx = 0.f;
+    std::memcpy(&hp, static_cast<const uint8_t*>(me) + s_h, sizeof(hp));
+    std::memcpy(&mx, static_cast<const uint8_t*>(me) + s_m, sizeof(mx));
+    if (!std::isfinite(hp) || !std::isfinite(mx) || !(mx > 0.f)) return false;
+    frac = hp / mx;
+    return true;
+}
+
+// ---- playing a line (both roles) ----
+void PlayLine(const Line& l, int slot) {
+    auto& reg = coop::players::Registry::Get();
+    const bool local = slot == reg.LocalPeerId();
+    const int ms = HV::ChatLoad(l.file, (g_dir / fs::path(l.file)).wstring());
+    if (ms < 0) {
+        UE_LOGW("hero_chatter: %s line %d has no playable clip (%s) -- skipped here", l.scene.c_str(), l.order,
+                l.file.c_str());
+        return;
+    }
+    const bool played = HV::ChatPlay(l.file, slot, local);
+    // The subtitle: for the speaker and anyone within earshot.
+    bool near = local;
+    if (!near) {
+        Pt me{}, them{};
+        void* meA = reg.Local();
+        near = meA && PlaceOf(meA, me) && BodyAt(slot, them) && Dist(me, them) <= kHearCm;
+    }
+    if (near) coop::chat_feed::Push(HeroName(l.role) + ": " + l.text, coop::chat_feed::Keep::Transient);
+    UE_LOGI("hero_chatter: %s line %d by %s (slot %d)%s%s", l.scene.c_str(), l.order, l.role.c_str(), slot,
+            played ? "" : " -- not heard here (hero voices off, or the output not ready)", near ? "" : ", too far to subtitle");
+}
+
+// ---- the host ----
+struct Player {
+    bool live = false;           // in the world, health above zero
+    bool dead = false;           // health at zero (not merely gone)
+    bool seen = false;
+    std::string role;            // the hero role worn, or empty
+    Pt at{};
+    float frac = 1.f;
+    int64_t lastHurtAt = 0;
+    int64_t lastSpokeAt = 0;
+    int64_t nextSoloAt = 0;      // 0: not armed yet
+    bool lowSaid = false;        // under 25% already spoken for
+};
+Player g_p[kMaxPeers];
+
+struct Step { int line; int slot; };
+struct Conv {
+    bool on = false;
+    int scene = -1;
+    bool banter = false;
+    std::vector<Step> steps;
+    size_t next = 0;
+    int64_t nextAt = 0;
+};
+Conv g_conv;
+
+std::atomic<N::Session*> g_session{nullptr};
+int64_t g_lastTickMs = 0;
+int64_t g_nextCheck = 0, g_nextSample = 0;
+int64_t g_lastBanterEnd = 0;
+int g_prevHour = -1;
+int g_prevRain = -1;
+int g_prevCell = -1, g_prevLeave = -1;
+uint64_t g_prevCatches = UINT64_MAX;
+std::unordered_map<uint32_t, Pt> g_npcNear;   // host Npc elements within kTrackCm of a player at the last read
+
+bool IsHost() {
+    auto* s = g_session.load(std::memory_order_acquire);
+    return s && s->role() == N::Role::Host;
+}
+
+void Send(const Line* l, int slot, const std::string& scene, int order) {
+    auto* s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->running() || !s->connected()) return;
+    N::HeroChatPayload p{};
+    const std::string& id = l ? l->scene : scene;
+    std::memcpy(p.scene, id.c_str(), std::min(id.size(), sizeof(p.scene) - 1));
+    p.order = static_cast<uint8_t>(order);
+    p.speaker = static_cast<uint8_t>(slot);
+    s->SendReliable(N::ReliableKind::HeroChat, &p, sizeof(p));
+}
+
+int SlotOfRole(const std::string& role) {
+    for (int i = 0; i < kMaxPeers; ++i)
+        if (g_p[i].live && g_p[i].role == role) return i;
+    return -1;
+}
+bool Alone(int slot) {
+    for (int i = 0; i < kMaxPeers; ++i)
+        if (i != slot && g_p[i].live && Dist(g_p[i].at, g_p[slot].at) <= kNearCm) return false;
+    return true;
+}
+bool HeroRested(int slot, int64_t now) {
+    return g_p[slot].lastSpokeAt == 0 || now - g_p[slot].lastSpokeAt >= Cd(kHeroCdMs);
+}
+bool SceneRested(const Scene& s, int64_t now) { return s.lastAt == 0 || now - s.lastAt >= Cd(kSceneCdMs); }
+const Scene* SoloOf(const std::string& role) {
+    for (const Scene& s : g_scenes)
+        if (s.kind == Kind::Solo && !s.lines.empty() && g_lines[s.lines.front()].role == role) return &s;
+    return nullptr;
+}
+int SoloLine(const Scene& s, int order) {
+    for (int li : s.lines)
+        if (g_lines[li].order == order) return li;
+    return -1;
+}
+
+void Begin(Scene& s, std::vector<Step> steps, int64_t now, const char* why) {
+    if (steps.empty()) return;
+    s.lastAt = now;
+    g_conv = Conv{};
+    g_conv.on = true;
+    g_conv.scene = static_cast<int>(&s - g_scenes.data());
+    g_conv.banter = s.kind == Kind::Banter || s.kind == Kind::Group;
+    g_conv.steps = std::move(steps);
+    g_conv.nextAt = now;
+    UE_LOGI("hero_chatter: scene %s begins (%s), %d line(s)", s.id.c_str(), why, static_cast<int>(g_conv.steps.size()));
+}
+
+// One line of `s` by a present hero who has rested: line `preferOrder` when its hero is here, else any. -1: none.
+int PickLine(const Scene& s, int64_t now, int preferOrder, const std::vector<int>* allowedSlots = nullptr) {
+    std::vector<int> ok;
+    for (int li : s.lines) {
+        const int slot = SlotOfRole(g_lines[li].role);
+        if (slot < 0 || !HeroRested(slot, now)) continue;
+        if (allowedSlots && std::find(allowedSlots->begin(), allowedSlots->end(), slot) == allowedSlots->end()) continue;
+        if (g_lines[li].order == preferOrder) return li;
+        ok.push_back(li);
+    }
+    return ok.empty() ? -1 : ok[Rand(static_cast<int>(ok.size()))];
+}
+
+// A solo hero's situational line (2 night, 3 kill, 4 hurt): its own 20 min cooldown. True when it began.
+bool TrySolo(int slot, int order, int64_t now, const char* why) {
+    if (slot < 0 || g_conv.on || !HeroRested(slot, now)) return false;
+    const Scene* so = SoloOf(g_p[slot].role);
+    if (!so) return false;
+    const int li = SoloLine(*so, order);
+    if (li < 0) return false;
+    const std::string key = so->id + "#" + std::to_string(order);
+    if (order != 1) {
+        auto it = g_lineLastAt.find(key);
+        if (it != g_lineLastAt.end() && now - it->second < Cd(kSceneCdMs)) return false;
+        g_lineLastAt[key] = now;
+    }
+    Scene& s = g_scenes[static_cast<size_t>(so - g_scenes.data())];
+    const int64_t keepLast = s.lastAt;   // a solo scene's own cooldown is the line's, not the scene's
+    Begin(s, {{li, slot}}, now, why);
+    s.lastAt = keepLast;
+    return true;
+}
+
+// The rested scenes of `kind`, in a random order (each is tried in turn, not one random pick).
+std::vector<Scene*> RestedOf(Kind kind, int64_t now) {
+    std::vector<Scene*> cands;
+    for (Scene& s : g_scenes)
+        if (s.kind == kind && !s.lines.empty() && SceneRested(s, now)) cands.push_back(&s);
+    std::shuffle(cands.begin(), cands.end(), g_rng);
+    return cands;
+}
+
+// A one-line situation scene (LowHp, Kill): one line by a hero who is here. True when it began.
+bool TrySituation(Kind kind, int64_t now, const char* why, const std::vector<int>* allowedSlots = nullptr) {
+    if (g_conv.on) {
+        UE_LOGI("hero_chatter: %s while a conversation runs -- nothing said", why);
+        return false;
+    }
+    for (Scene* s : RestedOf(kind, now)) {
+        const int li = PickLine(*s, now, 1, allowedSlots);
+        if (li < 0) continue;
+        Begin(*s, {{li, SlotOfRole(g_lines[li].role)}}, now, why);
+        return true;
+    }
+    return false;
+}
+
+// A paired situation scene (Night, Signal, Rain, CellIn, CellOut), built like banter: every line, in order, whose
+// hero is here, rested and within kNearCm of the scene's first such speaker; an absent hero's lines are skipped.
+// `minSpeakers`: the distinct heroes it needs (Night: 2, else its solo line speaks). True when it began.
+bool TryPaired(Kind kind, int64_t now, const char* why, int minSpeakers = 1) {
+    if (g_conv.on) {
+        UE_LOGI("hero_chatter: %s while a conversation runs -- nothing said", why);
+        return false;
+    }
+    for (Scene* s : RestedOf(kind, now)) {
+        std::vector<Step> steps;
+        std::vector<int> speakers;
+        int anchor = -1;
+        for (int li : s->lines) {
+            const int slot = SlotOfRole(g_lines[li].role);
+            if (slot < 0 || !HeroRested(slot, now)) continue;
+            if (anchor < 0) anchor = slot;
+            else if (Dist(g_p[slot].at, g_p[anchor].at) > kNearCm) continue;
+            steps.push_back({li, slot});
+            if (std::find(speakers.begin(), speakers.end(), slot) == speakers.end()) speakers.push_back(slot);
+        }
+        if (steps.empty() || static_cast<int>(speakers.size()) < minSpeakers) continue;
+        Begin(*s, std::move(steps), now, why);
+        return true;
+    }
+    return false;
+}
+
+void HostSample(int64_t now) {
+    auto& reg = coop::players::Registry::Get();
+    const int localSlot = reg.LocalPeerId();
+    for (int i = 0; i < kMaxPeers; ++i) {
+        Player& p = g_p[i];
+        bool live = false;
+        bool dead = false;
+        float frac = 1.f;
+        Pt at{};
+        std::string skin;
+        if (i == localSlot) {
+            void* me = reg.Local();
+            if (me && R::IsLive(me) && PlaceOf(me, at)) {
+                if (!LocalHealthFrac(me, frac)) frac = 1.f;
+                live = frac > 0.f;
+                dead = !live;
+                skin = coop::local_body::LocalSkinName();
+            }
+        } else {
+            const coop::players::PuppetLife life = reg.LifeOf(static_cast<uint8_t>(i));
+            dead = life == coop::players::PuppetLife::Dead;
+            coop::RemotePlayer* rp = life == coop::players::PuppetLife::Alive ? reg.Puppet(static_cast<uint8_t>(i)) : nullptr;
+            void* a = rp ? rp->GetActor() : nullptr;
+            if (a && R::IsLive(a) && PlaceOf(a, at)) {
+                frac = rp->GetHealth();
+                live = frac > 0.f;
+                dead = !live;
+                skin = coop::player_handshake::SkinForSlot(i);
+            }
+        }
+        if (!live) {
+            const int64_t spoke = p.lastSpokeAt;
+            p = Player{};
+            p.lastSpokeAt = spoke;
+            p.dead = dead;
+            continue;
+        }
+        if (p.seen && frac < p.frac - 0.005f) p.lastHurtAt = now;
+        const std::string role = RoleOfSkin(skin);
+        if (role != p.role) p.nextSoloAt = 0;
+        p.role = role;
+        p.at = at;
+        p.live = true;
+        p.seen = true;
+        // A hero who just fell under a quarter: a nearby hero speaks to them, or alone, their own hurt line.
+        const bool low = frac < kLowHp;
+        if (!low && frac >= kLowHpRearm) p.lowSaid = false;
+        const bool wasHigh = p.frac >= kLowHp;
+        p.frac = frac;
+        if (low && !p.lowSaid && wasHigh) {
+            p.lowSaid = true;
+            std::vector<int> near;
+            for (int j = 0; j < kMaxPeers; ++j)
+                if (j != i && g_p[j].live && !g_p[j].role.empty() && Dist(g_p[j].at, at) <= kNearCm) near.push_back(j);
+            if (!near.empty()) TrySituation(Kind::LowHp, now, "a player under 25% with a hero near", &near);
+            else if (!p.role.empty() && Alone(i)) TrySolo(i, 4, now, "hurt alone");
+        }
+    }
+}
+
+// Night: the hour, read once a second, going from the day (06:00-19:59) to 20:00-23:59. A jump that lands there
+// (a short sleep from the evening) still counts; one that lands past midnight (a sleep through the night) says nothing.
+void HostNight(int64_t now) {
+    int32_t h = 0, m = 0, d = 0;
+    if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, d)) return;
+    const int prev = g_prevHour;
+    g_prevHour = h;
+    if (prev < 0 || !(prev >= 6 && prev < 20) || !(h >= 20)) return;
+    if (TryPaired(Kind::Night, now, "nightfall", 2)) return;
+    // No night scene has two heroes here: a hero says their own solo night line (one alone first).
+    for (int pass = 0; pass < 2; ++pass)
+        for (int i = 0; i < kMaxPeers; ++i)
+            if (g_p[i].live && !g_p[i].role.empty() && (pass == 1 || Alone(i)) && TrySolo(i, 2, now, "nightfall solo"))
+                return;
+}
+
+void HostRain(int64_t now) {
+    bool found = false;
+    const bool rain = coop::weather_rain::ReadLocalIsRaining(&found);
+    if (!found) return;
+    const int prev = g_prevRain;
+    g_prevRain = rain ? 1 : 0;
+    if (prev == 0 && rain) TryPaired(Kind::Rain, now, "rain");
+}
+
+void HostSignal(int64_t now) {
+    const uint64_t n = coop::signal_catch_sync::LocalCatchesRelayed() + coop::signal_catch_sync::AttributedCatchesRelayed();
+    const uint64_t prev = g_prevCatches;
+    g_prevCatches = n;
+    if (prev != UINT64_MAX && n > prev) TryPaired(Kind::Signal, now, "a signal caught");
+}
+
+void HostCell(int64_t now) {
+    const int on = coop::perfect_cell::Active() ? 1 : 0;
+    const int leave = coop::perfect_cell::Leaving() ? 1 : 0;
+    if (g_prevCell == 0 && on) TryPaired(Kind::CellIn, now, "Perfect Cell arrived");
+    if (g_prevLeave == 0 && leave) TryPaired(Kind::CellOut, now, "Perfect Cell leaves");
+    g_prevCell = on;
+    g_prevLeave = leave;
+}
+
+// A kill witnessed: a host creature (an Npc element) that stood within 20 m of a player is gone, and where it was
+// is within 15 m of one. A creature that walks out of range is dropped from the watch, not counted.
+void HostKills(int64_t now) {
+    std::vector<coop::element::Registry::ActorIdPair> pairs;
+    coop::element::Registry::Get().SnapshotActorsByType(coop::element::ElementType::Npc, pairs);
+    std::unordered_set<uint32_t> liveIds;
+    std::unordered_map<uint32_t, Pt> near;
+    for (const auto& pr : pairs) {
+        if (pr.mirror || !pr.actor || !R::IsLiveByIndex(pr.actor, pr.internalIdx)) continue;
+        const uint32_t id = static_cast<uint32_t>(pr.id);
+        liveIds.insert(id);
+        Pt at{};
+        if (!PlaceOf(pr.actor, at)) continue;
+        for (int i = 0; i < kMaxPeers; ++i)
+            if (g_p[i].live && Dist(g_p[i].at, at) <= kTrackCm) { near[id] = at; break; }
+    }
+    std::vector<Pt> gone;
+    for (const auto& [id, at] : g_npcNear)
+        if (!liveIds.count(id)) gone.push_back(at);
+    g_npcNear = std::move(near);
+    if (gone.empty() || static_cast<int>(gone.size()) > kMaxGoneAtOnce) return;
+    for (const Pt& k : gone) {
+        std::vector<int> heroes;
+        int players = 0;
+        for (int i = 0; i < kMaxPeers; ++i) {
+            if (!g_p[i].live || Dist(g_p[i].at, k) > kNearCm) continue;
+            ++players;
+            if (!g_p[i].role.empty()) heroes.push_back(i);
+        }
+        if (heroes.empty()) continue;
+        if (players >= 2) {
+            if (TrySituation(Kind::Kill, now, "a kill witnessed", &heroes)) return;
+        } else if (TrySolo(heroes.front(), 3, now, "a kill alone")) {
+            return;
+        }
+    }
+}
+
+void HostBanter(int64_t now) {
+    if (g_conv.on || (g_lastBanterEnd != 0 && now - g_lastBanterEnd < Cd(kBanterGapMs))) return;
+    std::vector<std::pair<Scene*, std::vector<int>>> ok;
+    for (Scene& s : g_scenes) {
+        if ((s.kind != Kind::Banter && s.kind != Kind::Group) || s.lines.empty() || s.roles.size() < 2 || !SceneRested(s, now)) continue;
+        std::vector<int> slots;
+        bool fits = true;
+        for (const std::string& r : s.roles) {
+            const int slot = SlotOfRole(r);
+            if (slot < 0 || !HeroRested(slot, now) || (g_p[slot].lastHurtAt != 0 && now - g_p[slot].lastHurtAt < kCombatMs)) {
+                fits = false;
+                break;
+            }
+            slots.push_back(slot);
+        }
+        for (size_t a = 0; fits && a < slots.size(); ++a)
+            for (size_t b = a + 1; fits && b < slots.size(); ++b)
+                if (Dist(g_p[slots[a]].at, g_p[slots[b]].at) > kNearCm) fits = false;
+        if (fits) ok.emplace_back(&s, slots);
+    }
+    if (ok.empty()) return;
+    Scene& s = *ok[Rand(static_cast<int>(ok.size()))].first;
+    std::vector<Step> steps;
+    for (int li : s.lines) steps.push_back({li, SlotOfRole(g_lines[li].role)});
+    Begin(s, std::move(steps), now, "heroes together");
+}
+
+void HostSolos(int64_t now) {
+    for (int i = 0; i < kMaxPeers; ++i) {
+        Player& p = g_p[i];
+        if (!p.live || p.role.empty() || !SoloOf(p.role)) continue;
+        if (p.nextSoloAt == 0) {
+            p.nextSoloAt = now + Cd(kSoloMinMs) + Rand(static_cast<int>(Cd(kSoloMaxMs - kSoloMinMs)) + 1);
+            continue;
+        }
+        if (now < p.nextSoloAt || g_conv.on || !Alone(i)) continue;   // not alone: it waits until they are
+        if (TrySolo(i, 1, now, "alone a while")) {
+            p.nextSoloAt = now + Cd(kSoloMinMs) + Rand(static_cast<int>(Cd(kSoloMaxMs - kSoloMinMs)) + 1);
+            return;
+        }
+    }
+}
+
+void EndConv(int64_t now, const char* why) {
+    if (!g_conv.on) return;
+    if (g_conv.banter) g_lastBanterEnd = now;
+    UE_LOGI("hero_chatter: scene %s ends (%s)",
+            g_conv.scene >= 0 && g_conv.scene < static_cast<int>(g_scenes.size()) ? g_scenes[g_conv.scene].id.c_str() : "?",
+            why);
+    g_conv = Conv{};
+}
+
+void HostRunConv(int64_t now) {
+    if (!g_conv.on) return;
+    // A speaker of this conversation died (or left the world): it ends here, and every peer's line stops.
+    for (const Step& st : g_conv.steps) {
+        if (st.slot >= 0 && st.slot < kMaxPeers && g_p[st.slot].dead) {
+            HV::ChatStop();
+            Send(nullptr, 0, g_scenes[g_conv.scene].id, 0);
+            EndConv(now, "a speaker died");
+            return;
+        }
+    }
+    while (g_conv.on && now >= g_conv.nextAt) {
+        if (g_conv.next >= g_conv.steps.size()) {
+            EndConv(now, "played out");
+            return;
+        }
+        const Step st = g_conv.steps[g_conv.next++];
+        const Line& l = g_lines[st.line];
+        // The speaker left, or took another skin: the line is skipped.
+        if (st.slot < 0 || st.slot >= kMaxPeers || !g_p[st.slot].live || g_p[st.slot].role != l.role) {
+            UE_LOGI("hero_chatter: %s line %d skipped -- %s is not here", l.scene.c_str(), l.order, l.role.c_str());
+            continue;
+        }
+        std::error_code ec;
+        if (!fs::is_regular_file(g_dir / fs::path(l.file), ec) || ec) {
+            UE_LOGI("hero_chatter: %s line %d skipped -- no clip %s", l.scene.c_str(), l.order, l.file.c_str());
+            continue;
+        }
+        g_p[st.slot].lastSpokeAt = now;
+        Send(&l, st.slot, l.scene, l.order);
+        if (RowOn()) PlayLine(l, st.slot);
+        g_conv.nextAt = now + l.durMs + kLineGapMs;
+    }
+}
+
+void ResetAll() {
+    for (Player& p : g_p) p = Player{};
+    g_conv = Conv{};
+    g_nextCheck = g_nextSample = 0;
+    g_lastBanterEnd = 0;
+    g_prevHour = -1;
+    g_prevRain = -1;
+    g_prevCell = g_prevLeave = -1;
+    g_prevCatches = UINT64_MAX;
+    g_npcNear.clear();
+    g_lineLastAt.clear();
+    for (Scene& s : g_scenes) s.lastAt = 0;
+    g_loaded = false;
+}
+
+}  // namespace
+
+void SetSession(coop::net::Session* s) { g_session.store(s, std::memory_order_release); }
+
+bool FindEventLine(const std::string& scene, int order, EventLine& out) {
+    UE_ASSERT_GAME_THREAD("hero_chatter::FindEventLine");
+    if (!g_loaded) LoadData();
+    const Line* l = FindLine(scene, order);
+    if (!l) return false;
+    out.role = l->role;
+    out.file = l->file;
+    out.text = l->text;
+    out.path = (g_dir / fs::path(l->file)).wstring();
+    out.durMs = l->durMs;
+    std::error_code ec;
+    out.hasClip = fs::is_regular_file(g_dir / fs::path(l->file), ec) && !ec;
+    return true;
+}
+
+void Tick() {
+    UE_ASSERT_GAME_THREAD("hero_chatter::Tick");
+    const int64_t now = NowMs();
+    if (g_lastTickMs != 0 && now - g_lastTickMs > kSessionGapMs) ResetAll();
+    g_lastTickMs = now;
+    if (!g_loaded) LoadData();
+    if (!IsHost() || g_lines.empty()) return;
+    if (!coop::players::Registry::Get().Local()) return;   // no world in yet
+    if (now >= g_nextSample) {
+        g_nextSample = now + kSampleMs;
+        const bool on = RowOn();
+        HostSample(now);   // the players are read with the row off too, so turning it on starts from the truth
+        if (HV::StoryActive()) {
+            // A story event (Vegeta's visit, Perfect Cell's) owns the voices (hero_voice's story priority): a running
+            // scene stops on every peer (ChatStop never cuts the event's own lines) and no new one starts until it ends.
+            if (g_conv.on) {
+                HV::ChatStop();
+                Send(nullptr, 0, g_scenes[g_conv.scene].id, 0);
+                EndConv(now, "a story event");
+            }
+        } else if (on) {
+            HostNight(now);
+            HostRain(now);
+            HostSignal(now);
+            HostCell(now);
+            HostKills(now);
+        } else if (g_conv.on) {
+            EndConv(now, "hero_chatter turned off");
+        }
+        if (g_lastBanterEnd == 0) g_lastBanterEnd = now;   // the first banter waits one gap after the world comes in
+    }
+    if (now >= g_nextCheck) {
+        g_nextCheck = now + kCheckMs;
+        if (RowOn() && !HV::StoryActive()) {
+            HostBanter(now);
+            HostSolos(now);
+        }
+    }
+    HostRunConv(now);
+}
+
+void OnCue(const coop::net::HeroChatPayload& p) {
+    UE_ASSERT_GAME_THREAD("hero_chatter::OnCue");
+    if (IsHost()) return;   // the host plays its own lines as it sends them
+    if (p.order == 0) {
+        HV::ChatStop();
+        return;
+    }
+    if (!RowOn()) return;
+    if (!g_loaded) LoadData();
+    char id[N::kHeroChatSceneMax + 1] = {};
+    std::memcpy(id, p.scene, N::kHeroChatSceneMax);
+    const Line* l = FindLine(id, p.order);
+    if (!l) {
+        UE_LOGW("hero_chatter: the host's line %s %u is not in this chatter.tsv -- skipped", id,
+                static_cast<unsigned>(p.order));
+        return;
+    }
+    if (p.speaker >= kMaxPeers) return;
+    PlayLine(*l, p.speaker);
+}
+
+}  // namespace coop::hero_chatter

@@ -5,6 +5,7 @@
 #include "coop/config/config.h"
 #include "coop/net/net_clock.h"
 #include "coop/net/session.h"
+#include "coop/player/hero_passives.h"
 #include "coop/player/roster_ledger.h"
 
 #include "ue_wrap/actors/vitals.h"
@@ -53,7 +54,8 @@ void Tick(coop::net::Session* session) {
                     coop::config::ResolveFlag(::coop::config_registry::rows::net_hunger_shared);
     const int players = on ? coop::roster_ledger::OccupiedCount() : 1;
     const float rate = RateFor(players);
-    if (!Put(kBase * rate)) return;
+    // The hero's hunger debuff (hero_passives: Goku 2x) rides on the same value, so one writer owns it.
+    if (!Put(kBase * rate * coop::hero_passives::FoodFactor())) return;
     if (players != g_saidPlayers) {
         g_saidPlayers = players;
         if (on)

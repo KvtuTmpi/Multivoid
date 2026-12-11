@@ -46,6 +46,12 @@ UE_FACT_FN(kRowUnscrewPanel, "atv_part_intent", L"ATV_C", L"unscrewPanel", Decla
 UE_FACT_FN(kRowPutTire, "atv_part_intent", L"ATV_C", L"putTire", Declared);
 UE_FACT_FN(kRowPlayerUsedOn, "atv_part_intent", L"ATV_C", L"playerUsedOn", Declared);
 UE_FACT_FN(kRowActionOptionIndex, "atv_part_intent", L"ATV_C", L"actionOptionIndex", Declared);
+// The bodies that put fuel or health into the ATV: a held gas can's pour and a held toolbox's fix. Their changes are
+// accumulators the host streams while it syncs, so on a client they run (the player sees and hears them) and the
+// change is asked of the host. (ATV_C.wallFixer_fix is the base stub returning false; the welder and the duct tape
+// never reach ATV_C.)
+UE_FACT_FN(kRowGascanFuel, "atv_part_intent", L"ATV_C", L"gascanFuel", Declared);
+UE_FACT_FN(kRowToolboxFix, "atv_part_intent", L"ATV_C", L"toolboxFix", Declared);
 constexpr int kTagPart = 0x41545650;  // 'ATVP'
 
 constexpr int      kWheels = 4;
@@ -58,6 +64,9 @@ constexpr coop::net::IntentBudget kBudget{6.0f, 2.0f};
 
 constexpr const wchar_t* kWheelClass   = L"prop_atvWheel_C";
 constexpr const wchar_t* kBatteryClass = L"prop_atvcarbattery_C";
+constexpr const wchar_t* kCanClass     = L"prop_gascan_C";
+constexpr const wchar_t* kToolboxClass = L"prop_toolbox_C";
+constexpr coop::net::IntentBudget kAddBudget{6.0f, 4.0f};   // refuel and repair asks, apart from the part work
 
 std::atomic<coop::net::Session*> g_session{nullptr};
 bool g_watchAsked = false;
@@ -66,6 +75,7 @@ Stats g_stats{};
 // HOST, per sender: its budget, and the hand state (hand_item::StatesApplied + 1) its last judged fit,
 // stow or insert stood on. One hand state gives one part.
 coop::net::IntentBucket g_buckets[coop::net::kMaxPeers];
+coop::net::IntentBucket g_addBuckets[coop::net::kMaxPeers];
 uint32_t g_partTakenAt[coop::net::kMaxPeers] = {};
 
 // CLIENT: the last unbolt or spare take asked, so a body the game re-runs every tick asks once.
@@ -85,6 +95,8 @@ const char* OpName(uint8_t o) {
     case op::kStowSpare:     return "stow the spare";
     case op::kInsertBattery: return "put a battery in";
     case op::kTakeSpare:     return "take the spare";
+    case op::kAddFuel:       return "add fuel";
+    case op::kAddHealth:     return "repair";
     default:                 return "?";
     }
 }
@@ -240,6 +252,115 @@ sg::Verdict OnActionPre(const sg::Call& c) {
     return sg::Verdict::Cancel;
 }
 
+// ---- CLIENT: refuel and repair -- the copy's body runs; the change is asked of the host -------------
+//
+// gascanFuel(gascan, Player) with this client's player: the fuel it gained is asked as kAddFuel. A can that only
+// falls into the fuel box (its BeginOverlap runs fuelUp with no player) is left to the host's own copy of that can.
+// toolboxFix(toolbox) on a client's copy comes from this player's own held toolbox (a held item is no world prop): a
+// fix that took (health raised; the body sets it to 100) is asked as kAddHealth, which the host runs as the same fix.
+// While this client syncs the ATV its own stream carries both. While another client syncs it the ask waits (the
+// syncer's stream would overwrite the host's copy) and is sent once the host syncs again, or dropped after kGainHoldMs.
+
+constexpr uint64_t kGainFlushMs = 600;     // at most one ask of each kind per 0.6 s: under the host's add budget
+constexpr uint64_t kGainHoldMs = 60000;
+struct Gain {
+    std::wstring key;
+    float fuel = 0.0f;
+    bool fix = false;
+    uint64_t firstMs = 0;
+};
+Gain g_gain;                       // the one ATV a player can be pouring into or fixing at a time
+float g_fuelBefore = 0.0f, g_healthBefore = 0.0f;
+void* g_pourObj = nullptr;
+void* g_fixObj = nullptr;
+unsigned long long g_gainCarried = 0, g_gainDropped = 0;
+
+// Whose stream writes the ATV now: 0 the host, the local slot this client, else another client.
+uint8_t SyncerOf(const std::wstring& key) {
+    const auto* e = coop::atv_sync::FindEntry(key);
+    return e ? e->syncerSlot : 0;
+}
+
+void FlushGain(bool force) {
+    if (g_gain.key.empty()) return;
+    auto* s = ClientSession();
+    if (!s) { g_gain = Gain{}; return; }
+    const uint64_t now = coop::atv_sync::NowMs();
+    if (!force && now - g_gain.firstMs < kGainFlushMs) return;
+    const uint8_t syncer = SyncerOf(g_gain.key);
+    if (syncer != 0) {
+        if (now - g_gain.firstMs < kGainHoldMs && !force) return;   // another client syncs it: wait for the host
+        ++g_gainDropped;
+        UE_LOGW("atv_part: CLIENT's refuel %.1f / repair %d on '%ls' dropped -- slot %u kept syncing the ATV for %llus "
+                "(x%llu)", g_gain.fuel, g_gain.fix ? 1 : 0, g_gain.key.c_str(), static_cast<unsigned>(syncer),
+                static_cast<unsigned long long>(kGainHoldMs / 1000), g_gainDropped);
+        g_gain = Gain{};
+        return;
+    }
+    if (g_gain.fuel > 0.0f) Ask(*s, g_gain.key, op::kAddFuel, 0, nullptr, g_gain.fuel);
+    if (g_gain.fix) Ask(*s, g_gain.key, op::kAddHealth, 0, nullptr, 100.0f);
+    // Whatever the host answers, its next block must re-express health on this copy: the local fix advanced the
+    // actor but not the expressed baseline, so a refused fix's revert would otherwise run no updHealth.
+    if (auto* e = coop::atv_sync::FindEntryMutable(g_gain.key)) e->condExpressed.health = -1000.0f;
+    g_gain = Gain{};
+}
+
+void NoteGain(const std::wstring& key, float fuel, bool fix) {
+    const uint8_t syncer = SyncerOf(key);
+    if (syncer != 0 && syncer == coop::players::Registry::Get().LocalPeerId()) {
+        if (++g_gainCarried == 1 || g_gainCarried % 50 == 0)
+            UE_LOGI("atv_part: CLIENT refuel %.1f / repair %d on '%ls' -- this client syncs it, its own stream carries "
+                    "it (x%llu)", fuel, fix ? 1 : 0, key.c_str(), g_gainCarried);
+        return;
+    }
+    if (!g_gain.key.empty() && g_gain.key != key) FlushGain(true);
+    if (g_gain.key.empty()) { g_gain.key = key; g_gain.firstMs = coop::atv_sync::NowMs(); }
+    g_gain.fuel += fuel;
+    g_gain.fix = g_gain.fix || fix;
+}
+
+sg::Verdict OnGascanFuelPre(const sg::Call& c) {
+    g_pourObj = nullptr;
+    std::wstring key;
+    AC::Snapshot snap;
+    void* player = nullptr;
+    if (!ClientSession() || !Askable(c, key) || !Param(c, L"player", player) ||
+        player != coop::players::Registry::Get().Local() || !AC::Read(c.object, snap))
+        return sg::Verdict::Run;
+    g_pourObj = c.object;
+    g_fuelBefore = snap.fuel;
+    return sg::Verdict::Run;
+}
+
+void OnGascanFuelPost(const sg::Call& c) {
+    if (!g_pourObj || g_pourObj != c.object) return;
+    g_pourObj = nullptr;
+    std::wstring key;
+    AC::Snapshot snap;
+    if (!ClientSession() || !Askable(c, key) || !AC::Read(c.object, snap)) return;
+    const float df = snap.fuel - g_fuelBefore;
+    if (df > 0.0f) NoteGain(key, df, false);
+}
+
+sg::Verdict OnToolboxFixPre(const sg::Call& c) {
+    g_fixObj = nullptr;
+    std::wstring key;
+    AC::Snapshot snap;
+    if (!ClientSession() || !Askable(c, key) || !AC::Read(c.object, snap)) return sg::Verdict::Run;
+    g_fixObj = c.object;
+    g_healthBefore = snap.health;
+    return sg::Verdict::Run;
+}
+
+void OnToolboxFixPost(const sg::Call& c) {
+    if (!g_fixObj || g_fixObj != c.object) return;
+    g_fixObj = nullptr;
+    std::wstring key;
+    AC::Snapshot snap;
+    if (!ClientSession() || !Askable(c, key) || !AC::Read(c.object, snap)) return;
+    if (snap.health > g_healthBefore) NoteGain(key, 0.0f, true);
+}
+
 // ---- HOST: the judge and the change --------------------------------------------------------------
 
 bool HoldsUnscrewTool(uint8_t slot) {
@@ -271,6 +392,16 @@ bool Refund(uint8_t slot, const coop::net::AtvPartIntentPayload& p) {
     return part != nullptr;
 }
 
+// One of ATV_C's bitfield bools by name (empty, brokenn). False when it does not resolve.
+bool WriteAtvBool(void* atv, const wchar_t* name, bool v) {
+    int32_t off = -1;
+    uint8_t mask = 0;
+    if (!atv || !R::FindBoolProperty(R::ClassOf(atv), name, off, mask) || off < 0 || !mask) return false;
+    uint8_t* byte = static_cast<uint8_t*>(atv) + off;
+    if (v) *byte |= mask; else *byte &= static_cast<uint8_t>(~mask);
+    return true;
+}
+
 // What the ATV's own state and the sender's hand say against the op; null when they allow it.
 const char* Judge(const coop::net::AtvPartIntentPayload& p, const AC::Snapshot& snap, uint8_t slot) {
     const uint8_t bit = static_cast<uint8_t>(1u << p.index);
@@ -290,6 +421,14 @@ const char* Judge(const coop::net::AtvPartIntentPayload& p, const AC::Snapshot& 
         return snap.battery >= 0.0f ? "a battery is fitted" : nullptr;
     case op::kTakeSpare:
         return snap.hasSpare ? nullptr : "the spare box is empty";
+    case op::kAddFuel:
+        if (!(p.durability > 0.0f) || p.durability > 100.0f) return "malformed amount";
+        if (snap.fuel >= 100.0f) return "the tank is full";
+        return coop::hand_item::LastHeldClassIs(slot, kCanClass) ? nullptr : "the sender's hand did not hold a gas can last";
+    case op::kAddHealth:
+        if (snap.health >= 100.0f) return "the ATV is not damaged";
+        return coop::hand_item::LastHeldClassIs(slot, kToolboxClass) ? nullptr
+                                                                       : "the sender's hand did not hold a toolbox last";
     default:
         return "malformed";
     }
@@ -330,6 +469,15 @@ bool Run(void* atv, const coop::net::AtvPartIntentPayload& p, AC::Snapshot snap,
         if (!AP::SpawnWheel(at, AP::Wheel{snap.spareDur, snap.spareDirt, snap.spareFixes})) return false;
         return AC::WritePresence(atv, snap.mask, false) && AC::CallVerb(atv, AC::Verb::UpdSpareTire);
     }
+    case op::kAddFuel:
+        // fuelUp's own writes: the fuel, and the run-out latch cleared once there is any.
+        snap.fuel = Clamp(snap.fuel + p.durability, 0.0f, 100.0f);
+        return AC::WriteAccumulators(atv, snap) && (snap.fuel <= 0.0f || WriteAtvBool(atv, L"empty", false));
+    case op::kAddHealth:
+        // toolboxFix's own writes (its 2D sound stays with the fixer): health 100, the broken latch off, updHealth.
+        snap.health = 100.0f;
+        return AC::WriteAccumulators(atv, snap) && WriteAtvBool(atv, L"brokenn", false) &&
+               AC::CallVerb(atv, AC::Verb::UpdHealth);
     default:
         return false;
     }
@@ -344,11 +492,15 @@ void Install(coop::net::Session* session) {
     const bool ok = sg::WatchName(kRowUnscrewPanel, kTagPart, &OnUnscrewPre, nullptr) &&
                     sg::WatchName(kRowPutTire, kTagPart, &OnPutTirePre, nullptr) &&
                     sg::WatchName(kRowPlayerUsedOn, kTagPart, &OnPlayerUsedOnPre, nullptr) &&
-                    sg::WatchName(kRowActionOptionIndex, kTagPart, &OnActionPre, nullptr);
+                    sg::WatchName(kRowActionOptionIndex, kTagPart, &OnActionPre, nullptr) &&
+                    sg::WatchName(kRowGascanFuel, kTagPart, &OnGascanFuelPre, &OnGascanFuelPost) &&
+                    sg::WatchName(kRowToolboxFix, kTagPart, &OnToolboxFixPre, &OnToolboxFixPost);
     if (!ok)
         UE_LOGE("atv_part: the script gate refused a watch on ATV_C -- for the rest of this process a client's "
                 "wheel, spare or battery work changes only its own copy");
 }
+
+void Tick() { FlushGain(false); }
 
 void OnIntent(coop::net::Session& session, const coop::net::AtvPartIntentPayload& payload, uint8_t senderSlot) {
     UE_ASSERT_GAME_THREAD("atv_part_intent::OnIntent");
@@ -380,7 +532,10 @@ void OnIntent(coop::net::Session& session, const coop::net::AtvPartIntentPayload
                 partOwed = true;
             }
         }
-        if (!why && !g_buckets[senderSlot].Take(kBudget, coop::atv_sync::NowMs())) why = "paced";
+        const bool addOp = payload.op == op::kAddFuel || payload.op == op::kAddHealth;
+        if (!why && !(addOp ? g_addBuckets[senderSlot].Take(kAddBudget, coop::atv_sync::NowMs())
+                            : g_buckets[senderSlot].Take(kBudget, coop::atv_sync::NowMs())))
+            why = "paced";
     }
     if (!why) {
         if (!coop::atv_sync::ReadTable(key, view) || !view.actor) {
@@ -413,9 +568,10 @@ void OnIntent(coop::net::Session& session, const coop::net::AtvPartIntentPayload
     // The host's copy changed under the row's expressed baseline: the next block applied to it seeds
     // the baseline from the actor again.
     if (auto* e = coop::atv_sync::FindEntryMutable(key)) e->condExpressedSeeded = false;
-    UE_LOGI("atv_part: host ran slot %u's ask to %s on '%ls' index=%u (was mask=%02X spare=%d battery=%.1f)",
-            static_cast<unsigned>(senderSlot), OpName(payload.op), key.c_str(), payload.index, snap.mask,
-            snap.hasSpare ? 1 : 0, snap.battery);
+    UE_LOGI("atv_part: host ran slot %u's ask to %s on '%ls' index=%u amount=%.1f (was mask=%02X spare=%d battery=%.1f "
+            "fuel=%.1f health=%.1f)",
+            static_cast<unsigned>(senderSlot), OpName(payload.op), key.c_str(), payload.index, payload.durability,
+            snap.mask, snap.hasSpare ? 1 : 0, snap.battery, snap.fuel, snap.health);
 }
 
 Stats GetStats() { return g_stats; }
@@ -428,6 +584,9 @@ void OnDisconnect() {
     g_stats = Stats{};
     g_lastAsk = LastAsk{};
     for (auto& b : g_buckets) b.Reset();
+    for (auto& b : g_addBuckets) b.Reset();
+    g_gain = Gain{};
+    g_pourObj = g_fixObj = nullptr;
     for (auto& t : g_partTakenAt) t = 0;
 }
 

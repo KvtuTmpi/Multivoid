@@ -36,6 +36,12 @@ constexpr const wchar_t* kKey = L"walkie";
 constexpr int32_t kPrice = 90;   // Kam: about a flashlight; the Electronics tab runs $20 to $1200
 // The cooked walkie mesh, once the pack carries it; until then the music radio's own mesh stands in.
 constexpr const wchar_t* kMeshPath = L"/Game/Mods/VOTVCoop/walkie/walkie.walkie";
+// Its icon (256x256, the game's own icon look: alpha 0 on the item, as the renderer's captures are), in the same pack.
+constexpr const wchar_t* kIconPath = L"/Game/Mods/VOTVCoop/walkie/icon_walkie.icon_walkie";
+constexpr const wchar_t* kDisplayName = L"Walkie Talkie";
+constexpr const wchar_t* kDescription =
+    L"A hand-held radio. Hold left click to talk, double tap to lock the mic open, right click for power. Set it "
+    L"down and hold E to change channel. Runs on batteries.";
 
 bool g_done = false;
 bool g_storeIn = false, g_propsIn = false;
@@ -102,12 +108,124 @@ bool AddPropsRow(const R::FName& key) {
     // which is how a walkie is told from a music radio on every peer and in the save.
     const int32_t oParse = Field(rs, L"parseNameToObject_");
     if (oParse >= 0) row[oParse] = 1;
-    if (!TX::MintFText(L"Walkie-talkie", &row[oName])) return false;
-    if (!TX::MintFText(L"A hand-held radio. Hold left click to talk, double tap to lock the mic open, right click "
-                       L"for power. Set it down and hold E to change channel. Runs on batteries.",
-                       &row[oDesc]))
-        return false;
+    if (!TX::MintFText(kDisplayName, &row[oName])) return false;
+    if (!TX::MintFText(kDescription, &row[oDesc])) return false;
+    if (ue_wrap::asset_load::LoadObjectByPath(kIconPath)) UE_LOGI("radio_item: the walkie icon is in the pack");
+    else UE_LOGW("radio_item: no walkie icon in the pack -- the music radio's icon will stand in");
     return DT::AddRow(table, key, row.data(), size, "radio_item");
+}
+
+// The icon. Neither table row carries one: the shop slot (uicomp_shopslot_C construct) finds its name in the gamemode's
+// propRenderer (propProcessor_C) `names` and draws `totex` at that index, and the hotbar and inventory ask the same
+// renderer's "get item icon name", which reads `propsnames` -> `totex` and `objectDispNames_d`. The renderer builds those
+// lists from list_props once, as the world starts, before this row is in -- so "walkie" is in none of them, Array_Find
+// gives -1, the texture is null, and the slot shows the material's placeholder doll. Once the renderer has finished, the
+// walkie is appended to each of its parallel lists (and the game instance's texs_GAMEINST, which the next world's
+// renderer copies `totex` from), so every list keeps one index per prop.
+struct Arr { uint8_t* data; int32_t num, max; };
+
+Arr* ArrAt(void* obj, int32_t off) {
+    if (!obj || off < 0) return nullptr;
+    auto* a = reinterpret_cast<Arr*>(static_cast<uint8_t*>(obj) + off);
+    if (a->num < 0 || a->num > a->max || a->max > 100000 || (a->num > 0 && !a->data)) return nullptr;
+    return a;
+}
+
+// One element onto an engine TArray, growing it from the engine's heap as the walkie's option list does.
+bool Append(Arr* a, const void* elem, size_t size) {
+    if (!a) return false;
+    if (a->num >= a->max) {
+        const int32_t grown = a->num + 16;
+        auto* nd = static_cast<uint8_t*>(R::EngineAlloc(static_cast<size_t>(grown) * size, 0));
+        if (!nd) return false;
+        if (a->data && a->num > 0) std::memcpy(nd, a->data, static_cast<size_t>(a->num) * size);
+        if (a->data) R::EngineFree(a->data);
+        a->data = nd;
+        a->max = grown;
+    }
+    std::memcpy(a->data + static_cast<size_t>(a->num) * size, elem, size);
+    ++a->num;
+    return true;
+}
+
+int32_t IndexOfName(const Arr* a, const wchar_t* name) {
+    for (int32_t i = 0; a && i < a->num; ++i)
+        if (R::NameEquals(*reinterpret_cast<const R::FName*>(a->data + static_cast<size_t>(i) * sizeof(R::FName)), name))
+            return i;
+    return -1;
+}
+
+void* g_iconDoneFor = nullptr;   // the renderer the walkie's icon was last put into (one per world)
+
+void PatchIcon() {
+    static int s_wait = 0;
+    if (++s_wait < 120) return;   // ~1 s between looks
+    s_wait = 0;
+    void* gm = ue_wrap::world_singleton::Gamemode();
+    const int32_t oRen = gm ? R::FindPropertyOffset(R::ClassOf(gm), L"propRenderer") : -1;
+    void* ren = oRen >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(gm) + oRen) : nullptr;
+    if (!ren || ren == g_iconDoneFor || !R::IsLive(ren)) return;
+    void* rc = R::ClassOf(ren);
+    Arr* propsNames = ArrAt(ren, R::FindPropertyOffset(rc, L"propsnames"));
+    Arr* names = ArrAt(ren, R::FindPropertyOffset(rc, L"names"));
+    Arr* totex = ArrAt(ren, R::FindPropertyOffset(rc, L"totex"));
+    if (!propsNames || !names || !totex) return;
+    const int32_t n = propsNames->num;
+    const int32_t have = IndexOfName(propsNames, kKey);
+    // A later world in the same run: the row is in the table from the start, so the walkie is the last name, and the
+    // textures copied from texs_GAMEINST are one short only if that list could not take the icon last time.
+    const bool shortByWalkie = have == n - 1 && totex->num == n - 1;
+    if (n <= 0 || names->num != n || (totex->num != n && !shortByWalkie)) return;   // the renderer is not done yet
+    // The stand-in, should the pack not carry the icon: the music radio's own (never null).
+    void* icon = ue_wrap::asset_load::LoadObjectByPath(kIconPath);
+    if (!icon) {
+        const int32_t r = IndexOfName(propsNames, L"radio_o");
+        if (r >= 0) icon = *reinterpret_cast<void**>(totex->data + static_cast<size_t>(r) * sizeof(void*));
+    }
+    if (!icon) {
+        static int s_misses = 0;
+        if (s_misses == 0) UE_LOGW("radio_item: no walkie icon and no radio icon -- the walkie keeps the placeholder");
+        if (++s_misses >= 10) g_iconDoneFor = ren;   // stop asking this world after ~10 s
+        return;
+    }
+    g_iconDoneFor = ren;
+    if (shortByWalkie) {
+        const bool ok = Append(totex, &icon, sizeof icon);
+        UE_LOGI("radio_item: walkie icon appended to a texture list one short (index %d, ok=%d)", have, ok ? 1 : 0);
+        return;
+    }
+    if (have >= 0) {   // the row was in before the renderer read the table: it drew (or was handed) the walkie's own
+        void** slot = reinterpret_cast<void**>(totex->data + static_cast<size_t>(have) * sizeof(void*));
+        if (IndexOfName(names, kKey) == have && !*slot) *slot = icon;
+        UE_LOGI("radio_item: the renderer already lists the walkie (index %d)", have);
+        return;
+    }
+    const R::FName key = ue_wrap::fname_utils::StringToFName(kKey);
+    Arr* dispNames = ArrAt(ren, R::FindPropertyOffset(rc, L"objectDispNames"));
+    Arr* dispNamesD = ArrAt(ren, R::FindPropertyOffset(rc, L"objectDispNames_d"));
+    Arr* dispDesc = ArrAt(ren, R::FindPropertyOffset(rc, L"objectDispDesc"));
+    void* gi = ue_wrap::world_singleton::GameInstance();
+    Arr* texsGi = gi ? ArrAt(gi, R::FindPropertyOffset(R::ClassOf(gi), L"texs_GAMEINST")) : nullptr;
+    uint8_t nameText[24] = {}, descText[24] = {};
+    const bool texts = TX::MintFText(kDisplayName, nameText) && TX::MintFText(kDescription, descText);
+    // The display lists only when they run with the names (they are built from the same table a step earlier), and
+    // only with both texts made, so a lookup by the walkie's index never reads past the end of one list.
+    const bool disp = texts && dispNames && dispNamesD && dispDesc && dispNames->num == n && dispNamesD->num == n &&
+                      dispDesc->num == n;
+    bool ok = Append(propsNames, &key, sizeof key) & Append(names, &key, sizeof key) &
+              Append(totex, &icon, sizeof icon);
+    // The inventory grid (uicomp_fli_item_c.upd) places the icon by itemIconBounds[index]: one FAnchors (16 bytes) per
+    // name. The walkie takes the music radio's, else the whole slot.
+    if (Arr* bounds = ArrAt(ren, R::FindPropertyOffset(rc, L"itemiconbounds")); bounds && bounds->num == n) {
+        float anchors[4] = {0.f, 0.f, 1.f, 1.f};
+        const int32_t r = IndexOfName(propsNames, L"radio_o");
+        if (r >= 0 && r < bounds->num) std::memcpy(anchors, bounds->data + static_cast<size_t>(r) * 16, 16);
+        ok &= Append(bounds, anchors, 16);
+    }
+    if (disp) ok &= Append(dispNames, &key, sizeof key) & Append(dispNamesD, nameText, 24) & Append(dispDesc, descText, 24);
+    const bool gameInst = texsGi && texsGi->num == n && Append(texsGi, &icon, sizeof icon);
+    UE_LOGI("radio_item: walkie icon '%ls' put into the renderer at index %d (ok=%d display=%d gameinst=%d)",
+            R::ToString(R::NameOf(icon)).c_str(), n, ok ? 1 : 0, disp ? 1 : 0, gameInst ? 1 : 0);
 }
 
 }  // namespace
@@ -242,6 +360,7 @@ void TestSpawn() {
 void Tick() {
     if (g_done) {
         TestSpawn();
+        if (RowsAdded()) PatchIcon();
         if (RowsAdded()) coop::radio_walkie::Tick();
         return;
     }
