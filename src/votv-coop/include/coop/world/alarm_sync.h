@@ -45,6 +45,12 @@ void OnReliable(const coop::net::AlarmStatePayload& payload, int senderPeerSlot)
 // once a token refills, unless the trigger already holds it.
 void PayOwed(coop::net::Session& session);
 
+// HOST, game thread: the base alarm on or off from a mod event (vegeta_drop's ki blast, Kam 12-11: "make the
+// Alarms go off for 15 secs"). The same native runTrigger the radar's own callers make, detection NOT suppressed, so
+// this lane's next poll broadcasts it to every peer as it does the host's own scan. True when the trigger took it now
+// (false: unresolved or unbound -- an 'on' is then queued for Tick, as a wire state is).
+bool HostSet(bool active);
+
 // Test/dev seam: post a game-thread native runTrigger(active) on the LOCAL trigger -- the
 // lane's own poll then detects + broadcasts, so an e2e exercises the shipping path
 // (harness/autotest/autotest_alarmforce; RULE-2-exempt diagnostics).

@@ -303,6 +303,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/event_world_sync.cpp
     src/coop/world/perfect_cell.cpp
     src/coop/world/story_once.cpp
+    src/coop/world/ki_crater.cpp
     src/coop/world/vegeta_drop.cpp
     src/coop/world/majin_buu.cpp
     src/coop/world/link_time_rewind.cpp

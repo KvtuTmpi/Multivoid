@@ -49,7 +49,8 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // 21..26, the ocarina's notes, songs, chime, sparkle, error and Saria's music).
 // Kam 12-11 local build: 2913 -> 2914 (StoryEvent: kStoryEventPk, Piccolo + Krillin's substitute delivery for Vegeta's
 // second visit -- its scenes kPkScene*, kPkSpeakerKrillin, the two clips packed in `clip`).
-inline constexpr uint16_t kProtocolVersion = 2914;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK
+// Kam 12-11 local build: 2914 -> 2915 (VegetaEvent: kVegOpCrater, the crater + smoke his rage blast leaves).
+inline constexpr uint16_t kProtocolVersion = 2915;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4617,6 +4618,11 @@ inline constexpr uint8_t kVegOpBlast = 5;   // his ki blast: x, y, z are the IMP
 inline constexpr uint8_t kVegOpHit   = 6;   // CLIENT to host: its own player swung at him within reach
 // The Cell secret (Kam 12-11): a line with no visit of his (no copy, no pose): scene + order + speaker (a peer slot).
 inline constexpr uint8_t kVegOpSecret = 7;
+// The crater his rage blast left (Kam 12-11): x, y, z the hit point; eventMs the blast's game time (day * 1440 + hour *
+// 60 + minute; 0xFFFFFFFF unknown), the smoke's clock; yaw the surface normal's yaw (degrees) and `arc` its pitch + 90
+// (0..180); `order` 1 = a crater, 0 = none (it is removed). Host to all at the impact, at a world load and at a joiner's
+// connect replay, at any time (not only in a visit).
+inline constexpr uint8_t kVegOpCrater = 8;
 inline constexpr uint8_t kVegSceneFirst = 0;
 inline constexpr uint8_t kVegSceneDrop  = 1;
 inline constexpr uint8_t kVegSceneWait  = 2;   // chatter.tsv's VEG_WAIT: his waiting lines (1-18), the throw (19), the blast (20)

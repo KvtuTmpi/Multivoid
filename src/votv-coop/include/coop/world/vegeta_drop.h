@@ -15,6 +15,11 @@
 // clip) into the ground 30-60 m away from the base (never within 25 m of a player, 35 m of the pad, 40 m of the main
 // building; else the look alone), where explosion_C goes off (perfect_cell's native spawn in the explosion lane's
 // scope, so every peer gets it; damage and force only when no player is within 25 m at the impact), and he flies off.
+// The blast's consequences (Kam 12-11): it is aimed at the rock face out past the front lot's fence (level traces
+// from the landing spot, straight away from the base, a cliff/rock mesh or rising landscape, taken low on the face;
+// else the old ground pick); at the impact the host raises the base alarm for 15 s (alarm_sync carries it) and every
+// peer draws coop/world/ki_crater's crater and its one game day of smoke (kVegOpCrater, also sent at a world load and
+// to a joiner; a real visit's crater is kept in the week file as 'C' and drawn again after a reload).
 // The talk (a Goku came): he throws a cardboard box of food at the Goku (Hand; the box, the food and the note
 // are host props, spawned through the gamemode's own spawnPropThroughGamemode as the starter suitcase is, so prop sync
 // carries them, and the box flies on prop_drive_host's stream) and talks:

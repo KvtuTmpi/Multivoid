@@ -329,6 +329,15 @@ void OnReliable(const coop::net::AlarmStatePayload& payload, int senderPeerSlot)
     }
 }
 
+bool HostSet(bool active) {
+    if (!GT::IsGameThread()) return false;
+    auto* s = g_session.load(std::memory_order_acquire);
+    if (s && s->role() != coop::net::Role::Host) return false;   // a client's alarm is the host's to raise
+    ResolvePass();
+    Apply(active, /*suppressDetection=*/false);
+    return g_pendingApply < 0;
+}
+
 void DevForce(bool active) {
     // Test/dev seam (RULE-2-exempt diagnostics): drive the host's native trigger exactly like
     // the radar would -- the lane's poll then does the real detection + broadcast, so the e2e

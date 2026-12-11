@@ -49,7 +49,9 @@
 #include "coop/save/save_transfer.h"
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
+#include "coop/world/alarm_sync.h"
 #include "coop/world/explosion_sync.h"
+#include "coop/world/ki_crater.h"
 #include "coop/world/perfect_cell.h"
 #include "coop/world/majin_buu.h"
 #include "coop/world/story_once.h"
@@ -85,6 +87,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cwctype>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -852,6 +855,7 @@ struct Run {
     int64_t angryAt = 0;          // event ms the step is due
     int64_t handAt = 0;           // event ms his Hand clip starts for the shot (0: started or none)
     Pt impact{};
+    Pt impactN{0.f, 0.f, 1.f};    // the surface normal at the impact (the cliff face's, else up)
     bool impactSafe = false;      // >25 m from every player when picked (rechecked at the impact)
     // the substitute (Kam 12-11)
     int pkArriveSaid = 0;         // PK_ARRIVE lines said (1..3)
@@ -903,6 +907,8 @@ int g_meetCount[3] = {};          // Jack / Miku / Link: their arcs' meets so fa
 int g_meetLast[3] = {};           // the last arc each had (for the 06..10 repeats; this session alone)
 int g_cellSecrets = 0;            // the Cell secret's tellings in this save (0: the next is CELL_SECRET 1-2, else 3-4)
 bool g_pkDone = false;            // the substitute (Piccolo + Krillin) came in this save (week file 'p')
+bool g_craterKept = false;        // the crater (ki_crater) is this save's: the week file keeps it ('C')
+int64_t g_alarmOffAt = 0;         // NowMs(): the base alarm his blast raised goes off (0: none owed)
 int g_pkTestEnv = -1;             // VOTVCOOP_PK_TEST=1
 bool g_pkTestDone = true;
 int64_t g_pkTestAt = 0;           // NowMs(): the test visit is due (~20 s after the world came in)
@@ -1912,11 +1918,119 @@ float NearestPlayerCm(const Pt& p) {
     return best;
 }
 
-// HOST: where the blast lands: the ground 45 m (else 60, 35, 30) from him, straight away from the base or turned up to
+// ---- the rock face (Kam 12-11, his screenshot from the front lot: the KEEP CLEAR road and the drone pad's raised
+// slab, the wood rail fence past the road, a gravel/snow strip, then the dark rock cliff under the snowy ridge; the
+// circled spot low on that face, straight out past the fence) ----
+// From the landing spot beside the pad (the lot), straight away from the base (kBaseMiddle -> the lot), then turned up
+// to 60 degrees either way: a level trace kCliffEyeCm over the lot (over the rail fence) from kCliffMinCm out to
+// kCliffMaxCm. A hit is the rock face when it is a cliff/rock mesh (VotV's cliffs/cliff_rocks*, darkrock, the forest
+// rocks) or the landscape with the ground behind it rising kCliffRiseCm -- never a building (kBlastFromBaseCm of the
+// main one, kCliffFromBayCm of the pad and its garage), a pole or a tree on flat ground. The impact is then taken low:
+// the ground in front of the face, and a second level trace kCliffLowCm over it onto the face.
+constexpr float kCliffEyeCm = 250.f;
+constexpr float kCliffMinCm = 1500.f, kCliffMaxCm = 15000.f;
+constexpr float kCliffFromBayCm = 2000.f;
+constexpr float kCliffRiseCm = 150.f;
+constexpr float kCliffSteepZ = 0.8f;       // a face: its normal's up part under this
+constexpr float kCliffLowCm = 90.f;
+constexpr int kCliffPasses = 6;
+
+// True when the component hit is a rock or cliff mesh (the static mesh's own name), or `landscape` the landscape.
+bool RockSurface(void* comp, bool& landscape) {
+    landscape = false;
+    if (!comp || !R::IsLive(comp)) return false;
+    const std::wstring cls = R::ClassNameOf(comp);
+    if (cls.find(L"Landscape") != std::wstring::npos) {
+        landscape = true;
+        return false;
+    }
+    static R::InstanceOffset sMesh{L"StaticMesh"};
+    const int32_t o = sMesh.Of(comp);
+    void* mesh = o < 0 ? nullptr : *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(comp) + o);
+    if (!mesh || !R::IsLive(mesh)) return false;
+    std::wstring n = R::ToString(R::NameOf(mesh));
+    for (wchar_t& c : n) c = static_cast<wchar_t>(std::towlower(c));
+    return n.find(L"cliff") != std::wstring::npos ||
+           (n.find(L"rock") != std::wstring::npos && n.find(L"rocket") == std::wstring::npos);
+}
+
+bool LevelHit(void* ctx, const Pt& a, const Pt& b, ue_wrap::trace::Hit& h) {
+    void* bodies[coop::players::kMaxPeers];
+    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    const uint8_t stat[] = {0};
+    h = ue_wrap::trace::Hit{};
+    return ue_wrap::trace::LineHitForObjects(ctx, ue_wrap::FVector{a.x, a.y, a.z}, ue_wrap::FVector{b.x, b.y, b.z}, stat,
+                                             1, bodies, nBodies, &h) &&
+           h.blocked && std::isfinite(h.point.X) && std::isfinite(h.point.Y) && std::isfinite(h.point.Z);
+}
+
+bool FindCliffSpot(Pt& out, Pt& normal) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    const Pt lot = g_r.land;
+    float ax = lot.x - kBaseMiddle.x, ay = lot.y - kBaseMiddle.y;
+    const float al = std::sqrt(ax * ax + ay * ay);
+    if (al > 1.f) { ax /= al; ay /= al; } else { ax = g_r.awayX; ay = g_r.awayY; }
+    const float angs[] = {0.f, 8.f, -8.f, 16.f, -16.f, 25.f, -25.f, 35.f, -35.f, 45.f, -45.f, 60.f, -60.f};
+    for (float a : angs) {
+        const float r = a * 3.14159265f / 180.f, c = std::cos(r), sn = std::sin(r);
+        const float dx = ax * c - ay * sn, dy = ax * sn + ay * c;
+        // Along this line, past what is not the face (a post, a tree, a turbine's pole): up to kCliffPasses hits.
+        Pt from{lot.x + dx * kCliffMinCm, lot.y + dy * kCliffMinCm, lot.z + kCliffEyeCm};
+        const Pt to{lot.x + dx * kCliffMaxCm, lot.y + dy * kCliffMaxCm, lot.z + kCliffEyeCm};
+        ue_wrap::trace::Hit h;
+        Pt hp{};
+        bool rock = false, found = false;
+        for (int pass = 0; pass < kCliffPasses && !found; ++pass) {
+            if (!LevelHit(ctx, from, to, h)) break;
+            hp = Pt{h.point.X, h.point.Y, h.point.Z};
+            from = Pt{hp.x + dx * 40.f, hp.y + dy * 40.f, from.z};   // the next pass starts just past this hit
+            if (Dist2D(hp, lot) >= kCliffMaxCm) break;
+            if (h.normal.Z >= kCliffSteepZ) continue;
+            if (Dist2D(hp, kBaseMiddle) < kBlastFromBaseCm || Dist2D(hp, g_r.bay) < kCliffFromBayCm) continue;
+            bool land = false;
+            rock = RockSurface(h.component, land);
+            float behind = 0.f;
+            const bool rises = GroundZFar(Pt{hp.x + dx * 250.f, hp.y + dy * 250.f, hp.z}, behind) &&
+                               behind >= hp.z + kCliffRiseCm;
+            found = rock || (land && rises);
+        }
+        if (!found) continue;
+        // Low on the face: the ground in front of it, then a level trace just over that ground onto the face.
+        Pt hit = hp;
+        ue_wrap::FVector n = h.normal;
+        float front = 0.f;
+        if (GroundZFar(Pt{hp.x - dx * 200.f, hp.y - dy * 200.f, hp.z}, front) && front < hp.z - 20.f) {
+            const Pt la{hp.x - dx * 600.f, hp.y - dy * 600.f, front + kCliffLowCm};
+            const Pt lb{hp.x + dx * 400.f, hp.y + dy * 400.f, front + kCliffLowCm};
+            ue_wrap::trace::Hit h2;
+            if (LevelHit(ctx, la, lb, h2) && Dist2D(Pt{h2.point.X, h2.point.Y, 0.f}, hp) < 800.f) {
+                hit = Pt{h2.point.X, h2.point.Y, h2.point.Z};
+                n = h2.normal;
+            }
+        }
+        const float nl = std::sqrt(n.X * n.X + n.Y * n.Y + n.Z * n.Z);
+        normal = nl > 1e-3f ? Pt{n.X / nl, n.Y / nl, n.Z / nl} : Pt{-dx, -dy, 0.f};
+        out = hit;
+        UE_LOGI("vegeta_drop: the rock face %.0f deg off straight out, %.0f m from the lot -- %ls (%s), hit (%.0f, %.0f, "
+                "%.0f) normal (%.2f, %.2f, %.2f)", a, Dist2D(hit, lot) / 100.f,
+                h.component ? R::ClassNameOf(h.component).c_str() : L"?", rock ? "rock mesh" : "landscape, rising",
+                hit.x, hit.y, hit.z, normal.x, normal.y, normal.z);
+        return true;
+    }
+    UE_LOGW("vegeta_drop: no rock face found out from the lot (%.0f, %.0f, %.0f) -- the old ground pick", lot.x, lot.y,
+            lot.z);
+    return false;
+}
+
+// HOST: where the blast lands: the rock face out past the fence (FindCliffSpot); else the ground 45 m (else 60, 35,
+// 30) from him, straight away from the base or turned up to
 // 180 degrees from that, never within kBlastFromBaseCm of the main building, kBlastFromBayCm of the pad (and the garage
 // beside it) or kBlastFromPlayerCm of a player. True when such a spot was found; false: `out` is the spot farthest from
 // every player, and the blast there is for the look alone (no damage, no force).
 bool PickImpact(Pt& out) {
+    g_r.impactN = Pt{0.f, 0.f, 1.f};
+    if (FindCliffSpot(out, g_r.impactN)) return NearestPlayerCm(out) >= kBlastFromPlayerCm;
     float ax = g_c.pos.x - kBaseMiddle.x, ay = g_c.pos.y - kBaseMiddle.y;
     const float al = std::sqrt(ax * ax + ay * ay);
     if (al > 1.f) { ax /= al; ay /= al; } else { ax = g_r.awayX; ay = g_r.awayY; }
@@ -1955,7 +2069,9 @@ void HostBlastAt(const Pt& at, bool safe) {
         UE_LOGW("vegeta_drop: the explosion class did not resolve -- his blast is the look alone");
         return;
     }
-    const float loc[3] = {at.x, at.y, at.z + 30.f}, rot[3] = {0.f, 0.f, 0.f}, scale[3] = {1.f, 1.f, 1.f};
+    const Pt& n = g_r.impactN;
+    const float loc[3] = {at.x + n.x * 30.f, at.y + n.y * 30.f, at.z + n.z * 30.f}, rot[3] = {0.f, 0.f, 0.f},
+                scale[3] = {1.f, 1.f, 1.f};
     const X::Params p{hurts ? kBlastDamage : 0.f, kBlastRadius, hurts ? kBlastForce : 0.f, 0.f, 0.f, false, false};
     void* blast = nullptr;
     {
@@ -1965,6 +2081,87 @@ void HostBlastAt(const Pt& at, bool safe) {
     UE_LOGI("vegeta_drop: his ki blast lands at (%.0f, %.0f, %.0f), %.0f m from his feet, nearest player %.0f m -- "
             "blast %p (%s)", at.x, at.y, at.z, Dist2D(at, g_c.pos) / 100.f, np >= 1e29f ? -1.f : np / 100.f, blast,
             hurts ? "damage + force on what is near it" : "the look alone");
+}
+
+// ---- the consequences (Kam 12-11: "make the Alarms go off for 15 secs, and a hole in the ground where he shoots at",
+// "smoke for a day or so") ----
+constexpr int64_t kAlarmMs = 15000;
+
+// The crater's cue: to every peer, or one (a joiner). Straight on VegetaEvent, whatever visit runs.
+void SendCrater(int onlySlot = -1) {
+    auto* s = Sess();
+    if (!s || !s->connected() || s->role() != N::Role::Host) return;
+    const coop::ki_crater::State& c = coop::ki_crater::Get();
+    N::VegetaEventPayload p{};
+    p.op = N::kVegOpCrater;
+    p.order = c.valid ? 1 : 0;
+    if (c.valid) {
+        p.x = c.x;
+        p.y = c.y;
+        p.z = c.z;
+        p.eventMs = c.startGm >= 0 ? static_cast<uint32_t>(c.startGm) : 0xFFFFFFFFu;
+        p.yaw = std::atan2(c.ny, c.nx) * 180.f / 3.14159265f;
+        const float pitch = std::asin(std::clamp(c.nz, -1.f, 1.f)) * 180.f / 3.14159265f;
+        p.arc = static_cast<uint8_t>(std::clamp(std::lround(pitch + 90.f), 0L, 180L));
+    }
+    if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::VegetaEvent, &p, sizeof(p));
+    else s->SendReliable(N::ReliableKind::VegetaEvent, &p, sizeof(p));
+}
+
+// CLIENT: the host's crater cue.
+void ApplyCrater(const N::VegetaEventPayload& p) {
+    if (p.order == 0) {
+        coop::ki_crater::Clear();
+        return;
+    }
+    if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.yaw) || p.arc > 180)
+        return;
+    const float yaw = p.yaw * 3.14159265f / 180.f, pitch = (static_cast<float>(p.arc) - 90.f) * 3.14159265f / 180.f;
+    coop::ki_crater::State c;
+    c.valid = true;
+    c.x = p.x;
+    c.y = p.y;
+    c.z = p.z;
+    c.nx = std::cos(pitch) * std::cos(yaw);
+    c.ny = std::cos(pitch) * std::sin(yaw);
+    c.nz = std::sin(pitch);
+    c.startGm = p.eventMs == 0xFFFFFFFFu ? -1 : static_cast<int32_t>(std::min<uint32_t>(p.eventMs, 0x7FFFFFFFu));
+    coop::ki_crater::Set(c);
+}
+
+void StoreSaveState();   // the week file, below
+
+// HOST, at the impact: the base alarm on for kAlarmMs (alarm_sync carries it to every peer), and the crater with its
+// day of smoke here and on every peer (kept in the week file for a real visit).
+void HostConsequences(const Pt& at) {
+    if (!coop::alarm_sync::HostSet(true))
+        UE_LOGW("vegeta_drop: the base alarm did not take the blast's 'on' at once (queued: trigger not bound yet)");
+    g_alarmOffAt = NowMs() + kAlarmMs;   // off on time either way (a queued 'on' is replaced by the 'off')
+    coop::ki_crater::State c;
+    c.valid = true;
+    c.x = at.x;
+    c.y = at.y;
+    c.z = at.z;
+    c.nx = g_r.impactN.x;
+    c.ny = g_r.impactN.y;
+    c.nz = g_r.impactN.z;
+    int32_t gm = -1;
+    if (!coop::ki_crater::GameMinutesNow(gm)) gm = -1;
+    c.startGm = gm;
+    coop::ki_crater::Set(c);
+    SendCrater();
+    g_craterKept = g_r.persist;
+    if (g_r.persist) StoreSaveState();
+    UE_LOGI("vegeta_drop: the base alarm on for %lld s; the crater at (%.0f, %.0f, %.0f), smoke from game minute %d%s",
+            static_cast<long long>(kAlarmMs / 1000), at.x, at.y, at.z, gm, g_r.persist ? ", kept in the week file" : "");
+}
+
+// HOST, every frame: the blast's alarm goes off once its time is up.
+void TickAlarm(int64_t now) {
+    if (g_alarmOffAt == 0 || now < g_alarmOffAt) return;
+    g_alarmOffAt = 0;
+    coop::alarm_sync::HostSet(false);
+    UE_LOGI("vegeta_drop: the base alarm off (15 s after his blast)");
 }
 
 void KillBall() {
@@ -2028,7 +2225,10 @@ void TickBall() {
                                          ue_wrap::FRotator{}, 2.5f);
         HV::WorldPlay(kSfxImpactChannel, kGokuSfx, HV::Event::Rumble, -1, false, g_ball.to.x, g_ball.to.y, g_ball.to.z,
                       1.f, 0);
-        if (g_ball.hostBlast) HostBlastAt(g_ball.to, g_ball.safe);
+        if (g_ball.hostBlast) {
+            HostBlastAt(g_ball.to, g_ball.safe);
+            HostConsequences(g_ball.to);
+        }
         return;
     }
     if (now >= g_ball.goneAt) KillBall();
@@ -2047,7 +2247,8 @@ void HostFire() {
 // ---- the week file (perfect_cell's, its own file) ----
 // <mod data dir>/vegeta_drop_weeks.txt: one "<save slot, UTF-8>\tw<week>\tv<visits>\tu<used mask>\td<day>\tn<notes sent>
 // \ta<arrive mask>\tg<last reply + 1>\tk<last no-show pair + 1>\tJ<Jack meets>\tM<Miku meets>\tL<Link meets>
-// \tc<Cell secrets told>\tp<1: Piccolo + Krillin came>" line a save (n: kNotes 2.. as bits 1..; u: the snark
+// \tc<Cell secrets told>\tp<1: Piccolo + Krillin came>\tC<x>,<y>,<z>,<nx>,<ny>,<nz>,<blast game minute>" line a save (C: the
+// crater his rage blast left, absent when none) (n: kNotes 2.. as bits 1..; u: the snark
 // bag, VEG_DROP2 as bits 8..; a field an older line lacks reads as none), keyed on save_transfer::HostSlot. A New Game
 // with no slot yet is kept in memory only.
 std::wstring WeeksFile() {
@@ -2080,6 +2281,8 @@ void LoadSaveState() {
     for (int& c : g_meetCount) c = 0;
     g_cellSecrets = 0;
     g_pkDone = false;
+    g_craterKept = false;
+    coop::ki_crater::Clear();
     const std::wstring& slot = coop::save_transfer::HostSlot();
     if (slot.empty()) return;
     const std::string key = coop::text::ToUtf8(slot) + "\t";
@@ -2108,6 +2311,15 @@ void LoadSaveState() {
                 else if (f[0] == 'L') g_meetCount[2] = static_cast<int>(std::clamp(v, 0L, 9999L));
                 else if (f[0] == 'c') g_cellSecrets = static_cast<int>(std::clamp(v, 0L, 9999L));
                 else if (f[0] == 'p') g_pkDone = v != 0;
+                else if (f[0] == 'C') {
+                    coop::ki_crater::State c;
+                    if (std::sscanf(f.c_str() + 1, "%f,%f,%f,%f,%f,%f,%d", &c.x, &c.y, &c.z, &c.nx, &c.ny, &c.nz,
+                                    &c.startGm) == 7) {
+                        c.valid = true;
+                        coop::ki_crater::Set(c);
+                        g_craterKept = coop::ki_crater::Get().valid;
+                    }
+                }
             }
             at = t + 1;
         }
@@ -2132,7 +2344,14 @@ void StoreSaveState() {
              std::to_string(g_arriveMask) + "\tg" + std::to_string(g_lastReply + 1) + "\tk" +
              std::to_string(g_lastAngry + 1) + "\tJ" + std::to_string(g_meetCount[0]) + "\tM" +
              std::to_string(g_meetCount[1]) + "\tL" + std::to_string(g_meetCount[2]) + "\tc" +
-             std::to_string(g_cellSecrets) + "\tp" + (g_pkDone ? "1" : "0") + "\n";
+             std::to_string(g_cellSecrets) + "\tp" + (g_pkDone ? "1" : "0");
+    if (const coop::ki_crater::State& c = coop::ki_crater::Get(); g_craterKept && c.valid) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "\tC%.1f,%.1f,%.1f,%.4f,%.4f,%.4f,%d", c.x, c.y, c.z, c.nx, c.ny, c.nz,
+                      static_cast<int>(c.startGm));
+        bytes += buf;
+    }
+    bytes += "\n";
     const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
                                                                  coop::atomic_file::Mode::Replace,
                                                                  coop::atomic_file::Sync::ToDisk);
@@ -2153,7 +2372,10 @@ void TrackWorld(int64_t now) {
     if (g_worldIn && serial == g_worldSerial) return;
     g_worldIn = true;
     g_worldSerial = serial;
-    if (IsHost()) LoadSaveState();
+    if (IsHost()) {
+        LoadSaveState();
+        SendCrater();   // this save's crater (or none) to every peer
+    }
     g_testDone = false;
     g_pkTestDone = false;
     g_pkTestAt = now + kPkTestDelayMs;
@@ -3565,6 +3787,8 @@ void Tick() {
     const int64_t dt = s_last == 0 ? 0 : std::min<int64_t>(now - s_last, 200);
     s_last = now;
     TrackWorld(now);
+    if (host) TickAlarm(now);
+    coop::ki_crater::Tick();
     if (host) TickThrownBox();
     if (coop::players::Registry::Get().Local()) TickBall();
     if (host) {
@@ -3663,6 +3887,10 @@ void OnCue(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
         return;
     }
     if (p.op == N::kVegOpHit) return;
+    if (p.op == N::kVegOpCrater) {   // the crater his blast left (any time, not only in a visit)
+        if (senderSlot == 0) ApplyCrater(p);
+        return;
+    }
     if (p.op == N::kVegOpSecret) {   // the Cell secret: a player's line alone, no visit of his
         if (p.scene != N::kVegSceneCellSecret && p.scene != N::kVegSceneCellSecretReply) return;
         if (p.speaker >= coop::players::kMaxPeers) return;
@@ -3708,6 +3936,7 @@ void OnStoryCue(const coop::net::StoryEventPayload& sp) {
 }
 
 void QueueConnectBroadcastForSlot(int slot) {
+    if (IsHost() && coop::ki_crater::Get().valid) SendCrater(slot);   // a joiner mid-day sees the crater and smoke
     if (!IsHost() || !g_c.active || g_c.phase == kPhEnded) return;
     Send(PoseNow(N::kVegOpStart), slot);
     SendPose2(slot);
@@ -3720,6 +3949,11 @@ void OnDisconnect() {
     if (auto* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
     KillBall();
     EndLocal("the session ended");
+    if (g_alarmOffAt != 0) {   // the blast's alarm is not left ringing
+        g_alarmOffAt = 0;
+        coop::alarm_sync::HostSet(false);
+    }
+    if (auto* s = Sess(); !s || s->role() != N::Role::Host) coop::ki_crater::Clear();   // the host's stays (its save's)
     UnhardenBox();   // a box still in flight gets its own resistance back
     g_box = ThrownBox{};
     g_r = Run{};
