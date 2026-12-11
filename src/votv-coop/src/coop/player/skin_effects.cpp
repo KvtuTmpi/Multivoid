@@ -202,14 +202,20 @@ void ApplyGlow(void* bodyActor, const std::string& skinName) {
 constexpr const char* kMikuPrefix = "hatsune_miku_";
 std::map<void*, Glow> g_mikuGlows;
 
-void DropMikuGlow(void* bodyActor, bool actorDying) {
-    auto it = g_mikuGlows.find(bodyActor);
-    if (it == g_mikuGlows.end()) return;
+// Link's soft forest-green glow (Kam 12-11 "Sairas song gives link a green glow aura for the whole song"): the same
+// state light as Miku's, its own map so neither removes the other's; a change to a non-Link skin drops it.
+std::map<void*, Glow> g_linkGlows;
+
+void DropStateGlow(std::map<void*, Glow>& glows, void* bodyActor, bool actorDying, const char* what) {
+    auto it = glows.find(bodyActor);
+    if (it == glows.end()) return;
     if (!actorDying && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx))
         E::DestroyComponent(it->second.comp, bodyActor);
-    g_mikuGlows.erase(it);
-    UE_LOGI("skin_effects: Miku glow off %p", bodyActor);
+    glows.erase(it);
+    UE_LOGI("skin_effects: %s glow off %p", what, bodyActor);
 }
+void DropMikuGlow(void* bodyActor, bool actorDying) { DropStateGlow(g_mikuGlows, bodyActor, actorDying, "Miku"); }
+void DropLinkGlow(void* bodyActor, bool actorDying) { DropStateGlow(g_linkGlows, bodyActor, actorDying, "Link"); }
 
 void SweepDeadRigs() {
     for (auto it = g_rigs.begin(); it != g_rigs.end();) {
@@ -402,6 +408,7 @@ void Apply(void* bodyActor, const std::string& skinName) {
     SweepDeadRigs();
     ApplyGlow(bodyActor, skinName);
     if (skinName.rfind(kMikuPrefix, 0) != 0) DropMikuGlow(bodyActor, false);
+    if (coop::skins::HeroFamily(skinName) != "link") DropLinkGlow(bodyActor, false);
 
     const Profile* prof = FindProfile(skinName);
     auto it = g_rigs.find(bodyActor);
@@ -524,26 +531,34 @@ void Apply(void* bodyActor, const std::string& skinName) {
     g_rigs.emplace(bodyActor, std::move(rig));
 }
 
-void SetMikuGlow(void* bodyActor, bool on) {
+namespace {
+// A state glow (Miku's, Link's) on or off. On is idempotent: nothing happens while the light is live.
+void SetStateGlow(std::map<void*, Glow>& glows, void* bodyActor, bool on, uint32_t color, const char* what) {
     if (!bodyActor) return;
-    if (!on) { DropMikuGlow(bodyActor, !R::IsLive(bodyActor)); return; }
+    if (!on) { DropStateGlow(glows, bodyActor, !R::IsLive(bodyActor), what); return; }
     if (!R::IsLive(bodyActor)) return;
-    auto it = g_mikuGlows.find(bodyActor);
-    if (it != g_mikuGlows.end() && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx)) return;
+    auto it = glows.find(bodyActor);
+    if (it != glows.end() && it->second.comp && R::IsLiveByIndex(it->second.comp, it->second.idx)) return;
     void* mesh = Pup::GetMeshPlayerVisibleComponent(bodyActor);
     if (!mesh) mesh = Pup::GetNativeBodyMeshComponent(bodyActor);
     if (!mesh) return;
-    // Packed 0xAARRGGBB (the same packing as the gold glow above): a bright Miku blue.
-    void* c = ue_wrap::scs_rig::AddGlowLight(bodyActor, mesh, 0xFF40A0FFu, 8000.f, 450.f, 100.f);
+    void* c = ue_wrap::scs_rig::AddGlowLight(bodyActor, mesh, color, 8000.f, 450.f, 100.f);
     if (!c) {
-        // Asked every tick while the boost runs, so one failure is logged once per body, not per frame.
+        // Asked every tick while it is wanted, so one failure is logged once per body, not per frame.
         static void* s_failed = nullptr;
-        if (s_failed != bodyActor) { s_failed = bodyActor; UE_LOGW("skin_effects: the Miku glow could not be added to %p", bodyActor); }
+        if (s_failed != bodyActor) { s_failed = bodyActor; UE_LOGW("skin_effects: the %s glow could not be added to %p", what, bodyActor); }
         return;
     }
-    g_mikuGlows[bodyActor] = Glow{c, R::InternalIndexOf(c)};
-    UE_LOGI("skin_effects: Miku glow on %p", bodyActor);
+    glows[bodyActor] = Glow{c, R::InternalIndexOf(c)};
+    UE_LOGI("skin_effects: %s glow on %p", what, bodyActor);
 }
+}  // namespace
+
+// Packed 0xAARRGGBB (the same packing as the gold glow above): a bright Miku blue.
+void SetMikuGlow(void* bodyActor, bool on) { SetStateGlow(g_mikuGlows, bodyActor, on, 0xFF40A0FFu, "Miku"); }
+
+// A soft forest green.
+void SetLinkGlow(void* bodyActor, bool on) { SetStateGlow(g_linkGlows, bodyActor, on, 0xFF5AD27Au, "Link"); }
 
 bool HasMikuGlow(void* bodyActor) {
     auto it = g_mikuGlows.find(bodyActor);
@@ -553,6 +568,7 @@ bool HasMikuGlow(void* bodyActor) {
 void OnBodyDestroyed(void* bodyActor) {
     DropGlow(bodyActor, /*actorDying=*/true);
     DropMikuGlow(bodyActor, /*actorDying=*/true);
+    DropLinkGlow(bodyActor, /*actorDying=*/true);
     auto it = g_rigs.find(bodyActor);
     if (it == g_rigs.end()) return;
     TeardownRig(bodyActor, it->second, /*actorDying=*/true);

@@ -32,8 +32,10 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);    // game thread: another
 // Hum is Miku's random hum (hero_passives, appended): <skin>.hum<N>.wav once at the body, within the voices' range;
 // a skin with no hum clip plays its music box clip once through instead.
 // Link's ocarina (link_ocarina, appended): OcNote <skin>.ocnote<N>.wav (take = the note, A Cdown Cright Cleft Cup),
-// OcSong <skin>.ocsong<N>.wav (take = the song), OcChime, OcSparkle and OcError the jingles, OcMusic Saria's Lost
-// Woods burst; one-shots at the body within the voices' range, each kind its own voice per body.
+// OcSong <skin>.ocsong<N>.wav (take = the song), OcChime, OcSparkle and OcError the jingles, OcMusic the song's whole
+// OoT track (take = the song; a long kind, up to 190 s, started at any distance and following the body like the hum);
+// one-shots at the body within the voices' range, each kind its own voice per body. An OcSong (a new song) and a skin
+// change stop that body's OcMusic on every peer. GlowOn/GlowOff on a Link's body light his green glow (Saria's Song).
 // Step (appended): a world event's footstep, <name>.step<N>.wav (majin_buu's Fat Buu), played through WorldPlay only.
 enum class Event : uint8_t { Rage, Burst, SsjLoop, PowerDown, Punch, Rumble, HumStop,
                              Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum,

@@ -132,10 +132,11 @@ constexpr int     kTeleportOwner = 0x100;    // its own voice per body, so it ne
 constexpr size_t  kMaxFileBytes = 8u * 1024u * 1024u;
 constexpr size_t  kMaxClipFrames = 20u * kSampleRate;
 // Miku's song is a whole track (178.8 s, about 17 MB as 48 kHz mono s16), and her music box and alarm may run
-// long too, so those kinds alone get the bigger limits; every other clip keeps the 20 s / 8 MB guard.
+// long too, so those kinds alone get the bigger limits; every other clip keeps the 20 s / 8 MB guard. Link's song music
+// (OcMusic, Kam 12-11 "play the full songs") is a whole OoT track too (30-130 s).
 constexpr size_t  kMaxLongFileBytes = 24u * 1024u * 1024u;
 constexpr size_t  kMaxLongClipFrames = 190u * kSampleRate;
-bool LongKind(int kind) { return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro; }
+bool LongKind(int kind) { return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro || kind == kOcMusic; }
 bool LoopKind(int kind) { return kind == kSsjLoop || kind == kSleepLoop; }
 
 int64_t NowMs() {
@@ -639,20 +640,35 @@ void StopHeld(Held* held, int ownerBase, int idx) {
     held[idx] = Held{};
 }
 
-// Another player's blue glow, on or off, on whatever puppet their slot has now. Game thread.
+const std::string& SkinOf(int idx);   // below
+
+// Ends body idx's Link song music (a new song's fanfare, a skin change, the slot forgotten). Always lands. Game thread.
+void StopOcMusic(int idx) {
+    for (Voice& v : g_voices)
+        if (v.owner == OwnerOf(kOcMusic, idx) && v.active.load(std::memory_order_acquire))
+            v.stop.store(true, std::memory_order_relaxed);
+}
+
+// Another player's state glow, on or off, on whatever puppet their slot has now: a Link's green (Saria's Song), else
+// Miku's blue. Off puts out both. Game thread.
 void SetRemoteGlow(int idx, bool on) {
     if (idx < 0 || idx >= coop::players::kMaxPeers) return;
     const bool was = g_glowOn[idx];
     g_glowOn[idx] = on;
     if (!on && !was) return;
     if (coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(idx)))
-        if (void* a = rp->GetActor()) coop::skin_effects::SetMikuGlow(a, on);
+        if (void* a = rp->GetActor()) {
+            const bool link = coop::skins::HeroFamily(SkinOf(idx)) == "link";
+            if (!on || !link) coop::skin_effects::SetMikuGlow(a, on);
+            if (!on || link) coop::skin_effects::SetLinkGlow(a, on);
+        }
 }
 
 // Another player's slot changed hands or skins: the next one there inherits no hum and no queued cue.
 constexpr int64_t kLeaveGapMs = 15000;   // no pose this long: the player is gone, not stalled
 void ForgetSlot(int idx) {
     StopHum(idx);
+    StopOcMusic(idx);
     StopHeld(g_sleepHeld, kSleepOwner, idx);
     StopHeld(g_songHeld, kSongOwner, idx);
     StopHeld(g_introHeld, kIntroOwner, idx);
@@ -782,7 +798,8 @@ int Play(int idx, Kind kind, int forced = -1, Kind* playedOut = nullptr, uint32_
     // The hum (and Miku's music box and song) starts at any distance: it lasts minutes and the body may walk into
     // earshot. The spatial gain is 0 beyond the range and comes back inside it, as its position follows the body
     // each Tick.
-    if (!local && !WorldWide(kind) && !held) {
+    // Link's song music too (up to two minutes): the gain follows the body like the hum's (Tick).
+    if (!local && !WorldWide(kind) && !held && kind != kOcMusic) {
         const float dx = b.x - g_lx.load(std::memory_order_relaxed);
         const float dy = b.y - g_ly.load(std::memory_order_relaxed);
         const float dz = b.z - g_lz.load(std::memory_order_relaxed);
@@ -1206,6 +1223,7 @@ void PlayEventPick(Event e, int pick) {
     }
     const bool on = g_enabled.load(std::memory_order_relaxed);
     int played = -1;
+    if (kind == kOcSong) StopOcMusic(kLocalIdx);   // a new song replaces the last one's music
     if (on) {
         QueueWarm(Key(SkinOf(kLocalIdx)));
         played = Play(kLocalIdx, kind, pick);
@@ -1306,6 +1324,7 @@ void Tick() {
             StopHum(i);
             StopHeld(g_sleepHeld, kSleepOwner, i);
             StopHeld(g_songHeld, kSongOwner, i);
+            StopOcMusic(i);   // Link's song music is the old hero's (Kam 12-11: a character swap stops it)
             if (i != kLocalIdx) SetRemoteGlow(i, false);
         }
         // A new or changed skin is queued (or every skin, when voices have just come on), then one step per
@@ -1335,7 +1354,8 @@ void Tick() {
     for (int i = 0; i <= kLocalIdx; ++i) {
         Body& b = g_body[i];
         for (Voice& v : g_voices)   // the hums and a chatter line go where their body goes
-            if ((v.owner == (kLoopOwner | i) || v.owner == OwnerOf(kHum, i) || v.owner == (kChatOwner | i) ||
+            if ((v.owner == (kLoopOwner | i) || v.owner == OwnerOf(kHum, i) || v.owner == OwnerOf(kOcMusic, i) ||
+                 v.owner == (kChatOwner | i) ||
                  v.owner == (kChatAsideOwner | i)) &&
                 v.active.load(std::memory_order_acquire)) {
                 v.x = b.x; v.y = b.y; v.z = b.z;
@@ -1406,6 +1426,7 @@ void Tick() {
                 if (k - 1 == kSongStop) { StopHeld(g_songHeld, kSongOwner, i); continue; }
                 if (k - 1 == kGlowOn || k - 1 == kGlowOff) { SetRemoteGlow(i, k - 1 == kGlowOn); continue; }
                 if (k - 1 == kPowerDown) StopHum(i);   // before the checks that may keep its clip silent
+                if (k - 1 == kOcSong) StopOcMusic(i);  // a new song replaces the last one's music, near or far
                 // The punch is also seen: their puppet throws it, voices on or off, near or far. The sender's
                 // Super Saiyan skin (goku_kakarot_ssj_01) makes it the heavy one.
                 if (k - 1 == kPunch) {

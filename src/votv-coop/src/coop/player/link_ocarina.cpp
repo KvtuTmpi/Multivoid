@@ -17,6 +17,7 @@
 #include "coop/player/link_ocarina_host.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
+#include "coop/player/skin_effects.h"
 #include "coop/player/skin_registry.h"
 #include "coop/session/player_handshake.h"
 #include "coop/world/link_time_rewind.h"
@@ -61,6 +62,11 @@ constexpr float kFlashS = 1.2f;          // the matched notes flash this long, a
 // Fanfare lengths in ms (Suns, Storms, Epona, Zelda, Time, Saria, Healing) + a short beat.
 constexpr int64_t kSongFanfareMs[7] = {5190, 5360, 7790, 10170, 10220, 6400, 6120};
 constexpr int64_t kMusicBeatMs = 150;
+// Kam 12-11b: the music is the song's own, so it follows every matched song, whatever the host's effect answers (Zelda's
+// Lullaby with no door and the Song of Time with nothing to rewind used to stay silent). A new song replaces it.
+// Saria's Song: Link glows soft green for as long as its music plays (the clip's own length; this table when the clip
+// is not loaded here -- render_song_music.py's lengths).
+constexpr int64_t kMusicFallbackMs[7] = {58774, 45695, 129553, 43783, 73960, 35071, 30065};
 
 // --- songs: OoT's button patterns (decomp general.c), Healing from Majora's Mask --------------------------------------
 constexpr Note A = Note::A, D = Note::CDown, Rt = Note::CRight, L = Note::CLeft, U = Note::CUp;
@@ -101,6 +107,8 @@ int64_t g_flashUntil = 0;
 uint32_t g_seq = 0;
 int64_t g_musicAt = 0;          // the song's OoT track burst is due (0: none)
 int g_musicSong = 0;            // which song's track
+int64_t g_glowUntil = 0;        // Saria's green glow is on until then (0: off)
+void* g_glowPawn = nullptr;     // the body it is on
 int64_t g_lastTick = 0;
 
 // The HUD's copy, under its own lock (the render thread reads it).
@@ -157,6 +165,29 @@ void ClearStaff() {
     g_count = 0;
     g_matched = -1;
     g_flashUntil = 0;
+}
+
+void GlowOff(const char* why) {
+    if (g_glowUntil == 0) return;
+    g_glowUntil = 0;
+    void* pawn = g_glowPawn;
+    g_glowPawn = nullptr;
+    coop::hero_voice::PlayEvent(HV::GlowOff);
+    if (pawn && R::IsLive(pawn)) coop::skin_effects::SetLinkGlow(pawn, false);
+    UE_LOGI("link_ocarina: Saria's glow off (%s)", why);
+}
+
+void GlowOn(int64_t now) {
+    void* me = LocalMe();
+    if (!me) return;
+    int ms = coop::hero_voice::WorldClipMs(coop::local_body::LocalSkinName().c_str(), HV::OcMusic, N::kLinkSongSaria);
+    if (ms <= 0) ms = static_cast<int>(kMusicFallbackMs[N::kLinkSongSaria]);
+    if (g_glowPawn && g_glowPawn != me && R::IsLive(g_glowPawn)) coop::skin_effects::SetLinkGlow(g_glowPawn, false);
+    g_glowPawn = me;
+    g_glowUntil = now + ms;
+    coop::skin_effects::SetLinkGlow(me, true);
+    coop::hero_voice::PlayEvent(HV::GlowOn);
+    UE_LOGI("link_ocarina: Saria's glow on for %d ms", ms);
 }
 
 void TakeOut() {
@@ -231,7 +262,10 @@ void PlayNote(Note n) {
         if (std::memcmp(g_buf + g_count - 6, s.notes, sizeof(s.notes)) != 0) continue;
         g_matched = s.id;
         g_flashUntil = NowMs() + static_cast<int64_t>(kFlashS * 1000.f);
+        GlowOff("new song");                                  // the last song's music stops with its fanfare
         coop::hero_voice::PlayEventPick(HV::OcSong, s.id);   // the song's fanfare, for everyone near
+        g_musicSong = s.id;
+        g_musicAt = NowMs() + kSongFanfareMs[s.id < 7 ? s.id : 0] + kMusicBeatMs;
         UE_LOGI("link_ocarina: %s played", s.name);
         SendRequest(s.id);
         return;
@@ -319,8 +353,21 @@ void Tick() {
     }
     if (g_musicAt != 0 && now >= g_musicAt) {
         g_musicAt = 0;
-        if (link) coop::hero_voice::PlayEventPick(HV::OcMusic, g_musicSong);
+        if (link) {
+            coop::hero_voice::PlayEventPick(HV::OcMusic, g_musicSong);
+            if (g_musicSong == N::kLinkSongSaria) GlowOn(now);
+        }
     }
+    if (g_glowUntil != 0) {
+        if (!link) GlowOff("hero swapped");
+        else if (now >= g_glowUntil) GlowOff("music over");
+        else if (void* me = LocalMe(); me && me != g_glowPawn) {   // a new pawn: the glow moves to it
+            if (g_glowPawn && R::IsLive(g_glowPawn)) coop::skin_effects::SetLinkGlow(g_glowPawn, false);
+            g_glowPawn = me;
+            coop::skin_effects::SetLinkGlow(me, true);
+        }
+    }
+    if (!link) g_musicAt = 0;   // a swap before the music: none
     PublishHud();
     coop::link_bag::Tick(link);
     if (IsHostHere()) {
@@ -381,8 +428,7 @@ void OnResult(const N::LinkOcarinaPayload& p) {
     UE_LOGI("link_ocarina: slot %u's %s -> result %u", (unsigned)p.slot, SongName(p.song), (unsigned)p.result);
     if (p.slot != LocalSlot()) return;   // another Link's song: its sounds come as that body's cues
     if (p.result == N::kLinkResultOk) {
-        coop::hero_voice::PlayEventPick(HV::OcSparkle, 0);
-        if (p.song < 7) { g_musicSong = p.song; g_musicAt = NowMs() + kSongFanfareMs[p.song] + kMusicBeatMs; }
+        coop::hero_voice::PlayEventPick(HV::OcSparkle, 0);   // the music was queued at the match (PlayNote)
         return;
     }
     coop::hero_voice::PlayEventPick(HV::OcError, 0);
@@ -395,6 +441,7 @@ void OnResult(const N::LinkOcarinaPayload& p) {
 void OnDisconnect() {
     PutAway("disconnect");
     g_musicAt = 0;
+    GlowOff("disconnect");
     {
         std::lock_guard<std::mutex> lk(g_keyMu);
         g_keys.clear();

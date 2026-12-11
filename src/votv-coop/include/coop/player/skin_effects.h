@@ -42,6 +42,9 @@ void Apply(void* bodyActor, const std::string& skinName);
 // it back); a change to a non-Miku skin or the body's destroy drops it. HasMikuGlow is for the test log.
 void SetMikuGlow(void* bodyActor, bool on);
 bool HasMikuGlow(void* bodyActor);
+// Link's soft green glow (Kam 12-11: on for the whole of Saria's Song's music): the same state light, switched by
+// link_ocarina on his own body and by hero_voice's GlowOn/GlowOff cues on a Link's puppet; a non-Link skin drops it.
+void SetLinkGlow(void* bodyActor, bool on);
 
 // Tear the rig down before the body actor dies (destroys the face actor;
 // components go down with the actor). RemotePlayer::Destroy calls this right
