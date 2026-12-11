@@ -23,6 +23,7 @@ namespace E = ue_wrap::engine;
 namespace P = ue_wrap::profile;
 
 // ECollisionChannel / ECollisionResponse values (EngineTypes.h).
+constexpr uint8_t kChWorldStatic = 0;
 constexpr uint8_t kChWorldDynamic = 1;
 constexpr uint8_t kChPawn = 2;
 constexpr uint8_t kChVisibility = 3;
@@ -101,6 +102,7 @@ Body Add(void* actor, void* rootComp, float radiusCm, float halfHeightCm, float 
     CallU8(comp, L"SetCollisionResponseToAllChannels", L"NewResponse", host ? kRespBlock : kRespIgnore);
     if (!host) CallU8(comp, L"SetCollisionResponseToChannel", L"Channel", kChPawn, L"NewResponse", kRespBlock);
     CallU8(comp, L"SetCollisionResponseToChannel", L"Channel", kChVisibility, L"NewResponse", kRespIgnore);
+    CallU8(comp, L"SetCollisionResponseToChannel", L"Channel", kChWorldStatic, L"NewResponse", kRespIgnore);
     CallU8(comp, L"SetCollisionResponseToChannel", L"Channel", kChCamera, L"NewResponse", kRespIgnore);
     // His mesh keeps none of its own; the actor's own flag goes on so the capsule can collide at all.
     E::SetComponentCollisionEnabled(rootComp, 0);

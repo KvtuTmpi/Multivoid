@@ -4,7 +4,8 @@
 // Every peer adds one to its own copy, at the copy's spawn: no wire change. The HOST's capsule blocks everything
 // physical (the props it shoves are the host's own, and VotV's prop sync carries them to the clients); a CLIENT's
 // capsule blocks pawns only (its own player is held out of him), so a client never moves a prop on its own. Neither
-// blocks the Visibility or Camera traces (aim and use go past him), and neither affects the NavMesh (his own path
+// blocks WorldStatic (steps and walls never hold him) or the Visibility and Camera traces (aim and use go past
+// him), and neither affects the NavMesh (his own path
 // queries are not cut by his own body). The copy's skeletal mesh keeps no collision of its own. Off (no collision)
 // until Set turns it on: the visitors turn it on while they stand on the ground and off while they fly or hover.
 

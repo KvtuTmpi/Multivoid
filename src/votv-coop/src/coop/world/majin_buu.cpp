@@ -763,9 +763,35 @@ constexpr int64_t kUnsweptMs = 1000;         // stuck on a path: the NavMesh's o
 // his sides at the same heights push him off anything nearer than his real body radius (belly + cape, measured from
 // his mesh's bounds at spawn). Rays on both sides cancel where the walls are equal, so in a narrow hall he walks its
 // middle instead of hugging one side.
-constexpr float kSweepUpsCm[] = {40.f, 100.f, 160.f};   // knees (static only), belly, chest -- over his feet
-constexpr float kBodyRadiusDefaultCm = 65.f;  // his belly + cape spread when the bounds do not read
-constexpr float kBodyRadiusMinCm = 50.f, kBodyRadiusMaxCm = 80.f;
+// Kam 12-11 (2) ("Stuck on the stairs"): the bounds are padded (depth 83 cm read, held at the old 80 cap), so he could
+// not reach a path point at the top of the outside stairwell -- KeepClear pushed him back off the low side walls harder
+// than he walks. Now: the radius is 75% of the bounds' depth, 50-65 cm; KeepClear never pushes against his walk (only
+// sideways or on), a point is passed as near as the push allows, the step sweep is measured from the higher floor
+// (a stair's riser is not a wall), and no progress for kNarrowAfterMs drops him to the old narrow test for a while.
+constexpr float kSweepUpsCm[] = {45.f, 100.f, 160.f};   // knees (static only), belly, chest -- over the higher floor
+constexpr float kBodyRadiusDefaultCm = 60.f;  // his belly + cape spread when the bounds do not read
+constexpr float kBodyRadiusMinCm = 50.f, kBodyRadiusMaxCm = 65.f;
+constexpr float kBodyRadiusOfBounds = 0.75f;  // the bounds' depth is padded: this much of it is his body
+// Kam 12-11 (3) ("Give gim jump checks if he is stuck for too long and relocation checks"): walking with under
+// kStuckMovedCm of progress, the recovery escalates -- 2 s: the old narrow test (belly line, no side push); 4 s: a hop
+// up and on along his way; 8 s: a float to the next clear spot ahead on his path (floor under it, room for his body,
+// no player there). The hop and the float are eased arcs of g_c.pos, so the pose stream carries them to every peer.
+constexpr int64_t kNarrowAfterMs = 2000;
+constexpr int64_t kNarrowForMs = 4000;        // the narrow test this long once it starts
+constexpr int64_t kHopAfterMs = 4000;
+constexpr int64_t kRelocateAfterMs = 8000;
+constexpr float kHopUpCm = 100.f, kHopOnCm = 100.f;
+constexpr int64_t kHopMs = 700;
+constexpr float kFloatUpCm = 150.f;           // the relocation's arc
+constexpr int64_t kFloatMs = 900;
+constexpr float kRoomCm = 35.f;               // a relocation spot: no wall nearer than this at his belly
+int64_t g_narrowUntil = 0;                    // NowMs: the narrow test until then
+int64_t g_progAt = 0;                         // NowMs of the last real progress (0: not walking)
+int64_t g_lastWalkAt = 0;                     // NowMs of the last WalkStep (a gap restarts the stuck clock)
+Pt g_progFrom{};
+bool g_hopDone = false;                       // this stuck spell's hop was taken
+struct Arc { bool on = false; Pt from{}, to{}; float up = 0.f; int64_t at = 0, ms = 0; };
+Arc g_arc;
 constexpr float kClearDirsDeg[] = {60.f, 90.f, 120.f, -60.f, -90.f, -120.f};   // KeepClear's rays, from his forward
 constexpr float kClearSpeedCmS = 250.f;       // the most KeepClear moves him in a second
 constexpr int64_t kClearEveryMs = 33;         // KeepClear's rays at most this often
@@ -825,13 +851,16 @@ bool StepBlocked(const Pt& from, const Pt& to, float* nx = nullptr, float* ny = 
     const uint8_t statDyn[] = {0, 1};
     const float s = middleOnly ? 0.f : SweepSideCm();
     const float side[] = {0.f, s, -s};
+    const bool narrow = NowMs() < g_narrowUntil;   // the stuck fallback: the belly line alone, as before
+    const float baseZ = (std::max)(from.z, to.z);   // over the higher floor: a stair's riser is not a wall
     for (int k = 0; k < (middleOnly ? 1 : 3) * 3; ++k) {
         const int i = k / 3;
+        if (narrow && k % 3 != 1) continue;
         const float up = kSweepUpsCm[k % 3];
         const float o = side[i];
         const float px = -dy * o, py = dx * o;
-        const ue_wrap::FVector a{from.x + px, from.y + py, from.z + up};
-        const ue_wrap::FVector b{to.x + dx * lookCm + px, to.y + dy * lookCm + py, to.z + up};
+        const ue_wrap::FVector a{from.x + px, from.y + py, baseZ + up};
+        const ue_wrap::FVector b{to.x + dx * lookCm + px, to.y + dy * lookCm + py, baseZ + up};
         ue_wrap::trace::Hit h;
         if (!ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, k % 3 == 0 ? 1 : 2, ignore, nIgnore, &h) ||
             !h.blocked)
@@ -916,8 +945,9 @@ bool WalkStepInner(const Pt& to, int64_t dtMs, bool onNav) {
 // at his knees (static), belly and chest (static + dynamic); each hit nearer than the radius pushes him away by the
 // difference. Opposite walls cancel, so a hall narrower than his body keeps him on its middle line. The push is capped
 // at kClearSpeedCmS and not taken into a wall (the middle sweep). The food he walks to is ignored.
-void KeepClear() {
+void KeepClear(float walkX, float walkY) {
     const int64_t now = NowMs();
+    if (now < g_narrowUntil) { g_clearCm = 0.f; return; }
     if (now - g_clearAt < kClearEveryMs) return;
     const int64_t dt = g_clearAt == 0 ? kClearEveryMs : (std::min<int64_t>)(now - g_clearAt, 200);
     g_clearAt = now;
@@ -955,6 +985,16 @@ void KeepClear() {
     // six rays, three a side: the sum is about three times one side's overlap
     pushX /= 3.f;
     pushY /= 3.f;
+    // Kam 12-11 (2): never against his walk -- the part of the push back along it is dropped, so a wall by a path
+    // point or a stairwell narrower than him slows nothing; he only slides sideways off the walls (or on).
+    if (const float wl = std::sqrt(walkX * walkX + walkY * walkY); wl > 0.01f) {
+        const float ux = walkX / wl, uy = walkY / wl;
+        const float along = pushX * ux + pushY * uy;
+        if (along < 0.f) {
+            pushX -= along * ux;
+            pushY -= along * uy;
+        }
+    }
     float len = std::sqrt(pushX * pushX + pushY * pushY);
     g_clearCm = len;
     if (len < 0.5f) return;
@@ -971,9 +1011,144 @@ void KeepClear() {
     if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
 }
 
+// The arc's place now; false once it has landed (his feet put on the floor under it).
+bool ArcTick(int64_t now) {
+    if (!g_arc.on) return false;
+    const float t = (std::min)(1.f, static_cast<float>(now - g_arc.at) / static_cast<float>(g_arc.ms));
+    const float e = t * t * (3.f - 2.f * t);
+    g_c.pos.x = g_arc.from.x + (g_arc.to.x - g_arc.from.x) * e;
+    g_c.pos.y = g_arc.from.y + (g_arc.to.y - g_arc.from.y) * e;
+    g_c.pos.z = g_arc.from.z + (g_arc.to.z - g_arc.from.z) * e + g_arc.up * std::sin(t * 3.14159265f);
+    if (t < 1.f) return true;
+    g_arc.on = false;
+    float z = 0.f;
+    if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
+    return false;
+}
+
+void StartArc(const Pt& to, float up, int64_t ms, int64_t now) {
+    g_arc = Arc{true, g_c.pos, to, up, now, ms};
+    if (Dist2D(g_c.pos, to) > 5.f) g_c.yaw = YawTo(g_c.pos, to);
+}
+
+// A belly-high line between two points is clear of walls (WorldStatic + WorldDynamic, players and himself ignored).
+bool LineClear(const Pt& a, const Pt& b, float up) {
+    void* ctx = WorldCtx();
+    if (!ctx) return false;
+    void* ignore[coop::players::kMaxPeers + 1];
+    int nIgnore = coop::players::Registry::Get().LiveBodies(ignore, coop::players::kMaxPeers);
+    if (ActorLive()) ignore[nIgnore++] = g_c.actor;
+    const uint8_t statDyn[] = {0, 1};
+    ue_wrap::trace::Hit h;
+    const ue_wrap::FVector fa{a.x, a.y, a.z + up}, fb{b.x, b.y, b.z + up};
+    return ue_wrap::trace::LineHitForObjects(ctx, fa, fb, statDyn, 2, ignore, nIgnore, &h) && !h.blocked;
+}
+
+// A spot he may be put on: the NavMesh's point near `p`, a floor under it, no wall within kRoomCm at his belly or
+// chest in eight ways, a clear line down from over his head (not inside anything), and no player within his body.
+bool RoomAt(const Pt& p, Pt& out) {
+    void* ctx = WorldCtx();
+    if (!ctx) return false;
+    ue_wrap::FVector nav{p.x, p.y, p.z};
+    const ue_wrap::FVector ext{100.f, 100.f, 200.f};
+    if (!E::ProjectToNav(ctx, ue_wrap::FVector{p.x, p.y, p.z}, ext, &nav)) nav = ue_wrap::FVector{p.x, p.y, p.z};
+    Pt c{nav.X, nav.Y, nav.Z};
+    float z = 0.f;
+    if (!FloorZ(c, z)) return false;
+    c.z = z;
+    if (!LineClear(Pt{c.x, c.y, c.z + 230.f}, c, 20.f)) return false;   // from over his head down to his knees
+    for (int i = 0; i < 8; ++i) {
+        const float a = static_cast<float>(i) * 0.78539816f;
+        const Pt e{c.x + std::cos(a) * kRoomCm, c.y + std::sin(a) * kRoomCm, c.z};
+        if (!LineClear(c, e, 100.f) || !LineClear(c, e, 160.f)) return false;
+    }
+    for (const Target& t : LivePlayers())
+        if (Dist2D(t.at, c) < g_bodyRadiusCm + 40.f && std::fabs(t.at.z - 90.f - c.z) < 200.f) return false;
+    out = c;
+    return true;
+}
+
+// The relocation: the next clear spot on his way -- the path's points from the one he is on, then the goal; each
+// tried at 1/2, 3/4 of the way to it and at itself, with a clear line to it at his chest. False when none has room.
+bool Relocate(const Pt& goal, int64_t now) {
+    std::vector<Pt> tries;
+    if (g_nav.ok)
+        for (int i = g_nav.idx; i < static_cast<int>(g_nav.pts.size()) && tries.size() < 12; ++i)
+            tries.push_back(g_nav.pts[i]);
+    tries.push_back(goal);
+    for (const Pt& p : tries)
+        for (const float f : {0.5f, 0.75f, 1.f}) {   // nearer first
+            const Pt q{g_c.pos.x + (p.x - g_c.pos.x) * f, g_c.pos.y + (p.y - g_c.pos.y) * f,
+                       g_c.pos.z + (p.z - g_c.pos.z) * f};
+            if (Dist2D(q, g_c.pos) < kStuckMovedCm) continue;
+            Pt at{};
+            if (!RoomAt(q, at) || !LineClear(g_c.pos, at, 120.f)) continue;   // never floated through a wall
+            StartArc(at, kFloatUpCm, kFloatMs, now);
+            g_nav.blocked = true;   // a fresh path from where he lands
+            UE_LOGW("majin_buu: stuck %lld ms at (%.0f,%.0f,%.0f) -- he floats over to (%.0f,%.0f,%.0f)",
+                    static_cast<long long>(kRelocateAfterMs), g_c.pos.x, g_c.pos.y, g_c.pos.z, at.x, at.y, at.z);
+            return true;
+        }
+    UE_LOGW("majin_buu: stuck %lld ms at (%.0f,%.0f,%.0f) -- no clear spot on his way to float to; tried %zu",
+            static_cast<long long>(kRelocateAfterMs), g_c.pos.x, g_c.pos.y, g_c.pos.z, tries.size() * 3);
+    return false;
+}
+
 bool WalkStep(const Pt& to, int64_t dtMs, bool onNav = false) {
-    const bool there = WalkStepInner(to, dtMs, onNav);
-    KeepClear();
+    const int64_t now = NowMs();
+    if (g_lastWalkAt == 0 || now - g_lastWalkAt > 500) {   // a new walk (or one after a pause): a fresh stuck clock
+        g_progAt = now;
+        g_progFrom = g_c.pos;
+        g_hopDone = false;
+        if (g_arc.on && now - g_lastWalkAt > 500) {          // an arc left mid-air: put him down where he is
+            g_arc.on = false;
+            float z = 0.f;
+            if (FloorZ(g_c.pos, z)) g_c.pos.z = z;
+        }
+    }
+    g_lastWalkAt = now;
+    if (ArcTick(now)) return false;
+    const Pt before = g_c.pos;
+    bool there = WalkStepInner(to, dtMs, onNav);
+    KeepClear(to.x - before.x, to.y - before.y);
+    // a goal KeepClear holds him off (by a wall) counts as reached as near as the push allows
+    if (!there && Dist2D(g_c.pos, to) <= kPathPointCm + (std::min)(g_clearCm, g_bodyRadiusCm)) there = true;
+    // the stuck recovery (Kam 12-11 (3)), by how long he has walked without kStuckMovedCm of progress
+    if (there || Dist2D(g_c.pos, g_progFrom) >= kStuckMovedCm) {
+        g_progAt = now;
+        g_progFrom = g_c.pos;
+        g_hopDone = false;
+        return there;
+    }
+    const int64_t stuck = now - g_progAt;
+    if (stuck >= kNarrowAfterMs && now >= g_narrowUntil && stuck < kNarrowAfterMs + kNarrowForMs) {
+        g_narrowUntil = now + kNarrowForMs;
+        UE_LOGW("majin_buu: no progress for %lld ms at (%.0f,%.0f,%.0f) -- the narrow wall test (belly line, no side "
+                "push) for %lld ms", static_cast<long long>(stuck), g_c.pos.x, g_c.pos.y, g_c.pos.z,
+                static_cast<long long>(kNarrowForMs));
+    }
+    if (stuck >= kHopAfterMs && !g_hopDone) {
+        g_hopDone = true;
+        const float dx = to.x - g_c.pos.x, dy = to.y - g_c.pos.y;
+        const float d = std::sqrt(dx * dx + dy * dy);
+        Pt land = g_c.pos;   // straight up when the way on is not clear
+        if (d > 1.f) {
+            const float on = (std::min)(kHopOnCm, d);
+            const Pt fwd{g_c.pos.x + dx / d * on, g_c.pos.y + dy / d * on, g_c.pos.z};
+            float z = 0.f;
+            if (LineClear(g_c.pos, fwd, kHopUpCm + 60.f) && FloorZ(fwd, z) && std::fabs(z - g_c.pos.z) < 150.f)
+                land = Pt{fwd.x, fwd.y, z};
+        }
+        StartArc(land, kHopUpCm, kHopMs, now);
+        UE_LOGW("majin_buu: stuck %lld ms at (%.0f,%.0f,%.0f) -- he hops %s", static_cast<long long>(stuck), g_c.pos.x,
+                g_c.pos.y, g_c.pos.z, Dist2D(land, g_c.pos) > 1.f ? "up and on along his way" : "straight up");
+    }
+    if (stuck >= kRelocateAfterMs) {
+        Relocate(to, now);
+        g_progAt = now;          // the clock starts over from here, landed or not (the next spell hops again)
+        g_progFrom = g_c.pos;
+        g_hopDone = false;
+    }
     return there;
 }
 
@@ -1177,7 +1352,8 @@ void SpawnCopy(const Pt& feet) {
     // Kam 12-11: his body's real half width for the walls and his capsule -- the bounds' depth (Y: the mesh faces +Y,
     // the actor not turned yet, so his arms spread on X), belly and cape, held to a sane band.
     g_bodyRadiusCm = kBodyRadiusDefaultCm;
-    if (std::isfinite(ext.Y) && ext.Y > 5.f) g_bodyRadiusCm = (std::max)(kBodyRadiusMinCm, (std::min)(kBodyRadiusMaxCm, ext.Y));
+    if (std::isfinite(ext.Y) && ext.Y > 5.f)
+        g_bodyRadiusCm = (std::max)(kBodyRadiusMinCm, (std::min)(kBodyRadiusMaxCm, ext.Y * kBodyRadiusOfBounds));
     UE_LOGI("majin_buu: his body radius %.0f cm (bounds half extents x %.0f y %.0f)", g_bodyRadiusCm, ext.X, ext.Y);
     LoadAnims();
     g_c.shownClip = 0xFF;
