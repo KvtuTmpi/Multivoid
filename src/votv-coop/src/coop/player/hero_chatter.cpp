@@ -341,7 +341,11 @@ void LoadData() {
                              upScene.rfind("HJ_CLAP_", 0) == 0 || EndsWith(upScene, "_FIGHT") ||
                              upScene.rfind("TETO_", 0) == 0 || upScene.rfind("YAM_", 0) == 0 ||
                              upScene.rfind("YD_", 0) == 0 || upScene.rfind("SS_", 0) == 0 ||
-                             upScene.rfind("JT_", 0) == 0;   // jack_calls' JT_* (its JackShop CallLine carries indexes)
+                             upScene.rfind("JT_", 0) == 0 ||   // jack_calls' JT_* (its JackShop CallLine carries indexes)
+                             // vegeta_drop's VEG_* / CELL_SECRET* (its Line cue carries a scene id + arc, and it looks
+                             // VEG_MEET_<HERO>_<NN> up by name here): before this, the 16+ character ones (VEG_MEET_MIKU_01..,
+                             // CELL_SECRET_REPLY) were all dropped at load -- 171 WARN lines a load in Kam's 12-12 log.
+                             upScene.rfind("VEG_", 0) == 0 || upScene.rfind("CELL_SECRET", 0) == 0;
         // 40 s: Jack's JT_FIRST 9 runs 33.3 s, Goku's YAM_TALK_1 4 26.9 s (Kam's own lines); hero_voice's ChatLoad takes
         // chatter clips that long (its long-clip limit).
         if (l.scene.empty() || (l.scene.size() >= N::kHeroChatSceneMax && !evScene) || l.scene.size() > 48 || l.order < 1 || l.order > 255 ||

@@ -113,6 +113,22 @@ void EnsureOpen() {
             } else {
                 wcscat_s(prev, L".prev");
             }
+            // One more generation (<name>.prev2.log): a crashed run's log survived only one relaunch,
+            // so the 12-11 crashes (PhysX AV, ResizeBuffers fatal) had no log left by 12-12. Only
+            // shifted when a live log exists to rotate; if a running writer holds it, .prev is left
+            // empty and its old content stays in .prev2.
+            if (::GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) {
+                wchar_t prev2[MAX_PATH] = {};
+                wcscpy_s(prev2, prev);
+                const size_t p2len = wcslen(prev2);
+                if (p2len > 4 && _wcsicmp(prev2 + p2len - 4, L".log") == 0) {
+                    prev2[p2len - 4] = L'\0';
+                    wcscat_s(prev2, L"2.log");
+                } else {
+                    wcscat_s(prev2, L"2");
+                }
+                ::MoveFileExW(prev, prev2, MOVEFILE_REPLACE_EXISTING);   // no prev yet: fails, nothing lost
+            }
             if (::MoveFileExW(path, prev, MOVEFILE_REPLACE_EXISTING)) wcscpy_s(g_prevPath, prev);
             g_file = OpenShared(path);
             if (g_file) wcscpy_s(g_livePath, path);

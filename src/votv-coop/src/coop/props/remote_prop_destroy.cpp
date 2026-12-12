@@ -36,6 +36,7 @@
 
 #include <algorithm>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace coop::remote_prop {
@@ -249,9 +250,17 @@ DestroyApply OnDestroyImpl_(const coop::net::PropDestroyPayload& payload, void* 
             // applies a deferred destroy is client-only, so on the host it is always this no-op.
             if (coop::prop_element_tracker::SessionIsHost() ||
                 coop::join_membership_sweep::HasLoadTailQuiesced()) {
-                UE_LOGI("remote_prop::OnDestroy: key '%ls' eid=%u no local actor in STEADY state (the host, or load tail "
-                        "quiesced) -- no-op drop (nothing to destroy; not a before-load race; no perpetual defer)",
-                        keyW.c_str(), payload.elementId);
+                // One line per key, then every 25th repeat: Kam's 12-12 host log has 11 keys re-sent ~81
+                // times each by the client (891 identical lines). The count stays in the line so the loop
+                // is still visible. Game thread (the caller asserts it); the map is cleared at 4096 keys.
+                static std::unordered_map<std::wstring, uint32_t> s_noopSeen;
+                if (s_noopSeen.size() >= 4096) s_noopSeen.clear();
+                const uint32_t seen = ++s_noopSeen[keyW + L"#" + std::to_wstring(payload.elementId)];
+                if (seen == 1 || seen % 25 == 0)
+                    UE_LOGI("remote_prop::OnDestroy: key '%ls' eid=%u no local actor in STEADY state (the host, or load "
+                            "tail quiesced) -- no-op drop (nothing to destroy; not a before-load race; no perpetual "
+                            "defer) [from slot %d; seen %u time(s); repeats logged every 25th]",
+                            keyW.c_str(), payload.elementId, senderSlot, seen);
                 return DestroyApply::NotFound;
             }
             // Pre-quiescence, a genuine before-load race: hand the destroy to the drain-edge order

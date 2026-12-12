@@ -18,6 +18,7 @@
 #include "ue_wrap/core/types.h"     // FTransform (SpawnMirror)
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -92,11 +93,29 @@ bool IsAtv(void* obj) {
 
 size_t ForEachAtv(void (*fn)(void* ctx, void* actor, int32_t idx), void* ctx) {
     if (!fn) return 0;
-    // The classes first: the instance walk does not run from inside the class walk.
-    std::vector<void*> classes;
-    object_index::ForEachClass([](void* c, void* cls, void* anyInstance) {
-        if (IsAtv(anyInstance)) static_cast<std::vector<void*>*>(c)->push_back(cls);
-    }, &classes);
+    // The classes first: the instance walk does not run from inside the class walk. The class walk
+    // (IsAtv on one instance of every class) was ~1.5 ms a call, and atv_trunk_sync's host poll and
+    // link_ocarina call this every second (Kam's 12-12 log: 4601 [WALK-TIME] sync:atv_trunk lines,
+    // avg 1511 us). The list is kept while the index's class set and the ATV class stand still
+    // (ClassSetVersion moves when a class gains its first instance or loses its last, so an
+    // unloaded class leaves the list first), and rebuilt at least every 10 s besides. Game thread.
+    static std::vector<void*> s_classes;
+    static uint64_t s_classSet = UINT64_MAX;
+    static void* s_atvCls = nullptr;
+    static std::chrono::steady_clock::time_point s_builtAt{};
+    const uint64_t classSet = object_index::ClassSetVersion();
+    void* const atvCls = AtvClass();
+    const auto now = std::chrono::steady_clock::now();
+    if (classSet != s_classSet || atvCls != s_atvCls || now - s_builtAt > std::chrono::seconds(10)) {
+        s_classes.clear();
+        object_index::ForEachClass([](void* c, void* cls, void* anyInstance) {
+            if (IsAtv(anyInstance)) static_cast<std::vector<void*>*>(c)->push_back(cls);
+        }, &s_classes);
+        s_classSet = classSet;
+        s_atvCls = atvCls;
+        s_builtAt = now;
+    }
+    const std::vector<void*> classes = s_classes;   // a copy: fn may reach back in here
     struct Walk { void (*fn)(void*, void*, int32_t); void* ctx; size_t loading; } walk{fn, ctx, 0};
     for (void* cls : classes) {
         object_index::ForEachInstance(cls, [](void* p, void* obj, int32_t idx) {
