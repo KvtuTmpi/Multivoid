@@ -112,6 +112,7 @@
 #include "coop/interactables/grime_sync.h"
 #include "coop/interactables/interactable_sync.h"
 #include "coop/player/hero_chatter.h"
+#include "coop/world/story_reactions.h"
 #include "coop/player/hero_voice.h"
 #include "coop/interactables/atv_part_intent.h"  // a client's work on an ATV's wheels, spare and battery
 #include "coop/interactables/atv_passenger.h"
@@ -289,6 +290,7 @@ void Install(coop::net::Session& session) {
     coop::ambient_fixture_sync::Install(&session);  // the host's dirt holes and beehive branches
     coop::event_cue_sync::Install(&session);  // cosmetic emitter cues: the host's runEvent watch and its emitter-birth listener send them, the client replays
     coop::event_fire_sync::Install(&session);  // scheduled events: the host's runEvent/runSpecialEvent watches -> EventFire; client hold + policy replay
+    coop::story_reactions::Install(&session);  // HOST: the heroes' EV_ lines on a story event (its own runEvent watch)
     coop::event_active_sync::Install(&session);  // the host's setEvent watch: begin/end edges; the join snapshot reads the game's registry
     coop::creature_event_relay::Install(&session);  // a creature's setEvent: the host's count per creature, applied to its mirror on a client
     coop::npc_mirror_brain::Install();  // a parked family's mirrors: the graph watches and the end of a mirror's mark

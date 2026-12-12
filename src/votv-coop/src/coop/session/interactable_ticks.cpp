@@ -34,6 +34,7 @@
 #include "coop/voice/voice_chat.h"
 #include "coop/world/daily_task_sync.h"
 #include "coop/world/email_sync.h"
+#include "coop/world/story_reactions.h"
 #include "ue_wrap/core/walk_timer.h"
 
 namespace coop::interactable_ticks {
@@ -62,6 +63,7 @@ void Tick() {
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:voice"}; coop::voice_chat::Tick(); }  // voice frame pump (mic drain -> send; inbox -> jitter; positions; state edges)
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:hero_voice"}; coop::hero_voice::Tick(); }  // hero skin voices: clip warm-up, then the cues the poses recorded
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:hero_chatter"}; coop::hero_chatter::Tick(); }  // hero chatter: HOST picks who talks and cues the lines; every peer plays them
+    { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:story_reactions"}; coop::story_reactions::Tick(); }  // HOST: the heroes' EV_ reactions to a story event, one queue
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:goku_quirks"}; coop::goku_quirks::Tick(); }  // Goku skin: punch strength, daily Super Saiyan save
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:miku_quirks"}; coop::miku_quirks::Tick(); }  // Miku skin: music box, wake alarm, PoPiPo run
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:link_ocarina"}; coop::link_ocarina::Tick(); }  // Link skin: the locked ocarina slot, the staff and songs, the bag; HOST the Song of Time history

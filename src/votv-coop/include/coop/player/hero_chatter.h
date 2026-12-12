@@ -48,4 +48,10 @@ struct EventLine {
 };
 bool FindEventLine(const std::string& scene, int order, EventLine& out);
 
+// For story_reactions (EV_* scenes, Kam 12-12; KindOf keeps them out of every pick here). HOST only, false elsewhere.
+// Busy: a chatter scene runs (its lines, up to the last one's end). HostHero: peer slot `slot` is live in the world
+// and wears a hero role (GOKU, MIKU, JACK, LINK) -- that role and where the body stood at the last 1 s read. Game thread.
+bool Busy();
+bool HostHero(int slot, std::string& role, float& x, float& y, float& z);
+
 }  // namespace coop::hero_chatter

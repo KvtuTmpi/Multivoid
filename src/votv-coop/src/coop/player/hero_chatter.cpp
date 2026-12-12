@@ -26,6 +26,7 @@
 #include "coop/text/utf8_codec.h"
 #include "coop/world/perfect_cell.h"
 #include "coop/world/vegeta_drop.h"
+#include "coop/world/story_reactions.h"
 #include "coop/world/weather_rain.h"
 
 #include "ue_wrap/core/hot_path_guard.h"
@@ -267,6 +268,7 @@ Kind KindOf(const std::string& id) {
     if (u.rfind("VEG_", 0) == 0) return Kind::Event;
     if (u.rfind("CELL_SECRET", 0) == 0) return Kind::Event;   // vegeta_drop's Cell secret (Kam 12-11)
     if (u.rfind("BUU_", 0) == 0) return Kind::Event;          // majin_buu's visit (Kam 12-11; BUU_VOICE_TEST too)
+    if (u.rfind("EV_", 0) == 0) return Kind::Event;           // story_reactions' story-event lines (Kam 12-12)
     if (u.rfind("PK_", 0) == 0) return Kind::Event;           // vegeta_drop's Piccolo + Krillin visit (Kam 12-11)
     if (u.rfind("NIGHT_", 0) == 0) return Kind::Night;
     if (u.rfind("SIGNAL_", 0) == 0) return Kind::Signal;
@@ -322,7 +324,9 @@ void LoadData() {
         l.file = r[3];
         l.durMs = std::atoi(r[4].c_str());
         l.text = r[5];
-        if (l.scene.empty() || l.scene.size() >= N::kHeroChatSceneMax || l.order < 1 || l.order > 255 ||
+        // An EV_ scene never goes on the wire by name (story_reactions sends "EV#<index>"): it may be longer.
+        const bool evScene = Upper(l.scene).rfind("EV_", 0) == 0;
+        if (l.scene.empty() || (l.scene.size() >= N::kHeroChatSceneMax && !evScene) || l.scene.size() > 48 || l.order < 1 || l.order > 255 ||
             l.role.empty() || !SafeFile(l.file) || l.durMs <= 0 || l.durMs > 20000) {
             UE_LOGW("hero_chatter: chatter.tsv row '%s' %s is malformed -- skipped", r[0].c_str(), r[1].c_str());
             continue;
@@ -978,11 +982,13 @@ void Tick() {
                 EndConv(now, "a story event");
             }
         } else if (on) {
-            HostNight(now);
-            HostRain(now);
-            HostSignal(now);
-            HostCell(now);
-            HostKills(now);
+            if (!coop::story_reactions::Busy()) {   // a story-event reaction plays first (the Jigsaw rule)
+                HostNight(now);
+                HostRain(now);
+                HostSignal(now);
+                HostCell(now);
+                HostKills(now);
+            }
         } else if (g_conv.on) {
             EndConv(now, "hero_chatter turned off");
         }
@@ -990,7 +996,7 @@ void Tick() {
     }
     if (now >= g_nextCheck) {
         g_nextCheck = now + kCheckMs;
-        if (RowOn() && !HV::StoryActive()) {
+        if (RowOn() && !HV::StoryActive() && !coop::story_reactions::Busy()) {
             HostBanter(now);
             HostSolos(now);
         }
@@ -1000,6 +1006,10 @@ void Tick() {
 
 void OnCue(const coop::net::HeroChatPayload& p) {
     UE_ASSERT_GAME_THREAD("hero_chatter::OnCue");
+    if (coop::story_reactions::IsCue(p)) {   // a story-event reaction line ("EV#<scene>"): its own aside path
+        coop::story_reactions::OnCue(p);
+        return;
+    }
     if (IsHost()) return;   // the host plays its own lines as it sends them
     if (p.order == 0) {
         HV::ChatStop();
@@ -1017,6 +1027,19 @@ void OnCue(const coop::net::HeroChatPayload& p) {
     }
     if (p.speaker >= kMaxPeers) return;
     PlayLine(*l, p.speaker);
+}
+
+bool Busy() { return IsHost() && g_conv.on; }
+
+bool HostHero(int slot, std::string& role, float& x, float& y, float& z) {
+    if (!IsHost() || slot < 0 || slot >= kMaxPeers) return false;
+    const Player& p = g_p[slot];
+    if (!p.live || p.role.empty()) return false;
+    role = p.role;
+    x = p.at.x;
+    y = p.at.y;
+    z = p.at.z;
+    return true;
 }
 
 }  // namespace coop::hero_chatter
