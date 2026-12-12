@@ -46,6 +46,8 @@ void OnDisconnect();    // the session ended: every call and schedule dropped
 void OnReliable(const coop::net::JackShopPayload& p, int senderSlot);
 // HOST: slot `target`'s hunter Loader ended (hyperion_bots), `lead` kJackCallLead*.
 void HostLoaderEnded(uint8_t target, uint8_t lead);
+// HOST: some Tim's call rings or is in progress (Kam 12-12: other Hyperion lines wait, never talk over the Boss).
+bool HostCallBusy();
 
 // The Boss in the ECHO menu (this peer's own Jack).
 struct Boss {

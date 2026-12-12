@@ -826,6 +826,12 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
     }
 }
 
+bool HostCallBusy() {
+    for (const HostTim& t : g_tim)
+        if (t.phase == kHRinging || t.phase == kHCall) return true;
+    return false;
+}
+
 void HostLoaderEnded(uint8_t target, uint8_t lead) {
     if (target >= kMaxPeers) return;
     HostTim& t = g_tim[target];

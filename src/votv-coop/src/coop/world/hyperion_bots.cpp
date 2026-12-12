@@ -726,6 +726,13 @@ void TickSays(int64_t now) {
     if (g_says.empty()) return;
     Say& y = g_says.front();
     if (now < y.due) return;
+    // Kam 12-12: a Loader bought mid-call talked over Jack's call. While any Tim's call rings or runs, every queued
+    // line waits (its wait clock held, so a long call never drops it).
+    if (coop::jack_calls::HostCallBusy()) {
+        for (Say& s : g_says)
+            if (s.due < now) s.due = now;
+        return;
+    }
     if (now - y.due > y.maxWait) {
         const uint32_t g = y.group;
         if (y.scene == kSCOrderBad || y.scene == kSCWanderOff) ReleaseWander(y.bot, now);   // never got a turn: it goes anyway
