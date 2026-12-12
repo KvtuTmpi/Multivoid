@@ -59,5 +59,8 @@ void* NearestBed(const FVector& from);
 // Reflected gamemode.sleep(bed, dropItem=false, ignoreRagdoll=true) -- the
 // native entry incl. its validation gates (event/hunger/ragdoll aborts).
 bool CallSleep(void* bed);
+// Reflected gamemode.wakeup() -- the game's own end of a sleep (what its events and the alarm call), its parameters
+// left at zero. False when the gamemode or the verb is not there. Game thread.
+bool CallWakeup();
 
 }  // namespace ue_wrap::sleep

@@ -34,6 +34,7 @@
 #include "coop/world/perfect_cell.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/visitor_light.h"
+#include "coop/world/yamcha_visit.h"
 
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
@@ -972,7 +973,7 @@ void TrackWorld(int64_t now) {
 
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-           HV::StoryActive();
+           coop::yamcha_visit::Active() || HV::StoryActive();
 }
 
 void PollTest(int64_t now) {

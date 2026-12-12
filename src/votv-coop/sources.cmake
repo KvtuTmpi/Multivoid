@@ -171,6 +171,7 @@ set(VOTVCOOP_SOURCES
     src/coop/items/radio_walkie.cpp
     src/coop/items/atv_fuel_test.cpp
     src/coop/player/goku_quirks.cpp
+    src/coop/player/goku_kit.cpp
     src/coop/player/miku_quirks.cpp
     src/coop/player/link_ocarina.cpp
     src/coop/player/link_ocarina_host.cpp
@@ -311,6 +312,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/vegeta_drop.cpp
     src/coop/world/majin_buu.cpp
     src/coop/world/teto_visit.cpp
+    src/coop/world/yamcha_visit.cpp
     src/coop/world/jack_actors.cpp
     src/coop/world/moonshot.cpp
     src/coop/world/hyperion_bots.cpp

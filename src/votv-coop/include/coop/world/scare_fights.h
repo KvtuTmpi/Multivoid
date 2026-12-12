@@ -38,5 +38,8 @@ void OnLocalSwing(void* player);
 void OnWire(const coop::net::VegetaEventPayload& p, uint8_t senderSlot);
 // A ki blow by the local Goku (a later Kamehameha): every scare within `radiusCm` of (x, y, z) takes `damage` punches.
 void OnLocalKiHit(float x, float y, float z, float radiusCm, float damage);
+// A ki beam by the local Goku (goku_kit's Kamehameha, Kam 12-12 Update 7): every scare within `radiusCm` of the segment
+// from (ax, ay, az) to (bx, by, bz) takes `damage` punches, once each.
+void OnLocalKiBeam(float ax, float ay, float az, float bx, float by, float bz, float radiusCm, float damage);
 
 }  // namespace coop::scare_fights

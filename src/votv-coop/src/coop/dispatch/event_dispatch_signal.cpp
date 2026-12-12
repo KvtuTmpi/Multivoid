@@ -32,9 +32,11 @@
 #include "coop/world/vegeta_drop.h"     // VegetaEvent
 #include "coop/world/majin_buu.h"       // StoryEvent (kStoryEventBuu)
 #include "coop/world/teto_visit.h"      // StoryEvent (kStoryEventTeto)
+#include "coop/world/yamcha_visit.h"    // StoryEvent (kStoryEventYamcha)
 #include "coop/player/link_ocarina.h"   // LinkOcarina
 #include "coop/player/jack_echo_shop.h" // JackShop
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
+#include "coop/player/goku_kit.h"    // HeroCue (the Goku kit's own kinds)
 #include "coop/player/hero_voice.h"  // HeroCue
 #include "coop/interactables/sat_console_sync.h"  // SatConsole
 #include "coop/interactables/drive_payload_sync.h"  // DrivePayload
@@ -190,7 +192,9 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         if (msg.payloadLen < sizeof(net::HeroCuePayload)) break;
         net::HeroCuePayload hc{};
         std::memcpy(&hc, msg.payload, sizeof(hc));
-        if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers) {
+        if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers && coop::goku_kit::IsKitCue(hc.kind)) {
+            coop::goku_kit::OnCue(static_cast<uint8_t>(msg.senderPeerSlot), hc.kind, hc.pick);   // Goku's SSJ kit
+        } else if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers) {
             coop::hero_voice::OnCue(static_cast<uint8_t>(msg.senderPeerSlot), hc.kind, hc.pick);
             // Miku's hum is also a noise the creatures hear, made on the host (hero_passives ignores it elsewhere).
             if (coop::hero_voice::IsHumCue(hc.kind))
@@ -237,6 +241,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         if (se.event == net::kStoryEventBuu) coop::majin_buu::OnCue(se);
         else if (se.event == net::kStoryEventPk) coop::vegeta_drop::OnStoryCue(se);
         else if (se.event == net::kStoryEventTeto) coop::teto_visit::OnCue(se);
+        else if (se.event == net::kStoryEventYamcha) coop::yamcha_visit::OnCue(se);
         break;
     }
     case net::ReliableKind::LinkOcarina: {

@@ -72,6 +72,18 @@ void OnIntent(int senderSlot, const coop::net::HitIntentPayload& payload);
 // (the roster ledger clears them), not here.
 void OnDisconnect();
 
+// CLIENT: while one is open (goku_kit's Kamehameha calls a struck actor's addDamage with this player as the damager),
+// an intent sent for that call carries kHitVerbKi, and the host judges it as the beam (a Goku slot, a 60 m reach, the
+// facing bound, no sight or held-item test, the damage capped at kKiMaxDamage) instead of a swing. Game thread.
+inline constexpr float kKiReachCm = 6000.f;
+inline constexpr float kKiMaxDamage = 1500.f;
+struct KiScope {
+    KiScope();
+    ~KiScope();
+    KiScope(const KiScope&) = delete;
+    KiScope& operator=(const KiScope&) = delete;
+};
+
 // [dev] HOST: the hits judged and applied to a creature since the process began.
 uint32_t AppliedCount();
 

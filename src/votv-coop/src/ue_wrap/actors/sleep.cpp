@@ -219,4 +219,17 @@ bool CallSleep(void* bed) {
     return ue_wrap::Call(gm, f);
 }
 
+bool CallWakeup() {
+    void* gm = world_singleton::Gamemode();
+    if (!gm) return false;
+    static void* s_cls = nullptr;
+    static void* s_fn = nullptr;
+    void* cls = R::ClassOf(gm);
+    if (cls != s_cls) { s_cls = cls; s_fn = cls ? R::FindFunction(cls, L"wakeup") : nullptr; }
+    if (!s_fn) return false;
+    ue_wrap::ParamFrame f(s_fn);
+    if (!f.valid()) return false;
+    return ue_wrap::Call(gm, f);
+}
+
 }  // namespace ue_wrap::sleep

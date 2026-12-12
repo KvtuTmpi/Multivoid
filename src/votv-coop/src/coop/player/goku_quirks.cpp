@@ -1290,10 +1290,11 @@ void OnSpeedPost(const SG::Call& c) {
 // compares to knock him over, so both are zeroed or a long fall still ragdolls him.
 R::ParamOffset g_fallDamage{L"damage"};
 R::ParamOffset g_fallSpeed{L"speed"};
+int64_t g_fallGuardUntil = 0;   // goku_kit's safe landing out of a flight (HoldFallGuardUntil)
 
 void OnFallPost(const SG::Call& c) {
     void* me = coop::players::Registry::Get().Local();
-    if (!SsjOn() || !me || c.object != me || !c.function) return;
+    if ((!SsjOn() && NowMs() >= g_fallGuardUntil) || !me || c.object != me || !c.function) return;
     const float z = 0.f;
     const int32_t dOff = g_fallDamage.Of(c.function);
     if (dOff >= 0) if (uint8_t* p = SG::OutParamPtr(c, dOff)) std::memcpy(p, &z, sizeof(z));
@@ -1664,6 +1665,16 @@ void EndSsj(void* me, bool silent) {
 }  // namespace
 
 bool SaveReadyToday() { return SaveReady(); }
+int FormPhase() {
+    switch (g_phase) {
+    case Phase::Charging: return 1;
+    case Phase::Grace: return 2;
+    case Phase::Ssj: return 3;
+    default: return 0;
+    }
+}
+int64_t FormPhaseMs() { return g_phase == Phase::None ? 0 : NowMs() - g_phaseAt; }
+void HoldFallGuardUntil(int64_t untilMs) { g_fallGuardUntil = std::max(g_fallGuardUntil, untilMs); }
 CellHitScope::CellHitScope() { ++g_cellHitDepth; }
 CellHitScope::~CellHitScope() { --g_cellHitDepth; }
 

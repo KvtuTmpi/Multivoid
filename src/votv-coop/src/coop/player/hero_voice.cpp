@@ -1573,7 +1573,8 @@ int ChatLoad(const std::string& name, const std::wstring& path) {
     auto it = g_chatClips.find(name);
     if (it == g_chatClips.end()) {
         auto clip = std::make_unique<std::vector<int16_t>>();
-        if (!LoadWav(fs::path(path), *clip)) {
+        // A chatter line may run past the 20 s guard (YAM_TALK_1 4 is 26.9 s): the long limits, its fades kept.
+        if (!LoadWav(fs::path(path), *clip, true, true)) {
             UE_LOGW("hero_voice: chatter clip '%s' is not 16-bit PCM WAV (or is too long) -- skipped", name.c_str());
             return -1;
         }

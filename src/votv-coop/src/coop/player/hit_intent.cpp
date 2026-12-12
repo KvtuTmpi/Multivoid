@@ -10,6 +10,7 @@
 #include "coop/net/session.h"
 #include "coop/player/hit_judge.h"
 #include "coop/player/players_registry.h"
+#include "coop/session/player_handshake.h"
 #include "coop/player/puppet_drive.h"
 #include "coop/player/remote_player.h"
 #include "coop/player/roster_ledger.h"
@@ -25,6 +26,7 @@
 #include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/weapon_catalog.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -54,6 +56,7 @@ float Dist(const FVector& a, const FVector& b) {
 // ---- client ---------------------------------------------------------------------------------------------------
 
 bool g_paramsWarned = false;
+int g_kiDepth = 0;   // a KiScope is open: the intent is the Kamehameha's
 
 // A parameter's storage in the call: the caller's, for an out or reference parameter, else the frame's own slot.
 const uint8_t* ParamBytes(const sg::Call& c, int32_t offset) {
@@ -111,7 +114,7 @@ sg::Verdict OnAddDamagePre(const sg::Call& c) {
 
     coop::net::HitIntentPayload p{};
     p.targetEid = eid;
-    p.verb = coop::net::kHitVerbAddDamage;
+    p.verb = g_kiDepth > 0 ? coop::net::kHitVerbKi : coop::net::kHitVerbAddDamage;
     p.seq = swing.seq;
     p.damage = swing.damage;
     p.hitLoc[0] = swing.hitLoc.X;
@@ -184,12 +187,23 @@ bool Refuse(int slot, const char* why, float facing = std::nanf("")) {
     return false;
 }
 
+// The Kamehameha's judge (goku_kit, Kam 12-12 Update 7): the slot wears a Goku, the struck point lies within the beam's
+// reach (plus the swing's slack) of the eye the host holds, in front of the aim; no sight test (the beam is what struck
+// it) and no held item. The damage is the claim, capped.
+bool JudgeKi(int slot, const Queued& q, const FVector& hitLoc, float& outDamage, const char*& outReason) {
+    if (coop::player_handshake::SkinForSlot(slot).rfind("goku_kakarot_", 0) != 0) { outReason = "ki: not a Goku"; return false; }
+    if (!(Dist(q.eye, hitLoc) <= kKiReachCm + coop::hit_judge::kReachSlackCm)) { outReason = "ki: out of reach"; return false; }
+    if (!(coop::hit_judge::FacingCosine(q.aim, q.eye, hitLoc) >= coop::hit_judge::kFacingCosine)) { outReason = "not facing"; return false; }
+    outDamage = std::min(q.req.damage, kKiMaxDamage);
+    return true;
+}
+
 // True when the intent was served; false when it was refused (counted, and said once per reason).
 bool Serve(coop::net::Session& s, int slot, const Queued& q) {
     const coop::net::HitIntentPayload& p = q.req;
     if (!s.IsSlotWorldReady(slot)) return Refuse(slot, "slot not world-ready");
     if (!q.haveEye) return Refuse(slot, "no eye");
-    if (p.verb != coop::net::kHitVerbAddDamage) return Refuse(slot, "unjudged verb");
+    if (p.verb != coop::net::kHitVerbAddDamage && p.verb != coop::net::kHitVerbKi) return Refuse(slot, "unjudged verb");
     // The element's type picks the target: a creature of a parked family, else a prop.
     void* target = coop::hit_target_creature::HostTarget(p.targetEid);
     const bool isCreature = target != nullptr;
@@ -199,7 +213,9 @@ bool Serve(coop::net::Session& s, int slot, const Queued& q) {
     const FVector hitLoc{p.hitLoc[0], p.hitLoc[1], p.hitLoc[2]};
     float damage = 0.f;
     const char* why = nullptr;
-    if (!coop::hit_judge::JudgeHit(slot, q.eye, q.aim, hitLoc, target, p.damage, damage, why)) {
+    const bool passed = p.verb == coop::net::kHitVerbKi ? JudgeKi(slot, q, hitLoc, damage, why)
+                                                        : coop::hit_judge::JudgeHit(slot, q.eye, q.aim, hitLoc, target, p.damage, damage, why);
+    if (!passed) {
         if (!isCreature) coop::hit_target_prop::OnRefused(p.targetEid);   // the copy the swinger shoved is converged
         const bool notFacing = std::strcmp(why, "not facing") == 0;
         return Refuse(slot, why, notFacing ? coop::hit_judge::FacingCosine(q.aim, q.eye, hitLoc) : std::nanf(""));
@@ -339,6 +355,9 @@ void OnDisconnect() {
 }
 
 uint32_t AppliedCount() { return g_applied; }
+
+KiScope::KiScope() { ++g_kiDepth; }
+KiScope::~KiScope() { --g_kiDepth; }
 
 uint32_t RefusedCount(int slot, const char* reason) {
     if (slot < 1 || slot >= coop::players::kMaxPeers || !reason) return 0;

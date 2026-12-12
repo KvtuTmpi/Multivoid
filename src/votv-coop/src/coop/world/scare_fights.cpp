@@ -69,7 +69,10 @@ constexpr float   kClapCm = 5000.f;           // a Jack this near the kill claps
 constexpr int     kMidEvery = 3;              // at least this many hits between two mid lines
 constexpr int64_t kMidGapMs = 12000;          // and this long
 constexpr unsigned kMidChancePct = 40;
-constexpr float   kMaxDamage = 4.f;           // a claimed blow is clamped to this (a ki blow may be more than a punch)
+constexpr float   kMaxDamage = 10.f;          // a claimed blow is clamped to this (goku_kit's full Kamehameha: 10)
+// A blow worth more than a Super Saiyan punch (2) is a ki blow (goku_kit's Kamehameha, a ~60 m beam): the body may
+// stand this far from the creature it struck.
+constexpr float   kKiBodyNearCm = 6600.f;
 
 std::atomic<N::Session*> g_session{nullptr};
 std::minstd_rand g_rng{std::random_device{}()};
@@ -237,7 +240,7 @@ void HostHit(int slot, bool local, int kind, const FVector& claimed, float damag
     }
     void* body = local ? coop::players::Registry::Get().Local() : BodyOf(slot);
     FVector bp{};
-    if (!body || !E::TryGetActorLocation(body, bp) || Dist(bp, at) > kBodyNearCm) {
+    if (!body || !E::TryGetActorLocation(body, bp) || Dist(bp, at) > (damage > 2.f ? kKiBodyNearCm : kBodyNearCm)) {
         UE_LOGI("scare_fights: slot %d's hit on %s refused -- the body is not near it here", slot, kKinds[kind].name);
         return;
     }
@@ -327,6 +330,21 @@ void OnLocalKiHit(float x, float y, float z, float radiusCm, float damage) {
         for (void* a : InstancesOf(kind)) {
             FVector p{};
             if (E::TryGetActorLocation(a, p) && Dist(p, at) <= radiusCm) LocalBlow(kind, p, damage, "a ki blow");
+        }
+}
+
+void OnLocalKiBeam(float ax, float ay, float az, float bx, float by, float bz, float radiusCm, float damage) {
+    if (!IsGokuSkin(coop::local_body::LocalSkinName()) || !(radiusCm > 0.f)) return;
+    const float dx = bx - ax, dy = by - ay, dz = bz - az;
+    const float len2 = dx * dx + dy * dy + dz * dz;
+    for (int kind = 0; kind < N::kScareCount; ++kind)
+        for (void* a : InstancesOf(kind)) {
+            FVector p{};
+            if (!E::TryGetActorLocation(a, p)) continue;
+            float t = len2 > 1.f ? ((p.X - ax) * dx + (p.Y - ay) * dy + (p.Z - az) * dz) / len2 : 0.f;
+            t = std::clamp(t, 0.f, 1.f);
+            const FVector on{ax + dx * t, ay + dy * t, az + dz * t};
+            if (Dist(p, on) <= radiusCm) LocalBlow(kind, p, damage, "a Kamehameha");
         }
 }
 

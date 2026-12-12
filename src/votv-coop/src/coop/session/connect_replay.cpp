@@ -93,6 +93,7 @@
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/majin_buu.h"
 #include "coop/world/teto_visit.h"
+#include "coop/world/yamcha_visit.h"
 #include "coop/player/jack_echo_shop.h"
 #include "coop/world/vent_crawler_sync.h"
 #include "coop/world/weather_sync.h"
@@ -237,6 +238,7 @@ void ConnectReplayForSlot(int slot) {
     coop::vegeta_drop::QueueConnectBroadcastForSlot(slot);  // Vegeta's food drop in progress
     coop::majin_buu::QueueConnectBroadcastForSlot(slot);    // Majin Buu's visit in progress
     coop::teto_visit::QueueConnectBroadcastForSlot(slot);   // Teto's visit in progress
+    coop::yamcha_visit::QueueConnectBroadcastForSlot(slot);   // Yamcha's visit in progress
     coop::jack_echo_shop::QueueConnectBroadcastForSlot(slot);  // Jack's Moonshot pods and Hyperion bots in progress
     coop::event_world_sync::QueueConnectBroadcastForSlot(slot);  // the lake lit, the ship tower shown, a ring, a vanish, a rain, a locker's head
 }

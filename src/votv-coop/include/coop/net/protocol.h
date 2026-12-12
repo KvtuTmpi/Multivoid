@@ -59,7 +59,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // kJackModeOff).
 // Kam 12-12 local build: 2919 -> 2920 (VegetaEvent: kVegOpScareHit / kVegOpScareKill, the Goku vs scares fights).
 // Kam 12-12 local build: 2920 -> 2921 (StoryEvent: kStoryEventTeto, Kasane Teto's visit to Miku).
-inline constexpr uint16_t kProtocolVersion = 2921;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto
+// Kam 12-12 Update 7: 2921 -> 2922 (StoryEvent: kStoryEventYamcha, Yamcha's visit; HeroCue: the Goku SSJ kit's kinds
+// kGokuKitCue*, flight / Kamehameha / aura on the puppet; HitIntent: kHitVerbKi, the Kamehameha's hit).
+inline constexpr uint16_t kProtocolVersion = 2922;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1532,6 +1534,7 @@ enum class ReliableKind : uint8_t {
     // A joiner is sent the start and the current pose at its connect replay. Never from a client; not relayed.
     // kStoryEventPk: Piccolo + Krillin's substitute delivery (coop/world/vegeta_drop), the same shape with two copies.
     // kStoryEventTeto: Kasane Teto's visit to Miku (coop/world/teto_visit), Buu's shape with one copy at the door.
+    // kStoryEventYamcha: Yamcha's night visit for Goku (coop/world/yamcha_visit), Teto's shape, one flying copy.
     // StoryEventPayload.
     StoryEvent = 255,
 
@@ -4541,6 +4544,12 @@ struct HeroCuePayload {
     uint8_t _pad[2];  // 2 -- zero
 };
 static_assert(sizeof(HeroCuePayload) == 4, "HeroCuePayload must be 4 bytes");
+// The Goku SSJ kit's cues (coop/player/goku_kit, Kam 12-12 Update 7) ride HeroCue with kinds of their own, far past
+// hero_voice's (which drops any kind it does not know): event_feed hands them to goku_kit before hero_voice sees them.
+// kGokuKitCueClip: `pick` the clip the sender's body plays now (goku_kit's clip id; 0xFF back to the body's own
+// animation). kGokuKitCueFx: `pick` a goku_kit FX op (the aura on / off, the transform, the ball, the beam on / off).
+inline constexpr uint8_t kGokuKitCueClip = 0xA0;
+inline constexpr uint8_t kGokuKitCueFx   = 0xA1;
 
 // A grappling hook a client picked up (HookRetrieve): the hook's save key.
 struct HookRetrievePayload {
@@ -4807,6 +4816,27 @@ inline constexpr uint8_t kTetoSceneNote    = 5;  // TETO_NOTE 1-3: no Miku came,
 inline constexpr uint8_t kTetoSceneHello   = 6;  // TETO_HELLO_OTHER 1-3: someone else walked up
 inline constexpr uint8_t kTetoSceneCallout = 7;  // TETO_CALLOUT 1-6: called base-wide while she waits
 inline constexpr uint8_t kTetoSceneLast    = kTetoSceneCallout;
+// Yamcha's visit (coop/world/yamcha_visit, Kam 12-12 Update 7): Teto's shape, one copy that flies in and out.
+// kStorySpeakerVisitor is Yamcha (at his copy); a hero's YD_* line or a GOKU line of YAM_TALK_n names that body's slot.
+// On a start or pose cue `speaker` is the slot he talks to (0xFF none) and `scene` the branch (kYamBranch*).
+inline constexpr uint8_t kStoryEventYamcha = 4;  // coop/world/yamcha_visit
+inline constexpr uint8_t kYamSceneCall     = 0;   // YAM_CALL 1-5: called loud, base-wide, while he waits
+inline constexpr uint8_t kYamSceneWait     = 1;   // YAM_WAIT 1-5: muttered every 40-70 s
+inline constexpr uint8_t kYamSceneGiveUp   = 2;   // YAM_GIVEUP 1-3: nobody / no Goku came, he flies off
+inline constexpr uint8_t kYamSceneJackGet  = 3;   // YD_JACK_GET 1-3 (one of): a Jack says he'll get Goku
+inline constexpr uint8_t kYamSceneJackOut  = 4;   // YD_JACK_OUT 1-3: Goku is out
+inline constexpr uint8_t kYamSceneJackNone = 5;   // YD_JACK_NONE 1-3: no Goku here
+inline constexpr uint8_t kYamSceneMikuGet  = 6;   // YD_MIKU_GET 1-3
+inline constexpr uint8_t kYamSceneMikuOut  = 7;   // YD_MIKU_OUT 1-3
+inline constexpr uint8_t kYamSceneMikuNone = 8;   // YD_MIKU_NONE 1-3
+inline constexpr uint8_t kYamSceneRGet     = 9;   // YAM_R_GET 1-2: his answer
+inline constexpr uint8_t kYamSceneROut     = 10;  // YAM_R_OUT 1-2
+inline constexpr uint8_t kYamSceneRNone    = 11;  // YAM_R_NONE 1-2
+inline constexpr uint8_t kYamSceneTalk1    = 12;  // YAM_TALK_1..4 1-5: Yamcha and Goku (GOKU at that body), one a visit
+inline constexpr uint8_t kYamSceneTalk4    = 15;
+inline constexpr uint8_t kYamSceneBye      = 16;  // YAM_BYE 1-3
+inline constexpr uint8_t kYamSceneLast     = kYamSceneBye;
+inline constexpr uint8_t kYamBranchNone = 0, kYamBranchGet = 1, kYamBranchOut = 2, kYamBranchNoGoku = 3;
 struct StoryEventPayload {
     uint8_t  event;      // 1 -- kStoryEvent*
     uint8_t  op;         // 1 -- kStoryOp*
@@ -5122,7 +5152,8 @@ static_assert(sizeof(GeomOctaEventPayload) <= 256 - 20 - 8,
 inline constexpr uint8_t kHitVerbAddDamage = 0;
 inline constexpr uint8_t kHitVerbExploded  = 1;
 inline constexpr uint8_t kHitVerbIgnite    = 2;
-inline constexpr uint8_t kHitVerbCount     = 3;
+inline constexpr uint8_t kHitVerbKi        = 3;   // the Goku SSJ kit's Kamehameha (coop/player/goku_kit): a 60 m beam
+inline constexpr uint8_t kHitVerbCount     = 4;
 
 struct HitIntentPayload {
     uint32_t targetEid;    // 4  -- the target's Element id

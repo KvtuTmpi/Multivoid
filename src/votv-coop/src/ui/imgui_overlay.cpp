@@ -37,6 +37,7 @@
 #include "ui/style.h"
 #include "ui/voice_panel.h"
 #include "coop/player/link_ocarina.h"
+#include "coop/player/goku_kit.h"
 #include "coop/player/link_sword.h"
 #include "coop/player/jack_echo_shop.h"
 #include "coop/comms/chat_sync.h"
@@ -400,6 +401,13 @@ bool HandleWindowMessage(void* hwndRaw, unsigned msg, uintptr_t wParam, intptr_t
     // Link's Master Sword (coop/player/link_sword): while the skin is Link, B draws it and puts it away.
     if (imguiUp && !CaptureActive() && !PauseMenuOpen() && coop::link_sword::OnKey(msg, wParam, lParam)) {
         ProbeKeyMsg(msg, wParam, "SWALLOWED by Link's sword");
+        result = 0;
+        return true;
+    }
+    // Goku's Kamehameha (coop/player/goku_kit): while the local Goku is Super Saiyan, Q is held for it (read by the kit
+    // on the game thread) and kept from the game.
+    if (imguiUp && !CaptureActive() && !PauseMenuOpen() && coop::goku_kit::OnKey(msg, wParam, lParam)) {
+        ProbeKeyMsg(msg, wParam, "SWALLOWED by Goku's Kamehameha");
         result = 0;
         return true;
     }

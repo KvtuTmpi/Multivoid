@@ -22,6 +22,8 @@
 
 #include "ue_wrap/core/types.h"
 
+#include <cstdint>
+
 namespace coop::goku_quirks {
 
 void Install();  // the script-gate watches; idempotent, retried from Tick
@@ -41,6 +43,14 @@ void* HardGroundImpactFx();
 
 // The local player's once-a-day save is still there today (the next lethal blow on Goku turns him Super Saiyan).
 bool SaveReadyToday();
+
+// The local player's form now, for goku_kit (the Super Saiyan kit, Kam 12-12 Update 7): 0 none, 1 charging (the rage,
+// before and through the change), 2 the grace right after it, 3 Super Saiyan; and how long ago that phase began (ms).
+int FormPhase();
+int64_t FormPhaseMs();
+// No fall damage on the local player until the steady-clock time `untilMs` (goku_kit: leaving Super Saiyan in flight
+// lands him safely), whatever his form then.
+void HoldFallGuardUntil(int64_t untilMs);
 
 // Perfect Cell's hits (Kam 12-10) on the local player, while one of these is open around the verb (perfect_cell on
 // the host, player_hit for kPlayerHitCueCell): Add Player Damage skips the Super Saiyan 1/50 cut, and is held so
