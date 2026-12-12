@@ -48,6 +48,7 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
 #include "coop/player/death_revive.h"
+#include "coop/player/goku_kit.h"         // the Goku kit let go at a session's end (it ticks only inside one)
 #include "coop/player/revive_protection.h"
 #include "coop/player/run_end_travel.h"
 #include "coop/items/broom_stroke.h"
@@ -253,6 +254,7 @@ void TearDownSession(coop::net::Session& session, const char* why) {
         coop::subsystems::DisconnectSlot(session, slot);
     }
     coop::subsystems::DisconnectAll();
+    coop::goku_kit::OnSessionEnd();  // a flight landed or dropped, Q given back, the kit's meshes gone (not in DisconnectAll: a host whose last client left keeps flying)
     // The next session's `rig: READY hosting` is owed; the world's settle latch stays. Here and not in
     // DisconnectAll, which also runs when a host's last client leaves and the session lives on.
     coop::host_world_settle::OnSessionEnd();

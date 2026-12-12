@@ -55,6 +55,8 @@
 #include "coop/world/perfect_cell.h"
 #include "coop/world/majin_buu.h"
 #include "coop/world/story_once.h"
+#include "coop/world/teto_visit.h"
+#include "coop/world/yamcha_visit.h"
 #include "coop/world/visitor_light.h"
 
 #include "ue_wrap/actors/container_inventory.h"
@@ -3596,7 +3598,10 @@ void PollPkTest(int64_t now) {
 }
 
 void PollWeek() {
-    if (!g_worldIn || !RowOn() || coop::perfect_cell::Active() || coop::majin_buu::Active()) return;
+    // Update 7 stability: Teto's and Yamcha's visits are stories too (their lines and story priority would overlap his).
+    if (!g_worldIn || !RowOn() || coop::perfect_cell::Active() || coop::majin_buu::Active() ||
+        coop::teto_visit::Active() || coop::yamcha_visit::Active())
+        return;
     int hour = -1;
     const int day = ReadDay(&hour);
     if (day < 0 || hour < 0) return;

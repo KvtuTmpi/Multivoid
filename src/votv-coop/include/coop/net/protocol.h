@@ -4550,6 +4550,11 @@ static_assert(sizeof(HeroCuePayload) == 4, "HeroCuePayload must be 4 bytes");
 // animation). kGokuKitCueFx: `pick` a goku_kit FX op (the aura on / off, the transform, the ball, the beam on / off).
 inline constexpr uint8_t kGokuKitCueClip = 0xA0;
 inline constexpr uint8_t kGokuKitCueFx   = 0xA1;
+// kGokuKitCueClipState (Update 7 stability): the looping take the sender's body holds now, repeated every few seconds
+// while he flies, so a peer that joined (or whose puppet of him respawned) after the take began still sees it. The
+// receiver starts it only when its puppet does not already play that take (no restart). A build without the kind drops
+// it (hero_voice drops kinds it does not know), so it needs no version bump.
+inline constexpr uint8_t kGokuKitCueClipState = 0xA2;
 
 // A grappling hook a client picked up (HookRetrieve): the hook's save key.
 struct HookRetrievePayload {

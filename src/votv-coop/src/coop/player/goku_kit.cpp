@@ -21,6 +21,7 @@
 #include "coop/world/scare_fights.h"
 
 #include "ue_wrap/actors/int_objects.h"
+#include "ue_wrap/actors/sleep.h"
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
@@ -108,6 +109,8 @@ constexpr float kFlySpeed = 1200.f, kDashSpeed = 3000.f, kRiseSpeed = 900.f, kFl
 constexpr float kMovingCm = 250.f;          // horizontal speed over this: a moving take
 constexpr float kLandProbeCm = 35.f;        // ground this far under the capsule while descending: he lands
 constexpr int64_t kFallGuardMs = 15000;     // no fall damage this long after a flight ends in the air
+constexpr int64_t kFallGuardTailMs = 3000;  // and, while he is still falling from it, this long past now (a high drop)
+constexpr int64_t kClipStateEveryMs = 3000; // a looping flight take is repeated this often (kGokuKitCueClipState)
 constexpr int64_t kTransformLeadMs = 2900 - 1054;   // goku_quirks' burst minus the clip's hair change
 constexpr int64_t kMinChargeMs = 1000;
 constexpr int64_t kCooldownMs = 8000;
@@ -218,9 +221,10 @@ void* LoopOn(void* comp, float vol) {
     void* ac = f.Get<void*>(L"ReturnValue");
     return ac && R::IsLive(ac) ? ac : nullptr;
 }
-void LoopOff(void*& ac, void* owner) {
-    if (ac && R::IsLive(ac)) E::DestroyComponent(ac, owner);
+void LoopOff(void*& ac, int32_t& idx, void* owner) {
+    if (ac && R::IsLiveByIndex(ac, idx)) E::DestroyComponent(ac, owner);
     ac = nullptr;
+    idx = -1;
 }
 
 // ---- the body's takes ----
@@ -344,6 +348,7 @@ struct Look {
     FxActor ball, ballCore, beam, beamCore, head;
     FxActor dome, curves[3];
     void* auraSound = nullptr;
+    int32_t auraSoundIdx = -1;   // its object index: a pointer alone may name a recycled object once it auto-destroyed
     bool ballOn = false, beamOn = false, auraOn = false;
     uint8_t clip = kClipNone;
 };
@@ -375,7 +380,7 @@ void LookBeamOff(Look& l) { FxKill(l.beam); FxKill(l.beamCore); FxKill(l.head); 
 void LookAuraOff(Look& l, void* owner, bool sound) {
     FxKill(l.dome);
     for (FxActor& c : l.curves) FxKill(c);
-    LoopOff(l.auraSound, owner);
+    LoopOff(l.auraSound, l.auraSoundIdx, owner);
     if (l.auraOn && sound && owner && R::IsLive(owner)) {
         ue_wrap::FVector at{};
         if (E::TryGetActorLocation(owner, at)) PlayAt(kSAuraOff, at);
@@ -390,9 +395,11 @@ void DrawAura(Look& l, void* body, bool meshes) {
     float half = E::GetActorCharacterHalfHeight(body);
     if (!(half > 10.f)) half = 90.f;
     const ue_wrap::FVector feet{c.X, c.Y, c.Z - half};
-    if (!l.auraSound) {
+    // (again when the last one ended: an auto-destroyed component, or one that went with a respawned body's root)
+    if (!l.auraSound || !R::IsLiveByIndex(l.auraSound, l.auraSoundIdx)) {
         void* root = E::RootComponentOf(body);
         l.auraSound = LoopOn(root, kAuraVolume);
+        l.auraSoundIdx = l.auraSound ? R::InternalIndexOf(l.auraSound) : -1;
     }
     l.auraOn = true;
     if (!meshes) return;
@@ -466,6 +473,8 @@ struct Local {
     uint8_t flyClip = kClipNone;
     int64_t oneShotUntil = 0;
     uint8_t afterOneShot = kClipNone;
+    bool dropGuard = false;          // a flight ended in the air: the fall guard follows him down
+    int64_t clipStateAt = 0;         // the last kGokuKitCueClipState sent
     // the Kamehameha
     Kame kame = Kame::Idle;
     int64_t kameAt = 0, chargeAt = 0, readyAt = 0;
@@ -524,8 +533,11 @@ void LocalOneShot(uint8_t clip, uint8_t after) {
 
 bool KeyDown(int vk) { return (::GetAsyncKeyState(vk) & 0x8000) != 0; }
 bool InputOk() {
+    // Not while asleep (Update 7 stability): the body lies in the bed unpossessed, and a double-tap or Q there would
+    // lift it out of the bed or fire from it.
     return coop::input::input_owner::IsForeground() && !coop::input::input_owner::GameOwnsText() &&
-           !coop::input::input_owner::OverlayOwnsText() && !E::IsGamePaused();
+           !coop::input::input_owner::OverlayOwnsText() && !E::IsGamePaused() &&
+           !(ue_wrap::sleep::EnsureResolved() && ue_wrap::sleep::IsSleeping());
 }
 
 void EndFlight(bool land) {
@@ -539,6 +551,7 @@ void EndFlight(bool land) {
         if (ModeOf(me) == kModeFlying) SetMode(me, land ? kModeWalking : kModeFalling);
     }
     coop::goku_quirks::HoldFallGuardUntil(NowMs() + kFallGuardMs);
+    g_l.dropGuard = !land;
     if (g_l.kame == Kame::Idle) LocalOneShot(land ? kLand : kFlyStop, kClipNone);
     UE_LOGI("goku_kit: flight ends (%s)", land ? "landed" : "in the air: he drops, no fall damage");
 }
@@ -584,7 +597,13 @@ void TickFlight(bool input) {
     if (!g_l.ssj) { EndFlight(false); return; }
     if (ModeOf(me) != kModeFlying) {   // the game took him out of the air (a ragdoll, a seat, the rage)
         g_l.flying = false;
+        // Update 7 stability: the flying speeds back to the game's own (EndFlight's restore), or a later flying mode
+        // the game sets (a ladder, a swim's exit) would run at the kit's dash speed.
+        void* cm = Cmc(me);
+        if (float* f = FloatAt(cm, g_o.maxFly); f && g_l.baseFlySpeed >= 0.f) *f = g_l.baseFlySpeed;
+        if (float* f = FloatAt(cm, g_o.brakeFly); f && g_l.baseFlyBraking >= 0.f) *f = g_l.baseFlyBraking;
         coop::goku_quirks::HoldFallGuardUntil(now + kFallGuardMs);
+        g_l.dropGuard = true;
         if (g_l.kame == Kame::Idle) LocalClip(kClipNone);
         UE_LOGI("goku_kit: flight ended by the game (movement mode %d)", ModeOf(me));
         return;
@@ -784,6 +803,19 @@ void TickLocal() {
     const bool input = InputOk();
     TickFlight(input);
     TickKame(input);
+    // A drop from high up outlasts kFallGuardMs: while he still falls from a flight, the guard stays ahead of him.
+    if (g_l.dropGuard) {
+        if (!g_l.flying && ModeOf(me) == kModeFalling) coop::goku_quirks::HoldFallGuardUntil(NowMs() + kFallGuardTailMs);
+        else g_l.dropGuard = false;
+    }
+    // A looping flight take, repeated for a peer that joined (or respawned his puppet) after it began.
+    if (g_l.flying && g_l.look.clip < kClips && kClipDefs[g_l.look.clip].loop) {
+        const int64_t now = NowMs();
+        if (now - g_l.clipStateAt >= kClipStateEveryMs) {
+            g_l.clipStateAt = now;
+            SendCue(N::kGokuKitCueClipState, g_l.look.clip);
+        }
+    }
     // a one-shot over: the take after it
     if (g_l.oneShotUntil != 0 && NowMs() >= g_l.oneShotUntil) {
         g_l.oneShotUntil = 0;
@@ -847,7 +879,9 @@ void Tick() {
     TickRemotes();
 }
 
-bool IsKitCue(uint8_t kind) { return kind == N::kGokuKitCueClip || kind == N::kGokuKitCueFx; }
+bool IsKitCue(uint8_t kind) {
+    return kind == N::kGokuKitCueClip || kind == N::kGokuKitCueFx || kind == N::kGokuKitCueClipState;
+}
 
 void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
     if (slot >= coop::players::kMaxPeers || slot == coop::players::Registry::Get().LocalPeerId()) return;
@@ -861,6 +895,12 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
     }
     ue_wrap::FVector at{};
     E::TryGetActorLocation(body, at);
+    if (kind == N::kGokuKitCueClipState) {   // a repeat: only a looping take this puppet does not play yet
+        if (pick >= kClips || !kClipDefs[pick].loop || r.look.clip == pick) return;
+        r.look.clip = pick;
+        PlayOn(body, pick);
+        return;
+    }
     if (kind == N::kGokuKitCueClip) {
         if (pick != kClipNone && pick >= kClips) return;
         r.look.clip = pick;
@@ -892,6 +932,20 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
         break;
     default:
         break;
+    }
+}
+
+void OnSessionEnd() {
+    // The kit ticks only inside a session: whatever it holds is let go now, or a host who stops hosting in flight
+    // stays in the air at the kit's speeds with Q swallowed, and the others' ball / beam / aura meshes stay standing.
+    void* me = g_l.me;
+    if (me && R::IsLive(me)) LocalReset("the session ended");
+    else LookAllOff(g_l.look, nullptr);
+    g_l = Local{};
+    g_qOwned.store(false, std::memory_order_release);
+    for (Remote& r : g_r) {
+        LookAllOff(r.look, r.body && R::IsLive(r.body) ? r.body : nullptr);
+        r = Remote{};
     }
 }
 

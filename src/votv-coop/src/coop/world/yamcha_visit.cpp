@@ -743,6 +743,12 @@ void StartAnswer(const Target& who, uint8_t branch) {
 void HostRun(int64_t dtMs) {
     const int64_t ms = EventMs();
     if (ms >= kVisitCapMs && g_c.phase < kPhFloatUp) { StartLeave("the visit's cap"); return; }
+    // Update 7 stability: Perfect Cell's visit (radio-started, it waits for nobody) takes the front door -- he flies
+    // off, as Buu and Vegeta leave when Cell comes, so two visitors never stand and talk at the door at once.
+    if (coop::perfect_cell::Active() && g_c.phase >= kPhFlyIn && g_c.phase < kPhFloatUp) {
+        StartLeave("Perfect Cell came");
+        return;
+    }
     const bool talking = TickLines(ms);
     if (g_r.clipBackAt != 0 && ms >= g_r.clipBackAt) {
         g_r.clipBackAt = 0;

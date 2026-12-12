@@ -733,6 +733,12 @@ void HostEnd(const char* why) {
 void HostRun(int64_t dtMs) {
     const int64_t ms = EventMs();
     if (ms >= kVisitCapMs) { HostEnd("the visit's cap"); return; }
+    // Update 7 stability: Perfect Cell's visit (radio-started, it waits for nobody) takes the front door -- she walks
+    // off, as Buu and Vegeta leave when he comes, so two visitors never stand and talk at the door at once.
+    if (coop::perfect_cell::Active() && g_c.phase >= kPhWait && g_c.phase < kPhWalkOut) {
+        g_r.queue.clear();
+        StartWalkOut("Perfect Cell came");
+    }
     const bool talking = TickLines(ms);
     if (g_r.clipBackAt != 0 && ms >= g_r.clipBackAt) {
         g_r.clipBackAt = 0;

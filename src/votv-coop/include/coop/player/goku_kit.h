@@ -31,6 +31,9 @@ void Tick();                                    // every frame, game thread
 // A HeroCue of the kit's own kinds (kGokuKitCue*) from `slot`. Game thread.
 void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);
 bool IsKitCue(uint8_t kind);
+// The session ended (net_pump's teardown; the kit ticks only inside a session): the local flight landed or dropped
+// (fall guard on), the Kamehameha and the aura off, Q given back, every puppet's kit meshes gone. Game thread.
+void OnSessionEnd();
 // The window procedure's key filter: true swallows Q while the local Goku is Super Saiyan. Any thread.
 bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam);
 
