@@ -592,6 +592,20 @@ void QueueCmdLine(const Bot& b, uint8_t scene, bool pair, int64_t now) {
     }
     QueueScene(b, scene, pair, now, kCmdWaitMs);
 }
+// Jack's WANDER_OFF one-liner, picked at random among the rows that fit the botched order: row 4 ("I said the
+// GENERATORS!") only when the order was Repair Generators or Fix Transformers (Kam 12-12).
+bool WanderOffRowFits(int row, uint8_t cmd) {
+    if (row == 4) return cmd == N::kJackCmdRepair || cmd == N::kJackCmdTransf;
+    return true;
+}
+bool QueueWanderOff(const Bot& b, uint8_t cmd, int64_t now) {
+    std::vector<int> rows;
+    for (int r = 1, n = SceneRows(kSCWanderOff); r <= n; ++r)
+        if (WanderOffRowFits(r, cmd)) rows.push_back(r);
+    if (rows.empty()) return false;
+    QueueRow(b, kSCWanderOff, rows[static_cast<size_t>(Roll(0, static_cast<int>(rows.size()) - 1))], now, ++g_group);
+    return true;
+}
 void ReleaseWander(uint32_t bot, int64_t at) {
     if (Bot* b = Find(bot); b && b->mode == N::kJackModeWander && b->wanderGo > at) b->wanderGo = at;
 }
@@ -1832,6 +1846,18 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         UE_LOGI("hyperion_bots: HOST %s %u: %s -> Turn Off by slot %d", ItemName(b->item), b->id, CmdName(was), senderSlot);
         return;
     }
+    if (clap && p.cue == N::kJackCmdOn) {   // Turn On: no roll either (Kam 12-12); it comes back up following
+        b->mode = N::kJackCmdFollow;
+        b->leader = static_cast<uint8_t>(senderSlot);
+        b->walking = false;
+        b->nav = Nav{};
+        b->busyUntil = 0;
+        HostCue(*b, kCueServoUp);
+        b->nextPose = 0;
+        QueueScene(*b, kSCOn, false, now);
+        UE_LOGI("hyperion_bots: HOST %s %u: Turn On by slot %d -- following", ItemName(b->item), b->id, senderSlot);
+        return;
+    }
     if (clap && Roll(1, 100) <= kConfusePct) {   // BAD: it got it wrong, and wanders off
         if (b->task != kTaskNone) EndTask(*b);
         b->prevMode = was == N::kJackCmdOff ? N::kJackCmdStay : was;   // turned on wrong: it comes back on, idle
@@ -1846,7 +1872,7 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         HostCue(*b, kCueServoUp);
         // its rant first, then Jack's one-liner as it drives off: the wander waits for those (now, when there are none)
         const bool rant = QueueScene(*b, kSCOrderBad, false, now);
-        const bool off = QueueScene(*b, kSCWanderOff, false, now);
+        const bool off = QueueWanderOff(*b, p.cue, now);
         b->wanderGo = rant || off ? INT64_MAX : now;
         UE_LOGI("hyperion_bots: HOST %s %u got slot %d's %s wrong -- wandering off for 3 min", ItemName(b->item), b->id,
                 senderSlot, CmdName(p.cue));
