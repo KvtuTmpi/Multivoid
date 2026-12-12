@@ -25,6 +25,13 @@
 #include "coop/world/story_reactions.h"
 #include "coop/world/explosion_sync.h"
 #include "coop/world/visitor_body.h"
+#include "coop/props/prop_hold.h"
+#include "coop/props/remote_prop.h"
+#include "ue_wrap/actors/prop.h"
+#include "ue_wrap/core/call.h"
+#include "ue_wrap/core/fname_utils.h"
+#include "ue_wrap/core/types.h"
+#include "ue_wrap/world/world_singleton.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/devices/door.h"
@@ -83,10 +90,28 @@ constexpr ClipDef kLoaderClips[kLClips] = {
 constexpr uint8_t kLExpFallback[kLClips] = {kLIdle, kLWalk, kLTurnL, kLTurnR, kLSignal, kLDeath, kLUnbox,
                                             kLWalk, kLWalk, kLSignal, kLIdle, kLSignal};
 // The CL4P unit: A_Claptrap_<name> (Anim_Claptrap_Pruned; a generic CL4P, Kam 12-11, not BL2's Claptrap).
-enum : uint8_t { kCIdle = 0, kCMove, kCRotate, kCDance, kCStumped, kCPanic, kCClips };
+// Fold / Folded / Unfold (12-12, Kam: "turns into a box"): BL2's idle_shutdown_start / _loop / _stop (Anim_Claptrap,
+// Cove_Dynamic.upk; build_jack.py JK_CHAR=ClapFold): arms, antenna and eye shutter in, the body down onto the wheel.
+enum : uint8_t { kCIdle = 0, kCMove, kCRotate, kCDance, kCStumped, kCPanic, kCFold, kCFolded, kCUnfold, kCClips };
 constexpr ClipDef kClapClips[kCClips] = {
     {L"Idle", true, 2.0f}, {L"Move", true, 2.0f}, {L"Rotate", false, 0.6667f}, {L"Dance", false, 4.5667f},
-    {L"Stumped", false, 2.8f}, {L"Panic", false, 5.0f}};
+    {L"Stumped", false, 2.8f}, {L"Panic", false, 5.0f}, {L"Fold", false, 0.9f}, {L"Folded", true, 0.1667f},
+    {L"Unfold", false, 3.5f}};
+
+// ---- the CL4P unit's box (12-12, Kam: "make clappy pickupable when turned off ... a physics object") ----
+// Folded, the unit rides a hidden VotV cube prop (list_props row "cube", spawned through the gamemode's own spawn verb
+// on the host), scaled on every peer to the folded pose's block, so the game's own grab carries it and the mod's prop
+// sync (birth, hold stream, release, destroy, join snapshot) shows it carried everywhere. Every peer draws the folded
+// copy on its own cube. Pose while folded: x, y, z / yaw the folded unit's feet and facing, `price` its pitch and roll
+// (int16 hundredths of a degree, high / low), `seq` 1 = the host asks whoever carries it to let go (Turn On).
+constexpr const wchar_t* kBoxRow = L"cube";
+constexpr float kBoxX = 64.f, kBoxY = 52.f, kBoxZ = 84.f;   // its block, a little inside the folded mesh (67 x 56 x 88)
+constexpr float kFoldCx = -2.f, kFoldCz = 44.f;            // the folded mesh's middle over its feet (mesh space, cm)
+constexpr int64_t kBoxRetryMs = 2000;                      // the cube gone (pocketed, fell out of the world): a new one
+constexpr int64_t kDropWaitMs = 4000;                      // Turn On while carried: the hand has this long to let go
+constexpr int64_t kBoxLookMs = 400;                        // CLIENT: the mirror cube looked for this often
+constexpr float kBoxFindCm = 250.f;
+constexpr int64_t kAdoptAfterMs = 15000;                   // HOST: a loaded world's leftover CL4P cubes, looked for once
 
 // ---- the sounds (bl2_loader.<kind><N>.wav: jack_shop/scripts/make_jack_clips.py) ----
 constexpr const char* kSfx = "bl2_loader";
@@ -370,6 +395,19 @@ struct Bot {
     void* fuseLamp = nullptr;
     int32_t fuseLampIdx = -1;
     bool fuseLampTried = false;
+    // the CL4P unit's box (every peer: its own cube; HOST: the cube it spawned)
+    void* box = nullptr;
+    int32_t boxIdx = -1;
+    float pitch = 0.f, roll = 0.f;   // folded: its tilt (the cube's); pos / yaw are the folded feet and facing
+    float targetPitch = 0.f, targetRoll = 0.f;
+    bool dropAsk = false;      // every peer: the host asks the carrier to let go (Turn On)
+    int64_t foldDoneAt = 0, boxRetryAt = 0, boxLookAt = 0;
+    int64_t onAt = 0;          // HOST: Turn On asked while folded (0: no); it unfolds once the cube is let go
+    uint8_t onBy = 0;          // HOST: who asked
+    int64_t freeAt = 0;        // HOST: Turn On: the cube was first seen let go (0: still in a hand)
+    int boxFails = 0;          // HOST: cube spawns that failed in a row (5: it stays folded where it is, no box)
+    FVector lastRest{};        // HOST: the cube's last place at rest on the ground
+    bool haveRest = false;
 };
 std::vector<Bot> g_bots;
 uint32_t g_nextId = 1;
@@ -443,6 +481,11 @@ N::JackShopPayload PoseOf(const Bot& b, uint8_t op) {
     p.yaw = b.yaw;
     p.amount = b.dieAt ? static_cast<float>(std::max<int64_t>(0, b.dieAt - NowMs())) / 1000.f : 0.f;
     p.flags = b.hunter ? N::kJackModeHunt : b.mode;
+    if (b.item == N::kJackItemClaptrap && b.mode == N::kJackCmdOff) {   // folded: its tilt, and a let-go ask
+        const auto h = [](float d) { return static_cast<uint16_t>(static_cast<int16_t>(std::clamp(d, -180.f, 180.f) * 100.f)); };
+        p.price = static_cast<int32_t>((static_cast<uint32_t>(h(b.pitch)) << 16) | h(b.roll));
+        p.seq = b.onAt ? 1u : 0u;
+    }
     return p;
 }
 
@@ -457,6 +500,221 @@ N::JackShopPayload DropOf(const Bot& b, const FVector& land, float yaw) {
     p.yaw = yaw;
     p.flags = b.hunter ? N::kJackModeHunt : 0;
     return p;
+}
+
+// ---- the CL4P unit's box: the hidden cube under its folded copy (every peer its own) ----
+
+// `v` turned by `r` (UE's FRotationMatrix: its rows are the turned X, Y, Z axes).
+FVector Turn(const ue_wrap::FRotator& r, const FVector& v) {
+    const float d = 3.14159265f / 180.f;
+    const float sp = std::sin(r.Pitch * d), cp = std::cos(r.Pitch * d), sy = std::sin(r.Yaw * d), cy = std::cos(r.Yaw * d);
+    const float sr = std::sin(r.Roll * d), cr = std::cos(r.Roll * d);
+    const FVector x{cp * cy, cp * sy, sp};
+    const FVector y{sr * sp * cy - cr * sy, sr * sp * sy + cr * cy, -sr * cp};
+    const FVector z{-(cr * sp * cy + sr * sy), cy * sr - cr * sp * sy, cr * cp};
+    return FVector{x.X * v.X + y.X * v.Y + z.X * v.Z, x.Y * v.X + y.Y * v.Y + z.Y * v.Z, x.Z * v.X + y.Z * v.Y + z.Z * v.Z};
+}
+
+bool BoxLive(const Bot& b) { return b.box && R::IsLiveByIndex(b.box, b.boxIdx); }
+
+// The cube's mesh box in its own space, unscaled: UStaticMesh::GetBoundingBox (GetBounds when it is missing).
+bool BoxRaw(void* box, FVector& mn, FVector& mx) {
+    void* comp = ue_wrap::prop::GetStaticMesh(box);
+    if (!comp || !R::IsLive(comp)) return false;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(comp), L"StaticMesh");
+    void* sm = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(comp) + off) : nullptr;
+    if (!sm || !R::IsLive(sm)) return false;
+    if (void* fn = R::FindFunction(R::ClassOf(sm), L"GetBoundingBox")) {
+        ue_wrap::ParamFrame f(fn);
+        FVector v[2]{};
+        if (f.valid() && ue_wrap::Call(sm, f) && f.GetRaw(L"ReturnValue", v, sizeof(v)) && v[1].X > v[0].X) {
+            mn = v[0];
+            mx = v[1];
+            return true;
+        }
+    }
+    if (void* fn = R::FindFunction(R::ClassOf(sm), L"GetBounds")) {   // FBoxSphereBounds: Origin, BoxExtent, SphereRadius
+        ue_wrap::ParamFrame f(fn);
+        FVector v[2]{};
+        if (f.valid() && ue_wrap::Call(sm, f) && f.GetRaw(L"ReturnValue", v, sizeof(v)) && v[1].X > 0.f) {
+            mn = FVector{v[0].X - v[1].X, v[0].Y - v[1].Y, v[0].Z - v[1].Z};
+            mx = FVector{v[0].X + v[1].X, v[0].Y + v[1].Y, v[0].Z + v[1].Z};
+            return true;
+        }
+    }
+    return false;
+}
+
+// The cube's scale for the folded block and its middle in its own (scaled) space. False when its mesh box is unread.
+bool BoxFit(void* box, FVector& scale, FVector& mid) {
+    FVector mn{}, mx{};
+    if (!BoxRaw(box, mn, mx) || mx.Y <= mn.Y || mx.Z <= mn.Z) return false;
+    scale = FVector{kBoxX / (mx.X - mn.X), kBoxY / (mx.Y - mn.Y), kBoxZ / (mx.Z - mn.Z)};
+    mid = FVector{(mn.X + mx.X) * 0.5f * scale.X, (mn.Y + mx.Y) * 0.5f * scale.Y, (mn.Z + mx.Z) * 0.5f * scale.Z};
+    return true;
+}
+
+// A cube made a CL4P box on this peer: hidden (the folded copy is what is seen) and scaled to the block. Idempotent.
+void DressBox(void* box) {
+    E::SetActorHiddenInGame(box, true);
+    FVector s{}, mid{};
+    if (!BoxFit(box, s, mid)) return;
+    const FVector now = E::GetActorScale3D(box);
+    if (std::fabs(now.X - s.X) > 0.005f || std::fabs(now.Y - s.Y) > 0.005f || std::fabs(now.Z - s.Z) > 0.005f)
+        E::SetActorScale3D(box, s);
+}
+
+// A cube that is a CL4P box (a leftover one in a loaded save): its scaled block matches.
+bool IsClapBox(void* box) {
+    FVector mn{}, mx{};
+    if (!BoxRaw(box, mn, mx)) return false;
+    const FVector s = E::GetActorScale3D(box);
+    return std::fabs((mx.X - mn.X) * s.X - kBoxX) < 1.5f && std::fabs((mx.Y - mn.Y) * s.Y - kBoxY) < 1.5f &&
+           std::fabs((mx.Z - mn.Z) * s.Z - kBoxZ) < 1.5f;
+}
+
+// The folded unit's feet / facing / tilt from where its cube is. False when the cube's place does not read.
+bool FromBox(Bot& b) {
+    FVector at{}, s{}, mid{};
+    ue_wrap::FRotator r{};
+    if (!E::TryGetActorLocation(b.box, at) || !E::TryGetActorRotation(b.box, r)) return false;
+    if (!BoxFit(b.box, s, mid)) mid = FVector{};
+    const FVector c = Turn(r, mid), m = Turn(r, FVector{kFoldCx, 0.f, kFoldCz});
+    b.pos = FVector{at.X + c.X - m.X, at.Y + c.Y - m.Y, at.Z + c.Z - m.Z};
+    b.yaw = r.Yaw;
+    b.pitch = r.Pitch;
+    b.roll = r.Roll;
+    return true;
+}
+
+// The folded copy: on this peer's own cube when it has one, else where the host's pose puts it.
+void PlaceFolded(Bot& b) {
+    if (!b.copy.Live()) return;
+    if (BoxLive(b)) FromBox(b);
+    E::SetActorLocation(b.copy.actor, FVector{b.pos.X, b.pos.Y, b.pos.Z + b.copy.feetOffset});
+    E::SetActorRotation(b.copy.actor, ue_wrap::FRotator{b.pitch, b.yaw + kYawOffset, b.roll});
+}
+
+// HOST: a cube for the folded unit through the gamemode's own spawn verb (the spawn menu's), so the prop sync carries
+// its birth to every peer. Its block's middle where the folded mesh's is, facing the unit's way.
+bool SpawnBox(Bot& b) {
+    void* gm = ue_wrap::world_singleton::Gamemode();
+    void* fn = gm ? R::FindFunction(R::ClassOf(gm), L"spawnPropThroughGamemode") : nullptr;
+    if (!fn) return false;
+    const ue_wrap::FRotator r{0.f, b.yaw, 0.f};
+    const FVector m = Turn(r, FVector{kFoldCx, 0.f, kFoldCz + 2.f});
+    const FVector mid{b.pos.X + m.X, b.pos.Y + m.Y, b.pos.Z + m.Z};
+    ue_wrap::FTransform xf = ue_wrap::MakeTransform(mid);
+    const float h = b.yaw * 3.14159265f / 360.f;
+    xf.RotZ = std::sin(h);
+    xf.RotW = std::cos(h);
+    ue_wrap::ParamFrame f(fn);
+    const R::FName row = ue_wrap::fname_utils::StringToFName(kBoxRow);
+    void* box = nullptr;
+    if (f.valid() && f.SetRaw(L"prop", &row, sizeof(row)) && f.SetRaw(L"InputPin", &xf, sizeof(xf)) &&
+        f.Set<int32_t>(L"Amount", 1) && ue_wrap::Call(gm, f))
+        box = f.Get<void*>(L"actor ");
+    if (!box || !R::IsLive(box)) {
+        UE_LOGW("hyperion_bots: HOST the CL4P unit %u's box did not spawn (spawnPropThroughGamemode %s)", b.id, box ? "dead" : "none");
+        return false;
+    }
+    b.box = box;
+    b.boxIdx = R::InternalIndexOf(box);
+    DressBox(box);
+    FVector s{}, bm{};
+    if (BoxFit(box, s, bm)) {   // its own middle on the block's
+        const FVector c = Turn(r, bm);
+        E::SetActorLocation(box, FVector{mid.X - c.X, mid.Y - c.Y, mid.Z - c.Z});
+    } else {
+        UE_LOGW("hyperion_bots: the cube's mesh box did not read -- the CL4P unit %u's box keeps the cube's own size", b.id);
+    }
+    UE_LOGI("hyperion_bots: HOST the CL4P unit %u folds into a box (%p) at (%.0f, %.0f, %.0f)", b.id, box, mid.X, mid.Y, mid.Z);
+    return true;
+}
+
+// The unit leaves: the HOST's cube goes with it (the prop sync takes it off every peer); a client never destroys a
+// keyed prop (that crosses as a destroy), it just forgets its mirror.
+void DropBox(Bot& b) {
+    if (BoxLive(b) && IsHost()) {
+        JA::TraceIgnore(b.box, false);
+        E::DestroyActor(b.box);
+    }
+    b.box = nullptr;
+    b.boxIdx = -1;
+}
+
+// CLIENT, folded: its own mirror of the host's cube (the prop sync's, found by its row near the host's pose), hidden
+// and scaled here too; the host's let-go ask drops it from this peer's hand.
+void ClientBox(Bot& b, int64_t now) {
+    if (b.item != N::kJackItemClaptrap || b.mode != N::kJackCmdOff || b.clip != kCFolded) {
+        b.box = nullptr;   // the host's destroy takes the mirror away
+        return;
+    }
+    if (!BoxLive(b)) b.box = nullptr;
+    if (now >= b.boxLookAt) {
+        b.boxLookAt = now + kBoxLookMs;
+        if (!b.box) {
+            const FVector m = Turn(ue_wrap::FRotator{b.targetPitch, b.targetYaw, b.targetRoll}, FVector{kFoldCx, 0.f, kFoldCz});
+            std::vector<void*> taken;
+            for (const Bot& o : g_bots)
+                if (o.box && &o != &b) taken.push_back(o.box);
+            const ue_wrap::prop::NearbyExclusion ex{taken.data(), taken.size()};
+            if (void* c = ue_wrap::prop::FindNearbySameClass(L"prop_C", FVector{b.target.X + m.X, b.target.Y + m.Y, b.target.Z + m.Z},
+                                                             kBoxFindCm, kBoxRow, ex)) {
+                b.box = c;
+                b.boxIdx = R::InternalIndexOf(c);
+                UE_LOGI("hyperion_bots: the CL4P unit %u rides this peer's cube %p", b.id, c);
+            }
+        }
+        if (BoxLive(b)) DressBox(b.box);   // hidden and scaled (again: the mirror may be remade)
+    }
+    if (BoxLive(b) && b.dropAsk)
+        if (void* me = coop::players::Registry::Get().Local(); me && E::ReleaseMainPlayerGrabIfHolding(me, b.box))
+            UE_LOGI("hyperion_bots: Turn On -- this peer's hand lets the CL4P unit %u's box go", b.id);
+}
+
+// HOST: a loaded world's CL4P boxes (saved folded: a hidden cube at the block's scale) come back as folded units, the
+// host's own. Once per world, a while after it starts.
+void* g_adoptWorld = nullptr;
+int64_t g_adoptAt = 0;
+void TickAdopt(int64_t now) {
+    void* w = JA::WorldCtx();
+    if (!w) { g_adoptWorld = nullptr; return; }
+    if (w != g_adoptWorld) {
+        g_adoptWorld = w;
+        g_adoptAt = now + kAdoptAfterMs;
+        return;
+    }
+    if (!g_adoptAt || now < g_adoptAt) return;
+    g_adoptAt = 0;
+    const uint8_t me = static_cast<uint8_t>(coop::players::Registry::Get().LocalPeerId());
+    for (void* a : R::FindObjectsByClass(L"prop_C")) {
+        if (!a || !R::IsLive(a) || ue_wrap::prop::GetPropNameString(a) != kBoxRow || !IsClapBox(a)) continue;
+        bool ours = false;
+        for (const Bot& o : g_bots) ours = ours || o.box == a;
+        if (ours) continue;
+        Bot b;
+        b.id = g_nextId++;
+        b.item = N::kJackItemClaptrap;
+        b.owner = b.leader = me;
+        b.t0 = now - coop::moonshot::kRevealMs;
+        b.revealed = true;
+        b.box = a;
+        b.boxIdx = R::InternalIndexOf(a);
+        if (!FromBox(b)) continue;
+        b.land = b.lastRest = b.target = b.pos;
+        b.haveRest = true;
+        b.landYaw = b.targetYaw = b.yaw;
+        b.mode = N::kJackCmdOff;
+        b.clip = kCFolded;
+        b.clipAt = now;
+        DressBox(a);
+        JA::TraceIgnore(a, true);
+        HV::WorldWarm(kClapSfx);
+        g_bots.push_back(b);
+        UE_LOGI("hyperion_bots: HOST a saved CL4P box (%p) is a folded CL4P unit %u again at (%.0f, %.0f, %.0f), slot %u's",
+                a, b.id, b.pos.X, b.pos.Y, b.pos.Z, static_cast<unsigned>(me));
+    }
 }
 
 // ---- every peer: the copy, its clip, its sounds ----
@@ -483,16 +741,22 @@ void ShowCopy(Bot& b) {
                                          loader ? kLoaderHalfCm : kClapHalfCm, b.copy.feetOffset, 1.f, IsHost());
         UE_LOGI("hyperion_bots: %s %u hitbox %s", ItemName(b.item), b.id, b.body.comp ? "on" : "NOT made");
     }
-    coop::visitor_body::Set(b.body, true);
-    JA::Place(b.copy, b.pos, b.yaw, kYawOffset);
+    const bool folded = b.item == N::kJackItemClaptrap && b.mode == N::kJackCmdOff;
+    coop::visitor_body::Set(b.body, !folded);   // folded: no capsule, the cube is what the hand and the world touch
+    if (folded) PlaceFolded(b);
+    else JA::Place(b.copy, b.pos, b.yaw, kYawOffset);
     if (b.copy.shownClip != b.clip) {
         const float rate = b.item == N::kJackItemClaptrap && b.clip == kCMove && b.walking ? 1.3f
                            : b.hunter && b.clip == kLWalk                                 ? kHuntNearRate
                            : b.hunter && b.clip == kLRun                                  ? kHuntRunRate
                            : b.hunter && b.clip == kLSuicide                              ? kHuntSuicideRate
                                                                                           : 1.f;
-        if (!JA::PlayAnim(b.copy, AnimPath(b, b.clip).c_str(), Clip(b, b.clip).loop, rate, b.clip) &&
-            b.item == N::kJackItemLoader && b.clip >= kLFirstExp && b.clip < kLClips) {   // an old jack.pak: once, not every tick
+        const bool shown = JA::PlayAnim(b.copy, AnimPath(b, b.clip).c_str(), Clip(b, b.clip).loop, rate, b.clip);
+        if (!shown && b.item == N::kJackItemClaptrap && b.clip >= kCFold && b.clip < kCClips) {   // a jack.pak from before 12-12's fold
+            UE_LOGW("hyperion_bots: A_Claptrap_%ls did not load (an old jack.pak?) -- the CL4P unit %u stands idle", Clip(b, b.clip).name, b.id);
+            JA::PlayAnim(b.copy, AnimPath(b, kCIdle).c_str(), true, 1.f, b.clip);
+        }
+        if (!shown && b.item == N::kJackItemLoader && b.clip >= kLFirstExp && b.clip < kLClips) {   // an old jack.pak: once, not every tick
             const uint8_t f = kLExpFallback[b.clip];
             UE_LOGW("hyperion_bots: A_LoaderEXP_%ls did not load -- the hunter %u plays A_Loader_%ls", Clip(b, b.clip).name, b.id,
                     kLoaderClips[f].name);
@@ -1691,6 +1955,111 @@ void BrainWander(Bot& b, float dt, int64_t now) {
     OpenDoors(b, now);
 }
 
+// HOST: Turn On, the box let go: it unfolds where the box came to rest -- on the NavMesh by it (in water or over a
+// ledge: the nearest walkable spot, else the box's last rest on the ground, else a digistruct beside who asked) --
+// the cube goes, Unfold plays, then it follows who asked from that spot with a fresh path.
+void Unfold(Bot& b, int64_t now) {
+    void* ctx = JA::WorldCtx();
+    FVector at = b.pos, on{};
+    const char* how = "where the box lies (no NavMesh near)";
+    bool digi = false;
+    if (ctx && E::ProjectToNav(ctx, b.pos, FVector{300.f, 300.f, 600.f}, &on)) {
+        at = on;
+        how = "by the box";
+    } else if (ctx && b.haveRest && E::ProjectToNav(ctx, b.lastRest, FVector{400.f, 400.f, 600.f}, &on)) {
+        at = on;
+        how = "at the box's last rest";
+        digi = true;
+    } else if (void* body = BodyOf(b.onBy); ctx && body) {
+        FVector him{};
+        if (E::TryGetActorLocation(body, him) &&
+            E::ProjectToNav(ctx, FVector{him.X, him.Y, him.Z - 90.f}, FVector{400.f, 400.f, 600.f}, &on)) {
+            at = on;
+            how = "beside who asked (the box is off the NavMesh)";
+            digi = true;
+        }
+    }
+    float gz = 0.f;
+    if (JA::Ground(at, 100.f, 300.f, &gz, nullptr)) at.Z = gz;
+    if (BoxLive(b)) {
+        JA::TraceIgnore(b.box, false);
+        E::DestroyActor(b.box);   // the prop sync's destroy seam takes it off every peer
+    }
+    b.box = nullptr;
+    b.boxIdx = -1;
+    b.pos = at;
+    b.pitch = b.roll = 0.f;
+    b.mode = N::kJackCmdFollow;
+    b.leader = b.onBy;
+    b.onAt = b.freeAt = 0;
+    b.walking = false;
+    b.blocked = false;
+    b.nav = Nav{};
+    b.farSince = b.noPathSince = 0;
+    b.lastTeleport = now;   // the feet may rise to the new spot this tick
+    b.ring.clear();
+    b.ringLeft = 0;
+    SetClip(b, kCUnfold);
+    b.busyUntil = now + static_cast<int64_t>(kClapClips[kCUnfold].seconds * 1000.f);
+    HostCue(b, digi ? kCueDigi : kCueServoUp);
+    b.nextPose = 0;
+    UE_LOGI("hyperion_bots: HOST the CL4P unit %u unfolds %s at (%.0f, %.0f, %.0f) -- following slot %u", b.id, how, at.X,
+            at.Y, at.Z, static_cast<unsigned>(b.leader));
+}
+
+// HOST, mode Off: the fold, then the box. The cube's place is the unit's (the hand and the world move it); a cube gone
+// (pocketed, out of the world) comes back at its last rest. Turn On waits for the hand to let go (asked to).
+void BrainOff(Bot& b, int64_t now) {
+    b.walking = false;
+    if (b.clip != kCFold && b.clip != kCFolded) {
+        SetClip(b, kCFold);
+        b.foldDoneAt = now + static_cast<int64_t>(kClapClips[kCFold].seconds * 1000.f);
+    }
+    if (b.clip == kCFold) {
+        if (now < b.foldDoneAt) return;
+        SetClip(b, kCFolded);
+        b.nextPose = 0;
+        b.lastRest = b.pos;
+        b.haveRest = true;
+        if (b.onAt) { Unfold(b, now); return; }   // Turn On while it folded: straight back up
+        b.boxFails = 0;
+        if (SpawnBox(b)) JA::TraceIgnore(b.box, true);   // the bots' ground traces never stand on it
+        else { b.boxRetryAt = now + kBoxRetryMs; ++b.boxFails; }
+        return;
+    }
+    if (!BoxLive(b)) {
+        b.box = nullptr;
+        if (b.onAt) { Unfold(b, now); return; }
+        if (now < b.boxRetryAt || b.boxFails >= 5) return;
+        b.boxRetryAt = now + kBoxRetryMs;
+        if (b.haveRest) b.pos = b.lastRest;
+        b.pitch = b.roll = 0.f;
+        UE_LOGI("hyperion_bots: HOST the CL4P unit %u's box is gone (pocketed or out of the world) -- a new one at (%.0f, %.0f, %.0f)",
+                b.id, b.pos.X, b.pos.Y, b.pos.Z);
+        if (SpawnBox(b)) { JA::TraceIgnore(b.box, true); b.boxFails = 0; }
+        else ++b.boxFails;
+        b.nextPose = 0;
+        return;
+    }
+    const FVector was = b.pos;
+    if (!FromBox(b)) return;
+    const FVector mid = [&] { const FVector m = Turn(ue_wrap::FRotator{b.pitch, b.yaw, b.roll}, FVector{kFoldCx, 0.f, kFoldCz});
+                              return FVector{b.pos.X + m.X, b.pos.Y + m.Y, b.pos.Z + m.Z}; }();
+    const bool still = std::hypot(Dist2D(was, b.pos), b.pos.Z - was.Z) < 0.5f;
+    float gz = 0.f;
+    if (still && JA::Ground(mid, 10.f, kBoxZ * 0.5f + 60.f, &gz, nullptr)) {
+        b.lastRest = FVector{mid.X, mid.Y, gz};
+        b.haveRest = true;
+    }
+    if (!b.onAt) return;
+    void* me = coop::players::Registry::Get().Local();
+    if (me) E::ReleaseMainPlayerGrabIfHolding(me, b.box);   // the host's own hand lets go here; a client's on the ask
+    const bool held = coop::prop_hold::HostHolds(b.box) || coop::remote_prop::IsActorDrivenByOtherThan(b.box, -1);
+    if (held && now - b.onAt < kDropWaitMs) return;
+    if (!b.freeAt) b.freeAt = now;
+    if (still || now - b.freeAt >= 1500 || now - b.onAt >= kDropWaitMs + 1500) Unfold(b, now);   // landed, or long enough
+}
+
 void BrainClaptrap(Bot& b, float dt, int64_t now) {
     if (now < b.busyUntil) return;   // the arrival dance
     // its buyer gone a minute (left the game, or down): it says bye and digistructs away
@@ -1712,9 +2081,8 @@ void BrainClaptrap(Bot& b, float dt, int64_t now) {
         return;
     }
     if (b.task != kTaskNone) EndTask(b);
-    if (b.mode == N::kJackCmdOff) {   // powered down where it stands: no wheels, no lamp, no chatter
-        b.walking = false;
-        SetClip(b, kCIdle);
+    if (b.mode == N::kJackCmdOff) {   // powered down and folded into its box: no wheels, no lamp, no chatter
+        BrainOff(b, now);
         return;
     }
     if (b.mode == N::kJackCmdPatrol) {
@@ -1781,6 +2149,7 @@ void Remove(uint32_t id, bool destroyed) {
             HV::WorldStop(kWheelChannel);
             g_wheelBot = 0;
         }
+        DropBox(*it);
         JA::Kill(it->copy);
         UE_LOGI("hyperion_bots: %s %u %s", ItemName(it->item), id, destroyed ? "destroyed" : "gone");
         g_bots.erase(it);
@@ -1790,7 +2159,10 @@ void Remove(uint32_t id, bool destroyed) {
 
 void ClearAll(const char* why) {
     if (!g_bots.empty()) UE_LOGI("hyperion_bots: %zu bots gone (%s)", g_bots.size(), why);
-    for (Bot& b : g_bots) JA::Kill(b.copy);
+    for (Bot& b : g_bots) {
+        DropBox(b);
+        JA::Kill(b.copy);
+    }
     g_bots.clear();
     g_says.clear();
     if (g_wheelBot) HV::WorldStop(kWheelChannel);
@@ -1923,7 +2295,12 @@ void TickWheels() {
 
 constexpr uint32_t kVkE = 0x45, kVkEscape = 0x1B;
 constexpr unsigned kWmKeyDown = 0x0100, kWmKeyUp = 0x0101;
-enum : int { kKeyDown = 1, kKeyUp, kKeyEsc };
+enum : int { kKeyDown = 1, kKeyUp, kKeyEsc, kKeyFoldDown, kKeyFoldUp };
+constexpr int64_t kFoldHoldMs = 450;   // E held this long on a folded CL4P box: the radial (a tap is the game's grab)
+std::atomic<bool> g_aimFoldA{false};   // the aimed bot is a folded CL4P box
+std::atomic<bool> g_eFold{false};      // E went down on one (passed to the game)
+uint32_t g_foldBot = 0;                // game thread: that box, until the hold opens the radial or E comes up
+int64_t g_foldAt = 0;
 std::mutex g_keyMu;
 std::vector<int> g_keys;
 std::atomic<uint32_t> g_aimA{0};
@@ -1993,8 +2370,11 @@ uint32_t AimedBot() {
     for (const Bot& b : g_bots) {
         if (!b.revealed || !b.copy.Live() || b.mode == 0) continue;   // a wandering unit is aimed at, for its busy hint
         const bool loader = b.item == N::kJackItemLoader;
-        const float half = loader ? kLoaderHalfCm : kClapHalfCm, rad = loader ? kLoaderRadiusCm : kClapRadiusCm;
-        const FVector c{b.pos.X, b.pos.Y, b.pos.Z + half};
+        const bool folded = !loader && b.mode == N::kJackCmdOff;   // its box: the folded block's middle
+        const float half = folded ? kBoxZ * 0.5f : loader ? kLoaderHalfCm : kClapHalfCm;
+        const float rad = folded ? kBoxX * 0.5f : loader ? kLoaderRadiusCm : kClapRadiusCm;
+        const FVector fm = folded ? Turn(ue_wrap::FRotator{b.pitch, b.yaw, b.roll}, FVector{kFoldCx, 0.f, kFoldCz}) : FVector{0.f, 0.f, half};
+        const FVector c{b.pos.X + fm.X, b.pos.Y + fm.Y, b.pos.Z + fm.Z};
         const FVector v{c.X - cam.X, c.Y - cam.Y, c.Z - cam.Z};
         const float t = v.X * f.X + v.Y * f.Y + v.Z * f.Z;
         if (t <= 0.f || t > bestT + rad) continue;
@@ -2069,8 +2449,29 @@ void TickMenu() {
     g_huntAim = aimHunt ? aimAny : 0;
     const uint32_t aim = aimHunt ? 0 : aimAny;
     g_aimA.store(aim, std::memory_order_release);
+    const auto foldedBox = [](const Bot* b) { return b && b->item == N::kJackItemClaptrap && b->mode == N::kJackCmdOff; };
+    g_aimFoldA.store(foldedBox(aim ? Find(aim) : nullptr), std::memory_order_release);
     void* ctrl = alive ? E::GetController(coop::players::Registry::Get().Local()) : nullptr;
+    const int64_t tnow = NowMs();
     for (int k : keys) {
+        if (k == kKeyFoldDown) { g_foldBot = aim; g_foldAt = tnow; continue; }
+        if (k == kKeyFoldUp) { g_foldBot = 0; continue; }
+    }
+    // E held on a folded box (the game took the press, so it may be in the hand now): the radial, Turn On in it
+    if (g_foldBot && !g_menuOpen && tnow - g_foldAt >= kFoldHoldMs) {
+        const Bot* fb = Find(g_foldBot);
+        if (foldedBox(fb) && fb->copy.Live() && ctrl) {
+            g_menuOpen = true;
+            g_menuBot = g_foldBot;
+            g_menuBase = E::GetControlRotation(ctrl);
+            g_curX = g_curY = 0.f;
+            g_menuSel = -1;
+            g_openA.store(true, std::memory_order_release);
+        }
+        g_foldBot = 0;
+    }
+    for (int k : keys) {
+        if (k == kKeyFoldDown || k == kKeyFoldUp) continue;
         const Bot* ab = aim ? Find(aim) : nullptr;
         if (k == kKeyDown && !g_menuOpen && ab && ab->mode != N::kJackModeWander && ctrl) {
             g_menuOpen = true;
@@ -2299,11 +2700,25 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         b->nav = Nav{};
         b->busyUntil = 0;
         b->repaired = 0;
-        SetClip(*b, kCIdle);
+        b->onAt = b->freeAt = 0;
+        SetClip(*b, kCFold);   // BL2's shutdown fold; BrainOff makes it a box once it is down
+        b->foldDoneAt = now + static_cast<int64_t>(kClapClips[kCFold].seconds * 1000.f);
         HostCue(*b, kCueServoDown);
         b->nextPose = 0;
         QueueScene(*b, kSCOff, true, now);
         UE_LOGI("hyperion_bots: HOST %s %u: %s -> Turn Off by slot %d", ItemName(b->item), b->id, CmdName(was), senderSlot);
+        return;
+    }
+    if (clap && p.cue == N::kJackCmdOn && b->mode == N::kJackCmdOff && (b->clip == kCFold || b->clip == kCFolded)) {
+        // Turn On, folded (12-12): whoever carries the box is asked to let go; it unfolds where the box lands (BrainOff)
+        if (b->onAt) return;
+        b->onAt = now;
+        b->onBy = static_cast<uint8_t>(senderSlot);
+        b->freeAt = 0;
+        b->nextPose = 0;
+        QueueScene(*b, kSCOn, false, now);
+        UE_LOGI("hyperion_bots: HOST %s %u: Turn On by slot %d -- unfolding once the box is let go", ItemName(b->item), b->id,
+                senderSlot);
         return;
     }
     if (clap && p.cue == N::kJackCmdOn) {   // Turn On: no roll either (Kam 12-12); it comes back up following
@@ -2434,6 +2849,15 @@ void OnWire(const N::JackShopPayload& p) {
         }
         b->target = at;
         b->targetYaw = p.yaw;
+        if (p.item == N::kJackItemClaptrap && p.flags == N::kJackCmdOff) {   // folded: its tilt and the let-go ask
+            const uint32_t t = static_cast<uint32_t>(p.price);
+            b->targetPitch = static_cast<float>(static_cast<int16_t>(t >> 16)) / 100.f;
+            b->targetRoll = static_cast<float>(static_cast<int16_t>(t & 0xFFFFu)) / 100.f;
+            b->dropAsk = (p.seq & 1u) != 0;
+        } else {
+            b->targetPitch = b->targetRoll = 0.f;
+            b->dropAsk = false;
+        }
         b->mode = p.flags;
         if (p.flags == N::kJackModeHunt) b->hunter = true;
         SetClip(*b, p.clip);
@@ -2457,6 +2881,7 @@ void Tick() {
     coop::moonshot::Tick();
     const bool host = IsHost();
     if (host) TickSays(now);
+    if (host) TickAdopt(now);
     if (g_bots.empty()) {
         if (g_menuOpen) CloseRadial();
         g_aimA.store(0, std::memory_order_release);
@@ -2481,10 +2906,15 @@ void Tick() {
             const FVector before = b.pos;
             if (b.item == N::kJackItemLoader) BrainLoader(b, dt, now);
             else BrainClaptrap(b, dt, now);
-            // every mode: the feet held to the ground (Stay pinned where it stands), never a climb
+            // every mode: the feet held to the ground (Stay pinned where it stands), never a climb -- but a folded
+            // box goes where the hand and the world put it
             float gz = 0.f;
-            if (JA::Ground(b.pos, kPinCm, kPinCm + 200.f, &gz, nullptr) && std::fabs(gz - b.pos.Z) <= kPinCm) b.pos.Z = gz;
-            else if (b.pos.Z > before.Z + 1.f && b.lastTeleport != now) b.pos.Z = before.Z;   // no ground near: no rise
+            if (b.item == N::kJackItemClaptrap && b.mode == N::kJackCmdOff && b.clip == kCFolded) {
+            } else if (JA::Ground(b.pos, kPinCm, kPinCm + 200.f, &gz, nullptr) && std::fabs(gz - b.pos.Z) <= kPinCm) {
+                b.pos.Z = gz;
+            } else if (b.pos.Z > before.Z + 1.f && b.lastTeleport != now) {
+                b.pos.Z = before.Z;   // no ground near: no rise
+            }
             if (now >= b.nextPosLog) {
                 b.nextPosLog = now + 5000;
                 UE_LOGI("hyperion_bots: pos %s %u (%.0f, %.0f, %.0f) mode %u clip %u%s", ItemName(b.item), b.id, b.pos.X,
@@ -2522,8 +2952,11 @@ void Tick() {
                 b.pos.Z += (b.target.Z - b.pos.Z) * k;
             }
             b.yaw = WrapDeg(b.yaw + WrapDeg(b.targetYaw - b.yaw) * std::min(1.f, dt * 8.f));
+            b.pitch = b.targetPitch;
+            b.roll = b.targetRoll;
             b.walking = b.clip == kCMove;
             PlayCue(b);
+            ClientBox(b, now);
         }
         ShowCopy(b);
         TickLamp(b, dark && b.mode != N::kJackCmdOff, dt);
@@ -2582,11 +3015,26 @@ bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam) {
             if (g_eHeld.load(std::memory_order_acquire) || open) return true;   // held: ours until it is let go
             if (repeat || g_aimA.load(std::memory_order_acquire) == 0) return false;
             if (!coop::input::input_owner::MayTakeKey(static_cast<unsigned>(wParam))) return false;
+            if (g_aimFoldA.load(std::memory_order_acquire)) {   // a folded CL4P box: the press is the game's (its grab);
+                g_eFold.store(true, std::memory_order_release);  // held on, it opens the radial (TickMenu)
+                std::lock_guard<std::mutex> lk(g_keyMu);
+                if (g_keys.size() < 16) g_keys.push_back(kKeyFoldDown);
+                return false;
+            }
             g_eHeld.store(true, std::memory_order_release);
             act = kKeyDown;
         } else {
-            if (!g_eHeld.exchange(false, std::memory_order_acq_rel)) return false;
-            act = kKeyUp;
+            if (g_eFold.exchange(false, std::memory_order_acq_rel)) {
+                if (!open) {   // a tap: the game's grab or drop; the long hold is called off
+                    std::lock_guard<std::mutex> lk(g_keyMu);
+                    if (g_keys.size() < 16) g_keys.push_back(kKeyFoldUp);
+                    return false;
+                }
+                act = kKeyUp;   // the radial it opened: the slice under the mouse
+            } else {
+                if (!g_eHeld.exchange(false, std::memory_order_acq_rel)) return false;
+                act = kKeyUp;
+            }
         }
     } else if (wParam == kVkEscape && open) {
         if (msg == kWmKeyUp) return true;
