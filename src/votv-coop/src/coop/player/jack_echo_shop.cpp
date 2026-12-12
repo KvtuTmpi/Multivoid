@@ -554,6 +554,7 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
     case N::kJackOpCallReply:
     case N::kJackOpCallLine:
     case N::kJackOpCallLoader:
+    case N::kJackOpCallRingFx:
         coop::jack_calls::OnReliable(p, senderSlot);   // Real Jack calls Tim (it sorts host / client itself)
         break;
     case N::kJackOpDrop:

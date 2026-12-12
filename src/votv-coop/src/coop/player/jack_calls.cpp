@@ -66,16 +66,31 @@ enum : uint8_t { kJtFirst = 0, kJtRing, kJtCall1, kJtCall2, kJtCall3, kJtCall4, 
 // A Ring's `cue`: 0 JT_FIRST, 1-4 JT_CALL_N.
 uint8_t SceneOfCue(uint8_t cue) { return cue == 0 ? kJtFirst : static_cast<uint8_t>(kJtCall1 + std::min<int>(cue, 4) - 1); }
 
-// ---- the ECHO's sounds: BL2's open / close blips (echo_fx, staged as jt_echo.step1/2.wav) ----
+// ---- the ECHO's sounds (echo_fx, BL2's own; tools\make_call_fx.py), all in the mod effects group ----
+// One-shots on Tim's peer, 2D, world channel 15: jt_echo.step<N>.wav, take N-1. 1-2 the ECHO open / close blips (kept,
+// unused), 3 pickup (ECHO pickup + static burst), 4 hang-up (static cut + close blip), 5 missed / disconnect (three
+// falling beeps), 6 dial-in blip (Jack cuts in mid-call).
 constexpr const char* kBlipSfx = "jt_echo";
 constexpr int kBlipChannel = 15;   // hero_voice's free world channel (7-13 are the shop's and the bots')
-constexpr int kBlipOpen = 0, kBlipClose = 1;
-constexpr int kBlipOpenMs = 640, kBlipCloseMs = 1070;
+constexpr int kFxPickup = 2, kFxHangup = 3, kFxMissed = 4, kFxDial = 5;
+constexpr int kFxFallbackMs[] = {640, 1070, 530, 1190, 1070, 250};
 constexpr float kBlipGain = 0.8f;
+constexpr float kDialGain = 0.6f;
 constexpr float kJackGain = 0.9f;   // Jack's rows in Tim's ears
+// Loops in one hero_voice kit lane on Tim's body (goku_kit holds 0-6): the ring (jt_ring_loop.wav, the beacon call
+// tone every 2 s) while it rings -- his own ears unplaced, the others 3D at his body -- then the line bed
+// (jt_line_loop.wav, ECHO static ~24 dB under Jack) from pickup to hang-up, his ears alone. Never both at once.
+constexpr int kCallLane = 7;
+constexpr const char* kRingLoop = "jt_ring_loop";
+constexpr const char* kLineLoop = "jt_line_loop";
+constexpr float kRingGain = 0.6f;
+constexpr float kRingRangeCm = 1500.f;   // nearby players hear his ECHO buzz (silent at 15 m)
+constexpr float kLineGain = 1.0f;        // the level is baked into the file
 
 // ---- the timings (Kam 12-12) ----
-constexpr int64_t kRingEveryMs = 8000;       // a ring pulse every ~8 s
+constexpr int64_t kRingEveryMs = 8000;       // a JT_RING row of Jack's every ~8 s (the ring tone loops every 2 s)
+constexpr int64_t kFirstRowMs = 4000;        // the ring alone (two rings) before his first JT_RING row
+constexpr int64_t kRemoteRingMaxMs = 45000;  // the others' peers: a ring never told to stop ends by itself
 constexpr int64_t kRingForMs = 30000;        // ~30 s, then missed
 constexpr int64_t kGapMs = 250;              // between a call's steps
 constexpr int64_t kWinLineMs = 3000;         // JT_LOADER_WIN, after the blast
@@ -206,19 +221,68 @@ void PlayTimAt(uint8_t scene, int order, uint8_t slot) {
             voiced ? "" : " (subtitle only)");
 }
 
+// ---- the ring and the line bed (kit lane kCallLane) ----
+bool g_ringOn = false;   // Tim's peer: his ECHO rings (the others were told)
+bool g_lineOn = false;   // Tim's peer: the line bed runs
+int64_t g_remoteRing[kMaxPeers] = {};   // the others' peers: slot's ECHO rings since (0: not)
+uint32_t g_callId = 0;
+
+bool PlayRingAt(int slot, bool local) {
+    if (HV::KitLoad(kRingLoop) < 0) return false;
+    return HV::KitPlay(kCallLane, local ? 0 : slot, local, kRingLoop, kRingGain, false, true, kRingRangeCm);
+}
+void SendRingFx(bool on) {
+    N::JackShopPayload p{};
+    p.op = N::kJackOpCallRingFx;
+    p.slot = LocalSlot();
+    p.result = on ? 1 : 0;
+    p.seq = g_callId;
+    Send(p, -1);   // the host's own to everyone; a client's to the host, which relays it
+}
+void StartRing() {
+    PlayRingAt(0, true);   // not ready yet (clip, device): TickTim tries again
+    g_ringOn = true;
+    SendRingFx(true);
+}
+void StopRing() {
+    if (!g_ringOn) return;
+    g_ringOn = false;
+    HV::KitStop(kCallLane, 0, true);
+    SendRingFx(false);
+}
+void StartLine() {
+    g_lineOn = true;
+    if (HV::KitLoad(kLineLoop) >= 0) HV::KitPlay(kCallLane, 0, true, kLineLoop, kLineGain, false, true);
+}
+void StopLine() {
+    if (!g_lineOn) return;
+    g_lineOn = false;
+    HV::KitStop(kCallLane, 0, true);
+}
+// The others' peers: slot `slot`'s ECHO rings at his body, or stops.
+void RemoteRing(int slot, bool on) {
+    if (slot < 0 || slot >= kMaxPeers || slot == LocalSlot()) return;
+    if (on) {
+        g_remoteRing[slot] = NowMs();
+        PlayRingAt(slot, false);
+    } else if (g_remoteRing[slot]) {
+        g_remoteRing[slot] = 0;
+        HV::KitStop(kCallLane, slot, false);
+    }
+}
+
 // ---- Tim's peer: the steps of a ring or a call ----
-enum : uint8_t { kStepBlip = 1, kStepRow = 2 };
+enum : uint8_t { kStepBlip = 1, kStepRow = 2, kStepLine = 3 };
 struct Step {
     uint8_t kind = 0;
     uint8_t scene = 0;   // kStepRow
-    int order = 1;       // kStepRow; kStepBlip: the take
+    int order = 1;       // kStepRow; kStepBlip: the take; kStepLine: 1 the bed starts, 0 it stops
 };
 std::deque<Step> g_steps;
 int64_t g_stepAt = 0;   // the next step may start
 
 enum : uint8_t { kIdle = 0, kRinging, kInCall };
 uint8_t g_phase = kIdle;
-uint32_t g_callId = 0;
 uint8_t g_callCue = 0;
 uint8_t g_lead = 0;
 int64_t g_ringStart = 0, g_nextPulse = 0;
@@ -241,13 +305,34 @@ void QueueBlip(int take) { g_steps.push_back(Step{kStepBlip, 0, take}); }
 void QueueRow(uint8_t scene, int order) {
     if (order > 0) g_steps.push_back(Step{kStepRow, scene, order});
 }
+void QueueLine(bool on) { g_steps.push_back(Step{kStepLine, 0, on ? 1 : 0}); }
+// A call's rows of `scene`, a dial-in blip before each Jack row that cuts in after one of Tim's.
+void QueueScene(uint8_t scene) {
+    bool timBefore = false;
+    for (int o = 1, n = RowCount(scene); o <= n; ++o) {
+        coop::hero_chatter::EventLine row;
+        const bool tim = coop::hero_chatter::FindEventLine(kScenes[scene], o, row) && row.role == "TIM";
+        if (!tim && timBefore) QueueBlip(kFxDial);
+        QueueRow(scene, o);
+        timBefore = tim;
+    }
+}
 
 // Plays one step; returns its length in ms.
 int64_t PlayStep(const Step& st) {
+    if (st.kind == kStepLine) {
+        if (st.order) StartLine();
+        else StopLine();
+        return 0;
+    }
     if (st.kind == kStepBlip) {
-        HV::WorldPlay(kBlipChannel, kBlipSfx, HV::Event::Step, st.order, true, 0.f, 0.f, 0.f, kBlipGain, 0, true);
+        if (st.order == kFxHangup) StopLine();   // the static cut is the hang-up's own
+        // `line` false: the mod effects group
+        HV::WorldPlay(kBlipChannel, kBlipSfx, HV::Event::Step, st.order, true, 0.f, 0.f, 0.f,
+                      st.order == kFxDial ? kDialGain : kBlipGain, 0, false);
         const int ms = HV::WorldClipMs(kBlipSfx, HV::Event::Step, st.order);
-        return ms > 0 ? ms : (st.order == kBlipOpen ? kBlipOpenMs : kBlipCloseMs);
+        const int n = static_cast<int>(sizeof(kFxFallbackMs) / sizeof(kFxFallbackMs[0]));
+        return ms > 0 ? ms : kFxFallbackMs[st.order >= 0 && st.order < n ? st.order : 0];
     }
     coop::hero_chatter::EventLine row;
     if (!coop::hero_chatter::FindEventLine(kScenes[st.scene], st.order, row)) return 0;
@@ -304,6 +389,8 @@ void StopLocal(const char* why) {
     g_stepAt = 0;
     g_phase = kIdle;
     HV::ChatStopAt();   // Jack's running row (the placed line's voice)
+    StopRing();
+    StopLine();
 }
 
 void OnRing(const N::JackShopPayload& p) {
@@ -323,7 +410,9 @@ void OnRing(const N::JackShopPayload& p) {
     }
     HV::WorldWarm(kBlipSfx);
     g_phase = kRinging;
-    g_ringStart = g_nextPulse = NowMs();
+    g_ringStart = NowMs();
+    g_nextPulse = g_ringStart + kFirstRowMs;   // the ECHO buzzes a moment before Jack starts talking
+    StartRing();
     UE_LOGI("jack_calls: call %u rings (%s, lead %u)%s", p.seq, kScenes[SceneOfCue(p.cue)], static_cast<unsigned>(p.cueArg),
             p.flags ? " [test]" : "");
     coop::chat_feed::Push("ECHO: incoming call from Handsome Jack. Answer it with The Boss in your ECHO (Q).",
@@ -343,17 +432,27 @@ void TickTim(int64_t now) {
         Reply(wasRinging ? N::kJackCallReplyBusy : N::kJackCallReplyDone);
     }
     TickSteps(now);
+    // the loops start before their clip or the device is ready: tried again until they sound
+    if (g_ringOn && g_phase == kRinging && !HV::KitPlaying(kCallLane, 0, true)) PlayRingAt(0, true);
+    if (g_lineOn && !HV::KitPlaying(kCallLane, 0, true) && HV::KitLoad(kLineLoop) >= 0)
+        HV::KitPlay(kCallLane, 0, true, kLineLoop, kLineGain, false, true);
+    for (int i = 0; i < kMaxPeers; ++i) {   // the others' rings at their bodies
+        if (!g_remoteRing[i]) continue;
+        if (now - g_remoteRing[i] > kRemoteRingMaxMs || !BodyOf(i)) RemoteRing(i, false);
+        else if (!HV::KitPlaying(kCallLane, i, false)) PlayRingAt(i, false);
+    }
     if (g_phase == kRinging && StepsDone(now)) {
-        if (now - g_ringStart >= kRingForMs) {   // missed: Jack's line, then the Loader (the host's)
+        if (now - g_ringStart >= kRingForMs) {   // missed: the disconnect tone, Jack's line, then the Loader (the host's)
             g_phase = kIdle;
-            QueueBlip(kBlipOpen);
+            StopRing();
+            QueueBlip(kFxMissed);
+            QueueLine(true);
             QueueRow(kJtMissed, PickRow(kJtMissed, 0));
-            QueueBlip(kBlipClose);
+            QueueBlip(kFxHangup);
             UE_LOGI("jack_calls: call %u missed", g_callId);
             Reply(N::kJackCallReplyMissed);
         } else if (now >= g_nextPulse) {
             g_nextPulse = now + kRingEveryMs;
-            QueueBlip(kBlipOpen);
             g_lastRing = PickRow(kJtRing, g_lastRing);
             QueueRow(kJtRing, g_lastRing);
         }
@@ -365,10 +464,11 @@ void TickTim(int64_t now) {
     }
     if (g_winAt && now >= g_winAt && g_phase == kIdle && StepsDone(now) && jack && !HV::StoryActive()) {
         g_winAt = 0;
-        QueueBlip(kBlipOpen);
+        QueueBlip(kFxPickup);   // Jack's line opens on its own: no ring
+        QueueLine(true);
         g_lastLead = PickRow(kJtWin, 0);
         QueueRow(kJtWin, g_lastLead);
-        QueueBlip(kBlipClose);
+        QueueBlip(kFxHangup);
     }
     Boss b;
     b.ringing = g_phase == kRinging;
@@ -590,6 +690,7 @@ void OnDisconnect() {
     // A host whose last client left keeps its own calls (the session lives on); clients' slots are dropped by HostTick.
     if (N::Session* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
     StopLocal("the session ended");
+    for (int i = 0; i < kMaxPeers; ++i) RemoteRing(i, false);
     g_winAt = 0;
     for (HostTim& t : g_tim) t = HostTim{};
     g_callCount = -1;
@@ -618,6 +719,18 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
             Send(out, -1);
         } else if (p.slot != LocalSlot()) {
             PlayTimAt(p.cue, p.cueArg, p.slot);
+        }
+        return;
+    case N::kJackOpCallRingFx:
+        if (host) {   // a Jack's ECHO rings or stops: judged (his slot; a start only while his call rings), then relayed
+            const HostTim& t = g_tim[senderSlot];
+            if (p.result && (!t.jack || t.phase != kHRinging || p.seq != t.callId)) return;
+            N::JackShopPayload out = p;
+            out.slot = static_cast<uint8_t>(senderSlot);
+            RemoteRing(out.slot, out.result != 0);
+            Send(out, -1);
+        } else if (p.slot != LocalSlot()) {
+            RemoteRing(p.slot, p.result != 0);
         }
         return;
     default:
@@ -652,15 +765,17 @@ bool Answer() {
     g_steps.clear();
     g_stepAt = 0;
     HV::ChatStopAt();   // the ring line
+    StopRing();
     g_phase = kInCall;
-    QueueBlip(kBlipOpen);
+    QueueBlip(kFxPickup);
+    QueueLine(true);
     if (g_lead == N::kJackCallLeadDead || g_lead == N::kJackCallLeadWin) {
         const uint8_t sc = g_lead == N::kJackCallLeadWin ? kJtWin : kJtDead;
         QueueRow(sc, PickRow(sc, sc == kJtWin ? g_lastLead : 0));
     }
     const uint8_t scene = SceneOfCue(g_callCue);
-    for (int o = 1, n = RowCount(scene); o <= n; ++o) QueueRow(scene, o);
-    QueueBlip(kBlipClose);
+    QueueScene(scene);
+    QueueBlip(kFxHangup);
     UE_LOGI("jack_calls: call %u answered -- %s", g_callId, kScenes[scene]);
     Reply(N::kJackCallReplyAnswered);
     return true;

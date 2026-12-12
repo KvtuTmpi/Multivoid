@@ -63,7 +63,8 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // kGokuKitCue*, flight / Kamehameha / aura on the puppet; HitIntent: kHitVerbKi, the Kamehameha's hit).
 // Kam 12-12 Goku SS lines: 2922 -> 2923 (VegetaEvent: kVegOpScareWin, a client Goku's scare kill; HeroCue kGokuKitCueFx:
 // the picks 0x80..0xBF, the Super Saiyan's SS_* lines at his body).
-inline constexpr uint16_t kProtocolVersion = 2924;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader)
+// Kam 12-12 Jack call sounds: 2924 -> 2925 (JackShop: kJackOpCallRingFx, Tim's ECHO ringing at his body for the others).
+inline constexpr uint16_t kProtocolVersion = 2925;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader); 2925 Jack call ring at Tim's body
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4752,12 +4753,15 @@ inline constexpr uint8_t kJackCmdPat     = 10;  // the Omega's pat: a happy wigg
 //   CallLoader(host to Tim's slot): his hunter Loader ended, `result` kJackCallLead* (DEAD: it died or gave up, WIN: it
 //             blew up on him).
 //   Hit       (client to host; the host's own goes straight in): the sender hit hunter bot `id`, its body at x, y, z.
+//   CallRingFx(Tim to host, host to all; since 2925): Tim's ECHO rings at slot `slot`'s body (`result` 1) or stops
+//             (`result` 0) for call `seq`; the others play the ring loop at his body. Tim's peer drops the echo.
 // Pose `flags` / Drop `flags` kJackModeHunt: the bot is the hunter EXP-Loader (no radial, hit to kill).
 inline constexpr uint8_t kJackOpCallRing   = 8;
 inline constexpr uint8_t kJackOpCallReply  = 9;
 inline constexpr uint8_t kJackOpCallLine   = 10;
 inline constexpr uint8_t kJackOpCallLoader = 11;
 inline constexpr uint8_t kJackOpHit        = 12;
+inline constexpr uint8_t kJackOpCallRingFx = 13;
 inline constexpr uint8_t kJackModeHunt     = 11;
 inline constexpr uint8_t kJackCallReplyAnswered = 1;
 inline constexpr uint8_t kJackCallReplyMissed   = 2;
