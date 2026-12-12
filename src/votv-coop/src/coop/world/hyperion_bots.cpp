@@ -133,7 +133,11 @@ enum : uint8_t {
 };
 constexpr float kHearCm = 3000.f;           // hero_chatter's: a subtitle within 30 m of the speaker
 constexpr int64_t kLineGapMinMs = 600, kLineGapMaxMs = 1000;   // story_reactions' gap after a line
-constexpr int64_t kLineMaxWaitMs = 20000;   // held longer than this past its time: dropped, never played late
+constexpr int64_t kLineMaxWaitMs = 30000;   // a line that must play (Kam 12-12: "need to que"): held up to this, then dropped
+constexpr int64_t kChatWaitMs = 8000;       // a casual line (a door, an idle exchange): dropped sooner
+constexpr int64_t kCmdWaitMs = 4000;        // a Follow / Stay / Patrol line
+constexpr int kCmdLinePct = 40;             // Kam 12-12: "its okay if Follow and Stay are like 40% chance to make a sound"
+constexpr int64_t kRantLeadMs = 500;        // BAD: it drives off this long after its rant begins
 constexpr int kLineMinMs = 1200;            // a row with no length
 
 // ---- the menu (the Omega Kerfur's hold-E radial) ----
@@ -275,6 +279,7 @@ struct Bot {
     int64_t wanderUntil = 0, legUntil = 0, stareUntil = 0, spinUntil = 0;
     FVector wanderGoal{};
     bool wanderLeg = false;
+    int64_t wanderGo = 0;      // HOST: >0 the wander waits for its rant (INT64_MAX: not begun yet), 0 under way
     // HOST: the movement guards
     bool blocked = false;      // the last step was refused (off the NavMesh, no ground, a ledge)
     int64_t farSince = 0, noPathSince = 0, lastTeleport = 0, nextPosLog = 0;
@@ -522,12 +527,13 @@ struct Say {
     int64_t due = 0;
     uint32_t group = 0;   // an exchange's lines share it
     bool reply = false;   // the Loader's answer (a sound, not a row)
+    int64_t maxWait = kLineMaxWaitMs;
 };
 std::deque<Say> g_says;
 int64_t g_freeAt = 0;
 uint32_t g_group = 0;
 
-void QueueRow(const Bot& b, uint8_t scene, int order, int64_t due, uint32_t group) {
+void QueueRow(const Bot& b, uint8_t scene, int order, int64_t due, uint32_t group, int64_t maxWait = kLineMaxWaitMs) {
     if (g_says.size() >= 24) return;
     Say y;
     y.scene = scene;
@@ -537,21 +543,38 @@ void QueueRow(const Bot& b, uint8_t scene, int order, int64_t due, uint32_t grou
     y.at = b.pos;
     y.due = due;
     y.group = group;
+    y.maxWait = maxWait;
     g_says.push_back(y);
 }
 // One random row of `scene` (pair: a random two-row exchange, rows 2k-1 and 2k). False when it has no rows.
-bool QueueScene(const Bot& b, uint8_t scene, bool pair, int64_t due) {
+bool QueueScene(const Bot& b, uint8_t scene, bool pair, int64_t due, int64_t maxWait = kLineMaxWaitMs) {
     const int n = SceneRows(scene);
     if (n <= 0) return false;
     const uint32_t g = ++g_group;
     if (!pair) {
-        QueueRow(b, scene, static_cast<int>(Roll(1, n)), due, g);
+        QueueRow(b, scene, static_cast<int>(Roll(1, n)), due, g, maxWait);
         return true;
     }
     const int k = static_cast<int>(Roll(0, (n + 1) / 2 - 1));
-    QueueRow(b, scene, 2 * k + 1, due, g);
-    if (2 * k + 2 <= n) QueueRow(b, scene, 2 * k + 2, due, g);
+    QueueRow(b, scene, 2 * k + 1, due, g, maxWait);
+    if (2 * k + 2 <= n) QueueRow(b, scene, 2 * k + 2, due, g, maxWait);
     return true;
+}
+bool QueueIdle(int64_t now) {
+    return g_says.empty() && now >= g_freeAt && !coop::hero_chatter::Busy() && !coop::story_reactions::Busy() &&
+           !HV::StoryActive();
+}
+// A command's own line (HJ_*_CMD_*): 40% of the time, and only when nothing else is waiting to be said.
+void QueueCmdLine(const Bot& b, uint8_t scene, bool pair, int64_t now) {
+    if (Roll(1, 100) > kCmdLinePct) return;
+    if (!QueueIdle(now)) {
+        UE_LOGI("hyperion_bots: %s skipped -- the line queue is busy", kScenes[scene]);
+        return;
+    }
+    QueueScene(b, scene, pair, now, kCmdWaitMs);
+}
+void ReleaseWander(uint32_t bot, int64_t at) {
+    if (Bot* b = Find(bot); b && b->mode == N::kJackModeWander && b->wanderGo > at) b->wanderGo = at;
 }
 // The rows of `scene` in order, all of them (a FIRST scene's lines at their moments are queued one by one instead).
 void QueueOrder(const Bot& b, uint8_t scene, int order, int64_t due, uint32_t group) {
@@ -562,8 +585,9 @@ void TickSays(int64_t now) {
     if (g_says.empty()) return;
     Say& y = g_says.front();
     if (now < y.due) return;
-    if (now - y.due > kLineMaxWaitMs) {
+    if (now - y.due > y.maxWait) {
         const uint32_t g = y.group;
+        if (y.scene == kSCOrderBad) ReleaseWander(y.bot, now);   // its rant never got a turn: it goes anyway
         UE_LOGI("hyperion_bots: %s row %u held %lld s -- dropped with its exchange", kScenes[y.scene],
                 static_cast<unsigned>(y.order), static_cast<long long>((now - y.due) / 1000));
         while (!g_says.empty() && g_says.front().group == g) g_says.pop_front();
@@ -586,6 +610,7 @@ void TickSays(int64_t now) {
     FVector from = say.at;
     const int ms = PlayLine(say.scene, say.order, say.owner, say.at, &jack, &from);
     g_freeAt = now + ms + Roll(kLineGapMinMs, kLineGapMaxMs);
+    if (say.scene == kSCOrderBad) ReleaseWander(say.bot, now + kRantLeadMs);   // it drives off mid-rant
     // a Jack HJ_LOADER_* line near his standing Loader: it answers after his line
     if (ms > 0 && jack && say.scene < kSCFirst && sb && sb->revealed && sb->item == N::kJackItemLoader &&
         std::hypot(Dist2D(from, sb->pos), from.Z - sb->pos.Z) <= kReplyNearCm) {
@@ -705,7 +730,7 @@ void OpenDoors(Bot& b, int64_t now) {
         UE_LOGI("hyperion_bots: %s opens a door (%s)", ItemName(b.item), ok ? "ok" : "refused");
         if (ok && b.item == N::kJackItemClaptrap && now - b.lastDoorLine > kDoorLineGapMs) {
             b.lastDoorLine = now;
-            QueueScene(b, kSCDoor, false, now);
+            QueueScene(b, kSCDoor, false, now, kChatWaitMs);
         }
         return;
     }
@@ -801,7 +826,7 @@ void Follow(Bot& b, float dt, int64_t now) {
         if (b.nextLine == 0) b.nextLine = now + Roll(kIdleLineMinMs, kIdleLineMaxMs);
         if (now >= b.nextLine) {
             b.nextLine = now + Roll(kIdleLineMinMs, kIdleLineMaxMs);
-            QueueScene(b, kSCIdle, true, now);
+            QueueScene(b, kSCIdle, true, now, kChatWaitMs);
         }
     }
 }
@@ -1198,6 +1223,17 @@ void BrainLoader(Bot& b, float dt, int64_t now) {
 // to its buyer, the pair of lines, and back to its old mode.
 void BrainWander(Bot& b, float dt, int64_t now) {
     void* ctx = JA::WorldCtx();
+    if (b.wanderGo != 0) {   // ranting: it stands and fidgets until its line is under way
+        if (now < b.wanderGo) {
+            b.walking = false;
+            SetClip(b, kCStumped);
+            return;
+        }
+        b.wanderGo = 0;
+        b.wanderUntil = now + kWanderMs;
+        b.spinUntil = now + 1000;   // a confused spin, then off it goes
+        UE_LOGI("hyperion_bots: %s %u drives off to lolly-gag", ItemName(b.item), b.id);
+    }
     if (now >= b.wanderUntil) {   // home
         void* body = BodyOf(b.owner);
         FVector him{};
@@ -1642,16 +1678,16 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         if (b->task != kTaskNone) EndTask(*b);
         b->prevMode = was;
         b->mode = N::kJackModeWander;
-        b->wanderUntil = now + kWanderMs;
+        b->wanderUntil = INT64_MAX;   // counted from when it drives off
         b->wanderLeg = false;
         b->stareUntil = b->spinUntil = 0;
-        b->spinUntil = now + 1000;   // a confused spin first
         b->busyUntil = 0;
         b->walking = false;
         b->nav = Nav{};
         b->nextPose = 0;
         HostCue(*b, kCueServoUp);
-        QueueScene(*b, kSCOrderBad, false, now);
+        // its rant first: the wander waits for the line to begin (now, when there is none)
+        b->wanderGo = QueueScene(*b, kSCOrderBad, false, now) ? INT64_MAX : now;
         UE_LOGI("hyperion_bots: HOST %s %u got slot %d's %s wrong -- wandering off for 3 min", ItemName(b->item), b->id,
                 senderSlot, CmdName(p.cue));
         return;
@@ -1673,9 +1709,11 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     b->repaired = 0;
     const uint8_t scene = loader ? (p.cue == N::kJackCmdPatrol ? kSLPatrol : p.cue == N::kJackCmdFollow ? kSLFollow : kSLStay)
                                  : (p.cue == N::kJackCmdFollow ? kSCFollow : p.cue == N::kJackCmdStay ? kSCStay : kSCRepairStart);
-    // GOOD (the CL4P unit): its "on it, right back" line, or the command's own lines when that scene has none
-    if (loader || !QueueScene(*b, kSCOrderGood, false, now)) QueueScene(*b, scene, !loader && p.cue != N::kJackCmdRepair, now);
-    else if (p.cue == N::kJackCmdRepair) QueueScene(*b, kSCRepairStart, false, now);
+    // GOOD (the CL4P unit, always queued): its "on it, right back" line, or the command's own line (40%) when that scene
+    // has no rows; Repair's start line always follows. The Loader's command lines: 40%.
+    if (loader) QueueCmdLine(*b, scene, false, now);
+    else if (!QueueScene(*b, kSCOrderGood, false, now) && p.cue != N::kJackCmdRepair) QueueCmdLine(*b, scene, true, now);
+    if (!loader && p.cue == N::kJackCmdRepair) QueueScene(*b, kSCRepairStart, false, now);
     UE_LOGI("hyperion_bots: HOST %s %u: %s -> %s by slot %d", ItemName(b->item), b->id, CmdName(was), CmdName(p.cue),
             senderSlot);
 }
