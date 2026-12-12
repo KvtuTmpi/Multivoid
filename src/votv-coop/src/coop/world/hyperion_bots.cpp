@@ -105,7 +105,15 @@ constexpr float kClapStopCm = 220.f;
 constexpr float kClapBehindCm = 180.f;
 constexpr float kClapSpeed = 300.f, kClapRunSpeed = 520.f, kClapRunCm = 900.f;   // cm/s
 constexpr float kClapTeleportCm = 3500.f;   // left this far behind (or a floor apart): it digistructs beside him
-constexpr float kClapTeleportDz = 800.f;
+// Kam 12-11 ("uses instant transmission to follow me"): a digistruct back only when left more than kCatchUpCm behind for
+// kCatchUpFarMs, or with no NavMesh path for kCatchUpNoPathMs, and at most once per kCatchUpGapMs.
+constexpr float kCatchUpCm = 4000.f;
+constexpr int64_t kCatchUpFarMs = 8000, kCatchUpNoPathMs = 5000, kCatchUpGapMs = 30000;
+// The movement guards (Kam 12-11: "flew 1000mph into the sky"): a step may change the feet's height by at most this,
+// must land on ground and on the NavMesh, or it is refused.
+constexpr float kMaxStepZCm = 45.f;
+constexpr float kPinCm = 60.f;              // every tick, any mode: the feet held to the ground within this
+constexpr float kTaskRangeCm = 8000.f;      // a task target further than this from the bot: not taken
 constexpr float kDoorReachCm = 220.f;
 constexpr int64_t kDoorLookMs = 400;
 constexpr int64_t kIdleLineMinMs = 180000, kIdleLineMaxMs = 330000;   // "every few minutes while following"
@@ -267,6 +275,9 @@ struct Bot {
     int64_t wanderUntil = 0, legUntil = 0, stareUntil = 0, spinUntil = 0;
     FVector wanderGoal{};
     bool wanderLeg = false;
+    // HOST: the movement guards
+    bool blocked = false;      // the last step was refused (off the NavMesh, no ground, a ledge)
+    int64_t farSince = 0, noPathSince = 0, lastTeleport = 0, nextPosLog = 0;
     // every peer: the lamp
     void* lamp = nullptr;
     int32_t lampIdx = -1;
@@ -374,6 +385,7 @@ void ShowCopy(Bot& b) {
         b.spawnTried = true;
         if (!JA::SpawnSkel(b.copy, MeshOf(b.item), b.pos, b.yaw, kYawOffset)) return;
         const bool loader = b.item == N::kJackItemLoader;
+        JA::TraceIgnore(b.copy.actor, true);   // its own capsule is never its ground (the climb into the sky)
         b.body = coop::visitor_body::Add(b.copy.actor, b.copy.comp, loader ? kLoaderRadiusCm : kClapRadiusCm,
                                          loader ? kLoaderHalfCm : kClapHalfCm, b.copy.feetOffset, 1.f, IsHost());
         UE_LOGI("hyperion_bots: %s %u hitbox %s", ItemName(b.item), b.id, b.body.comp ? "on" : "NOT made");
@@ -650,14 +662,25 @@ bool Walk(Bot& b, const FVector& goal, float speed, float dt, int64_t now, bool 
     const float turnRate = turnInPlace ? 90.f : 360.f;
     b.yaw = WrapDeg(b.yaw + std::clamp(diff, -turnRate * dt, turnRate * dt));
     const float d = Dist2D(b.pos, next);
-    const float move = std::min(d, speed * dt);
+    const float move = std::min(d, speed * dt);   // never more than its speed this tick
+    FVector to = b.pos;
     if (d > 0.1f) {
-        b.pos.X += (next.X - b.pos.X) / d * move;
-        b.pos.Y += (next.Y - b.pos.Y) / d * move;
+        to.X += (next.X - b.pos.X) / d * move;
+        to.Y += (next.Y - b.pos.Y) / d * move;
     }
+    // the step's guards: ground under it within a step's height, and the NavMesh there
     float gz = 0.f;
-    if (JA::Ground(b.pos, 120.f, 250.f, &gz, nullptr)) b.pos.Z = gz;
-    else b.pos.Z += (next.Z - b.pos.Z) * std::min(1.f, dt * 4.f);
+    void* ctx = JA::WorldCtx();
+    FVector onNav{};
+    const bool ground = JA::Ground(to, kMaxStepZCm + 20.f, 250.f, &gz, nullptr) && std::fabs(gz - b.pos.Z) <= kMaxStepZCm;
+    const bool nav = ctx && E::ProjectToNav(ctx, to, FVector{60.f, 60.f, 200.f}, &onNav);
+    if (!ground || !nav) {
+        b.blocked = true;
+        return false;
+    }
+    b.blocked = false;
+    to.Z = gz;
+    b.pos = to;
     return false;
 }
 
@@ -727,7 +750,17 @@ void Follow(Bot& b, float dt, int64_t now) {
     const float d = Dist2D(b.pos, himFeet);
     const FVector back = Fwd(face.Yaw);
     const float behind = kClapBehindCm + (loader ? 60.f : 0.f);
-    if (d > kClapTeleportCm || std::fabs(himFeet.Z - b.pos.Z) > kClapTeleportDz) {
+    // left far behind, or with no path to him: only past the waits, and once per kCatchUpGapMs
+    const bool far = d > kCatchUpCm;
+    const bool noPath = (b.walking && b.nav.at != 0 && !b.nav.ok) || b.blocked;
+    b.farSince = far ? (b.farSince ? b.farSince : now) : 0;
+    b.noPathSince = noPath ? (b.noPathSince ? b.noPathSince : now) : 0;
+    const bool catchUp = (b.farSince && now - b.farSince > kCatchUpFarMs) ||
+                         (b.noPathSince && now - b.noPathSince > kCatchUpNoPathMs);
+    if (catchUp && (b.lastTeleport == 0 || now - b.lastTeleport > kCatchUpGapMs)) {
+        b.lastTeleport = now;
+        b.farSince = b.noPathSince = 0;
+        b.blocked = false;
         FVector to{himFeet.X - back.X * behind, himFeet.Y - back.Y * behind, himFeet.Z};
         FVector nav = to;
         if (void* ctx = JA::WorldCtx(); ctx && E::ProjectToNav(ctx, to, FVector{200.f, 200.f, 300.f}, &nav)) to = nav;
@@ -736,8 +769,8 @@ void Follow(Bot& b, float dt, int64_t now) {
         b.yaw = YawTo(b.pos, himFeet);
         b.nav = Nav{};
         HostCue(b, kCueDigi);   // ...and digistructed beside him
-        UE_LOGI("hyperion_bots: %s digistructs after slot %u (%.0f m behind)", ItemName(b.item),
-                static_cast<unsigned>(b.leader), d / 100.f);
+        UE_LOGI("hyperion_bots: %s digistructs after slot %u (%.0f m behind, %s)", ItemName(b.item),
+                static_cast<unsigned>(b.leader), d / 100.f, far ? "left far behind" : "no path");
         return;
     }
     const float startCm = kClapFollowCm + (loader ? 80.f : 0.f), stopCm = kClapStopCm + (loader ? 80.f : 0.f);
@@ -885,6 +918,17 @@ bool StartTask(Bot& b, uint8_t task, void* obj, int bit, const FVector& at, int6
         UE_LOGI("hyperion_bots: %s skips a target with no NavMesh beside it", ItemName(b.item));
         return false;
     }
+    if (Dist2D(stand, b.pos) > kTaskRangeCm) {
+        SkipFor(obj, now, kSkipMs);
+        UE_LOGI("hyperion_bots: %s skips a target %.0f m away (too far)", ItemName(b.item), Dist2D(stand, b.pos) / 100.f);
+        return false;
+    }
+    std::vector<FVector> path;
+    if (!E::FindNavPath(ctx, b.pos, stand, path) || path.size() < 2) {
+        SkipFor(obj, now, kSkipMs);
+        UE_LOGI("hyperion_bots: %s skips a target with no NavMesh path to it", ItemName(b.item));
+        return false;
+    }
     b.task = task;
     b.taskObj = obj;
     b.taskIdx = R::InternalIndexOf(obj);
@@ -904,6 +948,10 @@ bool StartTask(Bot& b, uint8_t task, void* obj, int bit, const FVector& at, int6
 // HOST, the Loader on Patrol: watches the panel for a trip and the base's switches for a dark group.
 bool FindKeepTask(Bot& b, int64_t now) {
     namespace PC = ue_wrap::power_control;
+    {   // only a Loader patrolling the base keeps it (majin_buu's base boxes, plus the patrol ring's margin)
+        const float cx = (kBaseX0 + kBaseX1) * 0.5f, cy = (kBaseY0 + kBaseY1) * 0.5f;
+        if (std::hypot(b.pos.X - cx, b.pos.Y - cy) > kNearBaseCm) return false;
+    }
     if (void* panel = PC::EnsureResolved() ? PC::Panel() : nullptr) {
         uint8_t mask = 0;
         bool disabled = false;
@@ -1006,7 +1054,17 @@ bool RunTask(Bot& b, float dt, int64_t now) {
             EndTask(b);
             return false;
         }
-        if (!WalkToTask(b, dt, now)) return true;
+        if (!WalkToTask(b, dt, now)) {
+            if (b.blocked) {   // its next step left the NavMesh or the ground: the target is dropped
+                UE_LOGI("hyperion_bots: %s %u stops: the way to its target leaves the NavMesh", ItemName(b.item), b.id);
+                SkipFor(b.taskObj, now, kSkipMs);
+                b.blocked = false;
+                EndTask(b);
+                SetClip(b, b.item == N::kJackItemLoader ? kLIdle : kCIdle);
+                return false;
+            }
+            return true;
+        }
         b.walking = false;
         if (b.turning) { b.turning = false; HostCue(b, kCueServoDown); }
         FaceTask(b);
@@ -1195,7 +1253,15 @@ void BrainWander(Bot& b, float dt, int64_t now) {
         }
         if (!b.wanderLeg) { b.stareUntil = now + 2000; return; }
     }
-    if (Walk(b, b.wanderGoal, kWanderSpeed, dt, now, false)) {   // there: something to do
+    const bool there = Walk(b, b.wanderGoal, kWanderSpeed, dt, now, false);
+    if (b.blocked) {   // off the NavMesh: another spot
+        b.blocked = false;
+        b.wanderLeg = false;
+        b.stareUntil = now + 1000;
+        SetClip(b, kCIdle);
+        return;
+    }
+    if (there) {   // there: something to do
         b.wanderLeg = false;
         const int64_t r = Roll(1, 100);
         if (r <= 30) {
@@ -1706,8 +1772,19 @@ void Tick() {
             if (!b.revealed) continue;
         }
         if (host) {
+            const FVector before = b.pos;
             if (b.item == N::kJackItemLoader) BrainLoader(b, dt, now);
             else BrainClaptrap(b, dt, now);
+            // every mode: the feet held to the ground (Stay pinned where it stands), never a climb
+            float gz = 0.f;
+            if (JA::Ground(b.pos, kPinCm, kPinCm + 200.f, &gz, nullptr) && std::fabs(gz - b.pos.Z) <= kPinCm) b.pos.Z = gz;
+            else if (b.pos.Z > before.Z + 1.f && b.lastTeleport != now) b.pos.Z = before.Z;   // no ground near: no rise
+            if (now >= b.nextPosLog) {
+                b.nextPosLog = now + 5000;
+                UE_LOGI("hyperion_bots: pos %s %u (%.0f, %.0f, %.0f) mode %u clip %u%s", ItemName(b.item), b.id, b.pos.X,
+                        b.pos.Y, b.pos.Z, static_cast<unsigned>(b.mode), static_cast<unsigned>(b.clip),
+                        b.blocked ? " blocked" : "");
+            }
             if (now >= b.nextPose) {
                 b.nextPose = now + kPoseEveryMs;
                 Send(PoseOf(b, N::kJackOpPose));

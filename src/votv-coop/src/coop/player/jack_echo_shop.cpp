@@ -19,6 +19,7 @@
 #include "coop/player/skin_registry.h"
 #include "coop/session/player_handshake.h"
 #include "coop/world/hyperion_bots.h"
+#include "coop/world/jack_actors.h"
 #include "coop/world/moonshot.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -179,6 +180,7 @@ const char* RefusalText(uint8_t r) {
     case N::kJackResultDeployed: return "You already have one of those out.";
     case N::kJackResultNoPrice:  return "Hyperion's billing is down. Try again.";
     case N::kJackResultTooFar:   return "The host doesn't see you there.";
+    case N::kJackResultIndoors:  return "No clear sky - step outside.";
     default:                     return "The order didn't go through.";
     }
 }
@@ -258,7 +260,7 @@ void ApplyResult(const N::JackShopPayload& p) {
     } else {
         if (p.result == N::kJackResultCooldown && p.item < N::kJackItemCount && std::isfinite(p.amount) && p.amount > 0.f)
             g_localCoolUntil[p.item] = NowMs() + static_cast<int64_t>(p.amount * 1000.f);
-        Ui(p.result == N::kJackResultPoints ? kSndNoMoney : kSndBack);
+        Ui(p.result == N::kJackResultPoints || p.result == N::kJackResultIndoors ? kSndNoMoney : kSndBack);
         Status(RefusalText(p.result), true);
     }
     UE_LOGI("jack_echo_shop: buy of item %u answered %u (%d points)", static_cast<unsigned>(p.item),
@@ -284,6 +286,18 @@ const std::string& SkinOfSlot(int slot) {
                                                                 : coop::player_handshake::SkinForSlot(slot);
 }
 
+// Kam 12-11: "only moonshot when outside". `body` is a player's capsule middle: outdoors when the line from his head
+// straight up is clear for kSkyCheckCm and he is not inside the base building (majin_buu's base boxes).
+constexpr float kSkyCheckCm = 5000.f;
+struct BaseBox { float x0, x1, y0, y1, z0, z1; };
+constexpr BaseBox kBaseBoxes[] = {{-1380.f, 100.f, 420.f, 2300.f, 6150.f, 6600.f}, {100.f, 460.f, 1400.f, 2250.f, 6150.f, 6600.f}};
+bool Outdoors(const ue_wrap::FVector& body) {
+    for (const BaseBox& b : kBaseBoxes)
+        if (body.X > b.x0 && body.X < b.x1 && body.Y > b.y0 && body.Y < b.y1 && body.Z > b.z0 && body.Z < b.z1) return false;
+    const ue_wrap::FVector head{body.X, body.Y, body.Z + 80.f};
+    return coop::jack_actors::Clear(head, ue_wrap::FVector{head.X, head.Y, head.Z + kSkyCheckCm});
+}
+
 void HostBuy(uint8_t slot, const N::JackShopPayload& in) {
     N::JackShopPayload out{};
     out.op = N::kJackOpResult;
@@ -305,6 +319,8 @@ void HostBuy(uint8_t slot, const N::JackShopPayload& in) {
     } else if (!body || !E::TryGetActorLocation(body, at) || !std::isfinite(in.x) || !std::isfinite(in.y) ||
                !std::isfinite(in.z) || std::hypot(std::hypot(at.X - in.x, at.Y - in.y), at.Z - in.z) > kClaimSlackCm) {
         out.result = N::kJackResultTooFar;
+    } else if (!Outdoors(at)) {
+        out.result = N::kJackResultIndoors;
     } else if (g_hostCoolUntil[slot][in.item] > now) {
         out.result = N::kJackResultCooldown;
         out.amount = static_cast<float>(g_hostCoolUntil[slot][in.item] - now) / 1000.f;
@@ -369,6 +385,11 @@ void Buy() {
     ue_wrap::FRotator face{};
     E::TryGetActorLocation(me, p);
     E::TryGetActorRotation(me, face);
+    if (!Outdoors(p)) {   // the mirror of the host's check: no round trip, nothing spent
+        Ui(kSndNoMoney);
+        Status(RefusalText(N::kJackResultIndoors), true);
+        return;
+    }
     Ui(kSndConfirm);
     N::JackShopPayload pl{};
     pl.op = N::kJackOpBuy;
