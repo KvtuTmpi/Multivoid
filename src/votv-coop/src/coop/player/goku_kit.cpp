@@ -13,6 +13,8 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/goku_quirks.h"
+#include "coop/player/hero_voice.h"
+#include "coop/player/ki_fx.h"
 #include "coop/player/hit_intent.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
@@ -91,7 +93,7 @@ const wchar_t* const kSfxNames[kSfxCount] = {L"goku_kame_charge", L"goku_kame_fi
                                              L"goku_kame_voice_fire", L"goku_ssj_aura_loop", L"goku_ssj_transform",
                                              L"goku_ssj_aura_off", L"goku_ssj_powerup", L"goku_ssj_voice_transform"};
 
-enum Mesh : uint8_t { kMBeam, kMBeamCore, kMBall, kMBallCore, kMHead, kMDome, kMCurve, kMeshCount };
+enum Mesh : uint8_t { kMBeam, kMBeamCore, kMBall, kMBallCore, kMHead, kMAura, kMeshCount };
 struct MeshDef { const wchar_t* mesh; const wchar_t* mi; };
 const MeshDef kMeshDefs[kMeshCount] = {
     {L"STM_useful_beam_03_00", L"MI_GokuKit_KameBeam"},          // X 0..100, YZ +-50
@@ -99,8 +101,8 @@ const MeshDef kMeshDefs[kMeshCount] = {
     {L"STM_useful_kameha_01_00", L"MI_GokuKit_KameBall"},        // X 0..100, YZ +-50
     {L"STM_useful_kameha_10_00", L"MI_GokuKit_KameCore"},        // X 4..53
     {L"STM_useful_kameha_12_00", L"MI_GokuKit_KameBall"},        // X -7..114, YZ +-67
-    {L"STM_useful_dome_04_00", L"MI_GokuKit_SSJAura"},           // X -50..0, YZ +-50
-    {L"STM_useful_curve_22_00", L"MI_GokuKit_SSJAura"},          // X +-6, Y +-45, Z 0..50
+    // The Valheim mod's SS aura tube (RacesPoC GokuFx): open both ends, the ends faded out in its vertex colour.
+    {L"STM_useful_kameha_05_00", L"MI_GokuKit_SSJAuraTube"},     // X 0..30.5 (its length), YZ +-68
 };
 
 // ---- the numbers ----
@@ -124,6 +126,30 @@ constexpr float kScareRadiusCm = 200.f;
 constexpr float kBallScale = 0.35f;
 constexpr float kBeamWidth = 0.7f;           // x 100 cm
 constexpr float kAuraVolume = 0.6f;
+float g_beamWidthNow = 1.f;                  // DrawBeam's width factor, set by its caller to that Kamehameha's power
+
+// ---- the Kamehameha's charge (Kam 12-12: a short under-powered "Kamehame-HA!" and the long chant) ----
+// Q held kMinChargeMs..kShortMaxMs: the short one (its "Kamehame..." then the beam's "HA!"), half damage, a thinner
+// beam. Held past the chant's build (kChantBuildMs): the full one, "HAAAAA!" on the release. Between: the chant is cut
+// and the short "HA!" fires, the power between. The charge's level (0..kLevelMax, by the hold time) rides the fire
+// cue: the shake's reach, the shockwave ring and the host's push grow with it.
+constexpr int64_t kShortMaxMs = 2500;
+constexpr int64_t kChantBuildMs = 5000;      // goku_kit_vo_chant: "Ka...me...ha...me..." is said by here (measured)
+constexpr int64_t kShortSayMs = 700;         // the short "Kamehame..." (0.91 s) runs this long before the fire starts
+constexpr uint8_t kLevelMax = 31;
+constexpr uint8_t kLevelShortMax = 11;       // a level at or under this is a short release (kShortMaxMs)
+float KamePower(uint8_t level) {             // the damage and width factor: 0.5 short .. 1 full
+    if (level >= kLevelMax) return 1.f;
+    if (level <= kLevelShortMax) return 0.5f;
+    return 0.5f + 0.5f * static_cast<float>(level) / static_cast<float>(kLevelMax);
+}
+int64_t KameHoldMs(uint8_t level) {          // kame_fire is held this long: 1 s .. 3 s
+    return 1000 + 2000 * static_cast<int64_t>(level) / kLevelMax;
+}
+constexpr float kShakeMinCm = 1500.f, kShakeFullCm = 4000.f;   // the camera shake's reach (Kam: full = ~40 m)
+constexpr float kRingMinCm = 300.f, kRingFullCm = 2000.f;      // the shockwave ring's and the push's radius
+constexpr float kPushMin = 2000.f, kPushFull = 12000.f;        // RadialForceComponent.ImpulseStrength (kg cm/s)
+constexpr int64_t kRingMs = 600;
 
 // ---- the loaded assets ----
 struct Asset { void* p = nullptr; int32_t idx = -1; ue_wrap::GcPin pin; bool tried = false; };
@@ -293,7 +319,7 @@ void PlayOn(void* actor, uint8_t clip) {
 }
 
 // ---- the FX meshes ----
-struct FxActor { void* a = nullptr; int32_t idx = -1; };
+struct FxActor { void* a = nullptr; int32_t idx = -1; void* mid = nullptr; };   // mid: its slot 0's MID (owned by its component)
 bool FxLive(const FxActor& f) { return f.a && R::IsLiveByIndex(f.a, f.idx); }
 void FxKill(FxActor& f) {
     if (FxLive(f)) E::DestroyActor(f.a);
@@ -346,7 +372,7 @@ ue_wrap::FVector DirOf(const ue_wrap::FRotator& r) {
 // One body's kit look (the local player's, or a puppet's): its ball, its beam, its aura.
 struct Look {
     FxActor ball, ballCore, beam, beamCore, head;
-    FxActor dome, curves[3];
+    FxActor auraTubes[2];
     void* auraSound = nullptr;
     int32_t auraSoundIdx = -1;   // its object index: a pointer alone may name a recycled object once it auto-destroyed
     bool ballOn = false, beamOn = false, auraOn = false;
@@ -371,47 +397,62 @@ void DrawBeam(Look& l, const ue_wrap::FVector& from, const ue_wrap::FVector& to)
     const float len = (std::max)(50.f, Len(d));
     const ue_wrap::FVector u = Unit(d);
     const ue_wrap::FRotator r = RotOf(u);
-    if (FxMake(l.beam, kMBeam, from)) FxPlace(l.beam, from, r, ue_wrap::FVector{len / 100.f, kBeamWidth, kBeamWidth});
-    if (FxMake(l.beamCore, kMBeamCore, from)) FxPlace(l.beamCore, from, r, ue_wrap::FVector{len / 100.f, 1.f, 1.f});
-    if (FxMake(l.head, kMHead, to)) FxPlace(l.head, Add(to, Mul(u, -53.f)), r, ue_wrap::FVector{1.f, 1.f, 1.f});
+    const float w = kBeamWidth * g_beamWidthNow;   // the Kamehameha's power (KamePower): a short one is thinner
+    if (FxMake(l.beam, kMBeam, from)) FxPlace(l.beam, from, r, ue_wrap::FVector{len / 100.f, w, w});
+    const float c = g_beamWidthNow;
+    if (FxMake(l.beamCore, kMBeamCore, from)) FxPlace(l.beamCore, from, r, ue_wrap::FVector{len / 100.f, c, c});
+    if (FxMake(l.head, kMHead, to)) FxPlace(l.head, Add(to, Mul(u, -53.f * c)), r, ue_wrap::FVector{c, c, c});
 }
 void LookBallOff(Look& l) { FxKill(l.ball); FxKill(l.ballCore); l.ballOn = false; }
 void LookBeamOff(Look& l) { FxKill(l.beam); FxKill(l.beamCore); FxKill(l.head); l.beamOn = false; }
 void LookAuraOff(Look& l, void* owner, bool sound) {
-    FxKill(l.dome);
-    for (FxActor& c : l.curves) FxKill(c);
-    LoopOff(l.auraSound, l.auraSoundIdx, owner);
-    if (l.auraOn && sound && owner && R::IsLive(owner)) {
-        ue_wrap::FVector at{};
-        if (E::TryGetActorLocation(owner, at)) PlayAt(kSAuraOff, at);
-    }
+    for (FxActor& t : l.auraTubes) FxKill(t);
+    LoopOff(l.auraSound, l.auraSoundIdx, owner);   // (an older loop; the aura's sounds are TickKitSounds' now)
+    (void)sound;   // the "off" sound: TickKitSounds, when the aura ends on the same body
     l.auraOn = false;
 }
-// The aura around `body` (a puppet: the local player would see the inside of it): the dome over him, three flames
-// around, and the loop.
+// The aura (Kam 12-12 "polish the Ki Aura like Valheims"): RacesPoC GokuFx's SS aura, two of Kakarot's aura tubes stood
+// up over his feet, additive gold (1, 0.62, 0.1; GokuFx's 0.82 / 0.25 tonemaps to cream) at GokuFx's strength (legacy Particles/Additive: 2 x tint 0.55 ~ 1.1 for
+// the outer, x 0.6 for the second), the lines scrolling up (PanV, UE V runs down the tube), one spinning 140 deg/s, the
+// other -95, flickering against each other (0.85 + 0.15 sin 37t sin 13t). Hugging him: ~0.9 / ~1.05 m across (GokuFx's
+// 1.4 / 1.7 m read as a wall at VotV's camera distances) and up to just over his head (Goku 187 cm, Vegeta's
+// kHeightCm; fixed cm, as the capsule's half height undershoots the skin), with a slight breathing pulse.
+struct AuraTube { float spinDps, lengthCm, widthCm, strength, panV; };
+constexpr AuraTube kAuraTubes[2] = {{140.f, 210.f, 90.f, 0.9f, 1.7f}, {-95.f, 180.f, 104.f, 0.55f, 2.3f}};
+constexpr float kAuraTubeLenCm = 30.5f, kAuraTubeWideCm = 137.f;   // STM_useful_kameha_05_00 at scale 1
+
+void AuraTubeMid(FxActor& f, const AuraTube& t) {
+    if (f.mid || !FxLive(f)) return;
+    void* comp = E::GetStaticMeshComponent(f.a);
+    f.mid = comp ? E::CreateDynamicMaterialInstance(comp, 0) : nullptr;
+    if (f.mid) E::SetScalarParameterValue(f.mid, L"PanV", t.panV);
+}
+
+// The aura around `body` (a puppet: the local player would see the inside of it): the two tubes, and the loop.
 void DrawAura(Look& l, void* body, bool meshes) {
     ue_wrap::FVector c{};
     if (!E::TryGetActorLocation(body, c)) return;
     float half = E::GetActorCharacterHalfHeight(body);
     if (!(half > 10.f)) half = 90.f;
     const ue_wrap::FVector feet{c.X, c.Y, c.Z - half};
-    // (again when the last one ended: an auto-destroyed component, or one that went with a respawned body's root)
-    if (!l.auraSound || !R::IsLiveByIndex(l.auraSound, l.auraSoundIdx)) {
-        void* root = E::RootComponentOf(body);
-        l.auraSound = LoopOn(root, kAuraVolume);
-        l.auraSoundIdx = l.auraSound ? R::InternalIndexOf(l.auraSound) : -1;
-    }
-    l.auraOn = true;
+    l.auraOn = true;   // its loop: TickKitSounds (hero_voice's goku_kit_aura_loop, not a UE AudioComponent)
     if (!meshes) return;
-    // The dome (X -50..0) turned so its -X points up: 0..50 x sx over his feet.
-    if (FxMake(l.dome, kMDome, feet)) FxPlace(l.dome, feet, ue_wrap::FRotator{-90.f, 0.f, 0.f}, ue_wrap::FVector{4.4f, 1.5f, 1.5f});
-    const float spin = static_cast<float>(NowMs() % 3600) * 0.1f;
-    for (int i = 0; i < 3; ++i) {
-        const float yaw = spin + 120.f * static_cast<float>(i);
-        const ue_wrap::FVector out = DirOf(ue_wrap::FRotator{0.f, yaw, 0.f});
-        if (FxMake(l.curves[i], kMCurve, feet))
-            FxPlace(l.curves[i], Add(feet, Mul(out, 35.f)), ue_wrap::FRotator{0.f, yaw, 0.f},
-                    ue_wrap::FVector{1.f, 1.f, 4.f});
+    const int64_t ms = NowMs();
+    const float t = static_cast<float>(ms % 3600000) * 0.001f;   // an hour's wrap keeps the float's seconds fine
+    const float flick = 0.85f + 0.15f * std::sin(t * 37.f) * std::sin(t * 13.f);
+    const float pulse = 1.f + 0.035f * std::sin(t * 7.3f) * std::sin(t * 2.9f + 1.f);
+    const ue_wrap::FVector base{feet.X, feet.Y, feet.Z - 4.f};   // the faded bottom rim just under his soles
+    for (int i = 0; i < 2; ++i) {
+        const AuraTube& a = kAuraTubes[i];
+        FxActor& f = l.auraTubes[i];
+        if (!FxMake(f, kMAura, base)) continue;
+        AuraTubeMid(f, a);
+        const float spin = std::fmod(t * a.spinDps, 360.f);
+        const float wide = a.widthCm / kAuraTubeWideCm * pulse;
+        const float len = a.lengthCm / kAuraTubeLenCm * (1.f + 0.5f * (pulse - 1.f));
+        // pitch 90 stands its +X (the length) up; the roll then turns it about that axis
+        FxPlace(f, base, ue_wrap::FRotator{90.f, 0.f, spin}, ue_wrap::FVector{len, wide, wide});
+        if (f.mid) E::SetScalarParameterValue(f.mid, L"strength", a.strength * (i == 0 ? flick : 2.f - flick));
     }
 }
 void LookAllOff(Look& l, void* owner) {
@@ -455,7 +496,9 @@ void SendCue(uint8_t kind, uint8_t pick) {
     p.pick = pick;
     s->SendReliable(N::ReliableKind::HeroCue, &p, sizeof(p));
 }
-enum FxOp : uint8_t { kFxBallOn = 1, kFxBallOff, kFxBeamOn, kFxBeamOff, kFxTransform };
+enum FxOp : uint8_t { kFxBallOn = 1, kFxBallOff, kFxBeamOn, kFxBeamOff, kFxTransform,
+                      kFxShortSay,           // a short release: the chant cut, "Kamehame..." said before the fire
+                      kFxFireLevel = 0x40 }; // | the charge's level (0..kLevelMax): the beam on, its sounds, shake, ring
 
 // ---- the local player ----
 enum class Kame : uint8_t { Idle, ChargeStart, Charge, FireStart, Fire, End };
@@ -636,11 +679,231 @@ void TickFlight(bool input) {
     LocalClip(want);
 }
 
+// ---- the kit's own sounds (Kam 12-12 "missing Kamehame sounds" + flight) ----
+// The pak's SoundWaves (PlayAt: UE's PlaySoundAtLocation) loaded and were played in Kam's test, yet nothing was
+// heard, and they never followed the mod's sliders: every other mod sound is a loose WAV played by hero_voice's own
+// device. So the Kamehameha's lines, its ki and the flight's wind are loose WAVs too (u7_rips\audio_loose, built by
+// scripts\make_kit_loose_u7.py), through hero_voice::KitPlay: lines at the "Hero lines" level, the rest at "Mod
+// effects", 3D at the body for the others, unplaced for him. Each peer plays them off the kit's own cues.
+namespace HV = coop::hero_voice;
+constexpr int kLaneVoice = 0, kLaneKi = 1, kLaneFlyLoop = 2, kLaneFly = 3;
+constexpr const char* kVoShortCharge = "goku_kit_vo_short_charge";   // "Kamehame..." 0.91 s (V_C001A_SKL_01)
+constexpr const char* kVoShortFire = "goku_kit_vo_short_fire";       // "HAAAA!" 1.49 s (V_C001A_SKL_02)
+constexpr const char* kVoChant = "goku_kit_vo_chant";                // "Ka...me...ha...me..." 7.85 s (DLC06 C6_010_6310)
+constexpr const char* kVoChantFire = "goku_kit_vo_chant_fire";       // "HAAAAAAAAAAA!" 5.26 s (C6_010_6320)
+constexpr const char* kKiChargeSnd = "goku_kit_kame_charge";         // 2.66 s
+constexpr const char* kKiFireSnd = "goku_kit_kame_fire";             // 2.95 s
+constexpr const char* kFlyLoopSnd = "goku_kit_fly_loop";             // Kakarot's field flight wind, looped
+constexpr const char* kFlyWhooshSnd = "goku_kit_fly_whoosh";         // take-off and dash
+constexpr const char* kFlyStopSnd = "goku_kit_fly_stop";
+// The Super Saiyan's (scripts\make_kit_ssj_loose_u7.py: the pak's own takes, loose)
+constexpr int kLaneAura = 4, kLaneSsj = 5, kLaneSsj2 = 6;
+constexpr const char* kSsjTransformSnd = "goku_kit_ssj_transform";   // 2.35 s
+constexpr const char* kSsjPowerUpSnd = "goku_kit_ssj_powerup";       // 2.64 s
+constexpr const char* kVoTransform = "goku_kit_vo_transform";        // 0.80 s
+constexpr const char* kAuraLoopSnd = "goku_kit_aura_loop";           // 3.75 s loop
+constexpr const char* kAuraOffSnd = "goku_kit_aura_off";             // 1.35 s
+constexpr float kAuraGain = 0.25f, kAuraOffGain = 0.5f, kAuraRangeCm = 2000.f;
+constexpr float kPowerUpGain = 0.8f, kSsjRangeCm = 4500.f;
+constexpr int64_t kVoTransformDelayMs = 1000;   // the voice a second after the transform's start (as the local's was)
+constexpr const char* const kKitSnds[] = {kVoShortCharge, kVoShortFire, kVoChant, kVoChantFire, kKiChargeSnd,
+                                          kKiFireSnd, kFlyLoopSnd, kFlyWhooshSnd, kFlyStopSnd, kSsjTransformSnd,
+                                          kSsjPowerUpSnd, kVoTransform, kAuraLoopSnd, kAuraOffSnd};
+constexpr float kVoiceRangeCm = 6000.f;      // the shouts carry 60 m
+constexpr float kKiRangeCm = 4500.f;
+constexpr float kFlyGain = 0.12f, kFlyFxGain = 0.15f;   // Kam: the flight "pretty silent"
+constexpr float kFlyRangeCm = 1500.f;
+size_t g_kitWarm = 0;                        // the next clip KitWarm loads (one a tick)
+// The local Kamehameha's release: the short "Kamehame..." being said before the fire (saying, until fireAt), and the
+// level the fire carries.
+struct KameRelease { bool saying = false; int64_t fireAt = 0; uint8_t level = 0; };
+KameRelease g_kx;
+uint8_t g_rLevel[coop::players::kMaxPeers] = {};   // the others' last fire level (their beam's width)
+
+// `slot` < 0: the local player.
+void KitSay(int lane, int slot, const char* name, float gain, bool line, float range, bool loop = false) {
+    HV::KitPlay(lane, slot < 0 ? 0 : slot, slot < 0, name, gain, line, loop, range);
+}
+void KitHush(int lane, int slot) { HV::KitStop(lane, slot < 0 ? 0 : slot, slot < 0); }
+void KitWarm() {
+    if (g_kitWarm < sizeof(kKitSnds) / sizeof(kKitSnds[0])) HV::KitLoad(kKitSnds[g_kitWarm++]);
+}
+
+// The charge's start on a body: the long chant from the press, and the ki gathering.
+void KameChargeSounds(int slot) {
+    KitSay(kLaneVoice, slot, kVoChant, 1.f, true, kVoiceRangeCm);
+    KitSay(kLaneKi, slot, kKiChargeSnd, 1.f, false, kKiRangeCm);
+}
+// The fire on a body: the full "HAAAAA!" or the short "HA!", and the blast.
+void KameFireSounds(int slot, uint8_t level) {
+    KitSay(kLaneVoice, slot, level >= kLevelMax ? kVoChantFire : kVoShortFire, 1.f, true, kVoiceRangeCm);
+    KitSay(kLaneKi, slot, kKiFireSnd, 1.f, false, kKiRangeCm);
+}
+void KameHushSounds(int slot) {
+    KitHush(kLaneVoice, slot);
+    KitHush(kLaneKi, slot);
+}
+
+// The flight's wind on a body: the loop while it flies, a whoosh on the take-off and on a dash, the stop on the end.
+struct FlySnd { bool on = false; bool dash = false; };
+FlySnd g_flySnd[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+void FlySounds(int slot, bool flying, bool dash) {
+    FlySnd& f = g_flySnd[slot < 0 ? coop::players::kMaxPeers : slot];
+    if (flying) {
+        if (!f.on) KitSay(kLaneFly, slot, kFlyWhooshSnd, kFlyFxGain, false, kFlyRangeCm);
+        // (again while it does not sound: the device or the clip may still have been warming)
+        if (!f.on || !HV::KitPlaying(kLaneFlyLoop, slot < 0 ? 0 : slot, slot < 0))
+            KitSay(kLaneFlyLoop, slot, kFlyLoopSnd, kFlyGain, false, kFlyRangeCm, true);
+        if (dash && !f.dash && f.on) KitSay(kLaneFly, slot, kFlyWhooshSnd, kFlyFxGain, false, kFlyRangeCm);
+        f.on = true;
+        f.dash = dash;
+    } else if (f.on) {
+        KitHush(kLaneFlyLoop, slot);
+        KitSay(kLaneFly, slot, kFlyStopSnd, kFlyFxGain, false, kFlyRangeCm);
+        f = FlySnd{};
+    }
+}
+// The transform on a body: the burst and the power-up now, the voice kVoTransformDelayMs on (TickKitSounds).
+int64_t g_voTransformAt[coop::players::kMaxPeers + 1] = {};   // index kMaxPeers: the local player
+void TransformSounds(int slot) {
+    KitSay(kLaneSsj, slot, kSsjTransformSnd, 1.f, false, kSsjRangeCm);
+    KitSay(kLaneSsj2, slot, kSsjPowerUpSnd, kPowerUpGain, false, kSsjRangeCm);
+    g_voTransformAt[slot < 0 ? coop::players::kMaxPeers : slot] = NowMs() + kVoTransformDelayMs;
+}
+// The aura's hum on a body while it shows (quiet, "Mod effects"), its "off" when it ends on that same body.
+struct AuraSnd { bool on = false; void* body = nullptr; };
+AuraSnd g_auraSnd[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+void AuraSounds(int slot, void* body, bool on) {
+    AuraSnd& a = g_auraSnd[slot < 0 ? coop::players::kMaxPeers : slot];
+    if (on && body) {
+        if (!a.on || a.body != body || !HV::KitPlaying(kLaneAura, slot < 0 ? 0 : slot, slot < 0))
+            KitSay(kLaneAura, slot, kAuraLoopSnd, kAuraGain, false, kAuraRangeCm, true);
+        a.on = true;
+        a.body = body;
+    } else if (a.on) {
+        KitHush(kLaneAura, slot);
+        if (body && a.body == body) KitSay(kLaneSsj, slot, kAuraOffSnd, kAuraOffGain, false, kAuraRangeCm);
+        a = AuraSnd{};
+    }
+}
+bool FlyingClip(uint8_t c) {
+    return (c >= kHover && c <= kDescend) || c == kKChargeStartAir || c == kKChargeAir || c == kKFireStartAir ||
+           c == kKFireAir || c == kKEndAir;
+}
+
+// ---- the charge's strength on the fire (Kam 12-12: "Full charge will shake the world nearby and shockwave
+// depending on how long its charged up for") ----
+// Every peer: the game's own camera shake (ki_fx::KiQuake, tentacBallStepShake) at the body, its reach by the level
+// (a full charge to ~40 m, twice over), and an expanding shockwave ring (STM_useful_shock_01_00, MI_GokuKit_KameShock,
+// the Kamehameha's own ring in Kakarot) at the body. The host alone pushes: an engine RadialForceActor fired once at the
+// body (no pawns), so the host's loose props and ragdolls fly and its prop sync carries them.
+Asset g_shockMesh, g_shockMi;
+struct Ring { FxActor fx; int64_t at = 0; float radius = 0.f; ue_wrap::FVector c{}; };
+Ring g_rings[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+void* g_rfClass = nullptr;
+void* g_fireImpulseFn = nullptr;
+void* g_removeTypeFn = nullptr;
+int32_t g_rfCompOff = -2, g_rfRadiusOff = -1, g_rfStrengthOff = -1, g_rfFalloffOff = -1;
+
+float LevelFrac(uint8_t level) { return static_cast<float>((std::min)(level, kLevelMax)) / kLevelMax; }
+
+void HostPush(const ue_wrap::FVector& at, uint8_t level) {
+    N::Session* s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->connected() || s->role() != N::Role::Host) return;
+    if (g_rfCompOff == -2) {
+        g_rfClass = R::FindClass(L"RadialForceActor");
+        void* comp = R::FindClass(L"RadialForceComponent");
+        g_rfCompOff = g_rfClass ? R::FindPropertyOffset(g_rfClass, L"ForceComponent") : -1;
+        if (comp) {
+            g_rfRadiusOff = R::FindPropertyOffset(comp, L"Radius");
+            g_rfStrengthOff = R::FindPropertyOffset(comp, L"ImpulseStrength");
+            g_rfFalloffOff = R::FindPropertyOffset(comp, L"Falloff");
+            g_fireImpulseFn = R::FindFunction(comp, L"FireImpulse");
+            g_removeTypeFn = R::FindFunction(comp, L"RemoveObjectTypeToAffect");
+        }
+        UE_LOGI("goku_kit: the push's RadialForceActor %p comp=%d radius=%d strength=%d falloff=%d fire=%p", g_rfClass,
+                g_rfCompOff, g_rfRadiusOff, g_rfStrengthOff, g_rfFalloffOff, g_fireImpulseFn);
+    }
+    if (!g_rfClass || g_rfCompOff < 0 || g_rfRadiusOff < 0 || g_rfStrengthOff < 0 || !g_fireImpulseFn) return;
+    void* a = E::SpawnActor(g_rfClass, at);
+    if (!a) return;
+    void* comp = *reinterpret_cast<void**>(static_cast<uint8_t*>(a) + g_rfCompOff);
+    if (comp && R::IsLive(comp)) {
+        const float f = LevelFrac(level);
+        const float radius = kRingMinCm + (kRingFullCm - kRingMinCm) * f;
+        const float strength = kPushMin + (kPushFull - kPushMin) * f;
+        *FloatAt(comp, g_rfRadiusOff) = radius;
+        *FloatAt(comp, g_rfStrengthOff) = strength;
+        if (g_rfFalloffOff >= 0) static_cast<uint8_t*>(comp)[g_rfFalloffOff] = 1;   // RIF_Linear
+        if (g_removeTypeFn) {   // the players keep their feet: their pawns are not pushed (EObjectTypeQuery 2 = Pawn)
+            ue_wrap::ParamFrame f2(g_removeTypeFn);
+            if (f2.valid()) {
+                f2.Set<uint8_t>(L"ObjectType", 2);
+                ue_wrap::Call(comp, f2);
+            }
+        }
+        ue_wrap::ParamFrame fi(g_fireImpulseFn);
+        if (fi.valid()) ue_wrap::Call(comp, fi);
+        UE_LOGI("goku_kit: the Kamehameha's push (level %u) at (%.0f, %.0f, %.0f): %.0f cm, impulse %.0f", level, at.X,
+                at.Y, at.Z, radius, strength);
+    }
+    E::DestroyActor(a);
+}
+
+// `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet).
+void KameBlast(int slot, void* body, uint8_t level, bool air) {
+    ue_wrap::FVector at{};
+    if (!body || !E::TryGetActorLocation(body, at)) return;
+    const float f = LevelFrac(level);
+    const float reach = kShakeMinCm + (kShakeFullCm - kShakeMinCm) * f;
+    float half = E::GetActorCharacterHalfHeight(body);
+    if (!(half > 10.f)) half = 90.f;
+    const ue_wrap::FVector feet{at.X, at.Y, at.Z - half};
+    const bool ground = !air;
+    coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, reach, ground ? 0.5f + f : 0.f);
+    if (level >= kLevelMax) coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, reach, 0.f);   // the full one, twice
+    Ring& r = g_rings[slot < 0 ? coop::players::kMaxPeers : slot];
+    FxKill(r.fx);
+    r.at = NowMs();
+    r.radius = kRingMinCm + (kRingFullCm - kRingMinCm) * f;
+    r.c = ground ? ue_wrap::FVector{feet.X, feet.Y, feet.Z + 20.f} : at;
+    HostPush(at, level);
+}
+// The rings grow from a tenth to their radius over kRingMs, flat (the mesh's X, its axis, turned up), then go.
+void TickRings() {
+    const int64_t now = NowMs();
+    for (Ring& r : g_rings) {
+        if (r.at == 0) continue;
+        const int64_t t = now - r.at;
+        if (t >= kRingMs) { FxKill(r.fx); r = Ring{}; continue; }
+        if (!FxLive(r.fx)) {
+            void* mesh = LoadAsset(g_shockMesh, KitPath(L"fx/", L"STM_useful_shock_01_00"));
+            void* cls = R::FindClass(L"StaticMeshActor");
+            if (!mesh || !cls) { r = Ring{}; continue; }
+            void* a = E::SpawnActor(cls, r.c);
+            void* comp = a ? E::GetStaticMeshComponent(a) : nullptr;
+            if (!a || !comp) { if (a) E::DestroyActor(a); r = Ring{}; continue; }
+            E::SetComponentMobility(comp, 2);
+            E::SetStaticMesh(comp, mesh);
+            if (void* mi = LoadAsset(g_shockMi, KitPath(L"fx/", L"MI_GokuKit_KameShock"))) E::SetComponentMaterial(comp, 0, mi);
+            E::SetComponentCastShadow(comp, false);
+            E::SetActorEnableCollision(a, false);
+            r.fx.a = a;
+            r.fx.idx = R::InternalIndexOf(a);
+        }
+        const float k = 0.1f + 0.9f * static_cast<float>(t) / static_cast<float>(kRingMs);
+        const float s = r.radius * k / 13.f;   // the ring's own radius is ~13 cm (its Y/Z extent)
+        FxPlace(r.fx, r.c, ue_wrap::FRotator{90.f, 0.f, 0.f}, ue_wrap::FVector{0.6f, s, s});
+    }
+}
+
 void KameCancel(const char* why) {
     if (g_l.kame == Kame::Idle) return;
     g_l.kame = Kame::Idle;
     LookBallOff(g_l.look);
     LookBeamOff(g_l.look);
+    KameHushSounds(-1);
+    g_kx = KameRelease{};
     SendCue(N::kGokuKitCueFx, kFxBallOff);
     SendCue(N::kGokuKitCueFx, kFxBeamOff);
     LocalClip(g_l.flying ? kHover : kClipNone);
@@ -660,7 +923,8 @@ void KameHit() {
         coop::goku_quirks::SpawnFxAt(me, fx, h.point, ue_wrap::FRotator{}, 1.2f);
     if (h.blocked && h.actor && h.actor != me && R::IsLive(h.actor)) {
         coop::hit_intent::KiScope ki;   // a client's addDamage goes to the host as the Kamehameha's
-        const bool ok = ue_wrap::int_objects::InvokeAddDamage(h.actor, me, kBeamDamage, h.point, Mul(dir, kBeamImpulse));
+        const bool ok = ue_wrap::int_objects::InvokeAddDamage(h.actor, me, kBeamDamage * KamePower(g_kx.level), h.point,
+                                                                Mul(dir, kBeamImpulse * KamePower(g_kx.level)));
         UE_LOGI("goku_kit: the Kamehameha hit %ls at %.0f cm%s", R::ClassNameOf(h.actor).c_str(), Len(
                     ue_wrap::FVector{h.point.X - eye.X, h.point.Y - eye.Y, h.point.Z - eye.Z}),
                 ok ? "" : " (it takes no addDamage)");
@@ -681,10 +945,8 @@ void TickKame(bool input) {
             g_l.kameAt = g_l.chargeAt = now;
             g_l.kameAir = g_l.flying;
             LocalOneShot(g_l.kameAir ? kKChargeStartAir : kKChargeStart, kClipNone);
-            ue_wrap::FVector at{};
-            E::TryGetActorLocation(me, at);
-            PlayAt(kSCharge, at);
-            PlayAt(kSVoiceCharge, at);
+            g_kx = KameRelease{};
+            KameChargeSounds(-1);   // the long chant from the press, and the ki gathering
             g_l.look.ballOn = true;
             SendCue(N::kGokuKitCueFx, kFxBallOn);
         }
@@ -695,8 +957,30 @@ void TickKame(bool input) {
             g_l.kame = Kame::Charge;
             LocalClip(g_l.kameAir ? kKChargeAir : kKCharge);
         }
-        if (!q) {
-            if (now - g_l.chargeAt < kMinChargeMs) { KameCancel("let go under 1 s"); break; }
+        if (!q && !g_kx.saying) {
+            const int64_t held = now - g_l.chargeAt;
+            if (held < kMinChargeMs) { KameCancel("let go under 1 s"); break; }
+            // The level by the hold: short releases stay at or under kLevelShortMax, only the chant's end is full.
+            int lv = static_cast<int>(std::lround(static_cast<double>(kLevelMax) * (held - kMinChargeMs) /
+                                                  static_cast<double>(kChantBuildMs - kMinChargeMs)));
+            lv = (std::max)(0, (std::min)(lv, static_cast<int>(kLevelMax)));
+            if (held < kShortMaxMs) lv = (std::min)(lv, static_cast<int>(kLevelShortMax));
+            else if (held < kChantBuildMs) lv = (std::max)(static_cast<int>(kLevelShortMax) + 1, (std::min)(lv, kLevelMax - 1));
+            else lv = kLevelMax;
+            g_kx.level = static_cast<uint8_t>(lv);
+            if (held < kShortMaxMs) {
+                // The short one: the chant is cut, "Kamehame..." is said, and the fire follows it.
+                g_kx.saying = true;
+                g_kx.fireAt = now + kShortSayMs;
+                KitSay(kLaneVoice, -1, kVoShortCharge, 1.f, true, kVoiceRangeCm);
+                SendCue(N::kGokuKitCueFx, kFxShortSay);
+            }
+            UE_LOGI("goku_kit: Kamehameha released after %lld ms -- level %d (%s)", static_cast<long long>(held), lv,
+                    lv >= kLevelMax ? "full: the chant's HAAAAA" : held < kShortMaxMs ? "short: Kamehame-HA" : "cut chant: HA");
+        }
+        if (!q || g_kx.saying) {
+            if (g_kx.saying && now < g_kx.fireAt) break;   // "Kamehame..." is still being said
+            g_kx.saying = false;
             g_l.kame = Kame::FireStart;
             g_l.kameAt = now;
             g_l.beamHit = false;
@@ -710,11 +994,9 @@ void TickKame(bool input) {
             LookBallOff(g_l.look);
             g_l.look.beamOn = true;
             SendCue(N::kGokuKitCueFx, kFxBallOff);
-            SendCue(N::kGokuKitCueFx, kFxBeamOn);
-            ue_wrap::FVector at{};
-            E::TryGetActorLocation(me, at);
-            PlayAt(kSFire, at);
-            PlayAt(kSVoiceFire, at);
+            SendCue(N::kGokuKitCueFx, static_cast<uint8_t>(kFxFireLevel | g_kx.level));   // the beam on, at its level
+            KameFireSounds(-1, g_kx.level);
+            KameBlast(-1, me, g_kx.level, g_l.kameAir);
             KameHit();
         }
         if (in >= ClipMs(kKFireStart)) {
@@ -724,7 +1006,7 @@ void TickKame(bool input) {
         }
         break;
     case Kame::Fire:
-        if (in >= kBeamHoldMs) {
+        if (in >= KameHoldMs(g_kx.level)) {
             g_l.kame = Kame::End;
             g_l.kameAt = now;
             LookBeamOff(g_l.look);
@@ -740,6 +1022,7 @@ void TickKame(bool input) {
     if (g_l.look.ballOn) DrawBall(g_l.look, me, dir);
     if (g_l.look.beamOn) {
         const ue_wrap::FVector end = BeamEnd(E::GetCameraLocation(), dir, me, nullptr);
+        g_beamWidthNow = KamePower(g_kx.level);
         DrawBeam(g_l.look, BeamStart(me, dir), end);
     }
 }
@@ -752,20 +1035,10 @@ void TickTransform() {
     if (phase == 1 && !g_l.transformPlayed && inPhase >= kTransformLeadMs) {
         g_l.transformPlayed = true;
         LocalOneShot(kTransform, kClipNone);
-        ue_wrap::FVector at{};
-        E::TryGetActorLocation(g_l.me, at);
-        PlayAt(kSTransform, at);
-        PlayAt(kSPowerUp, at, 0.8f);
-        g_l.voiceTransformAt = true;
-        g_l.voiceTransformMs = now + 1000;
+        TransformSounds(-1);   // its voice a second on: TickKitSounds
         SendCue(N::kGokuKitCueFx, kFxTransform);
     }
-    if (g_l.voiceTransformAt && now >= g_l.voiceTransformMs) {
-        g_l.voiceTransformAt = false;
-        ue_wrap::FVector at{};
-        E::TryGetActorLocation(g_l.me, at);
-        PlayAt(kSVoiceTransform, at);
-    }
+    (void)now;
 }
 
 void LocalReset(const char* why) {
@@ -864,9 +1137,75 @@ void TickRemotes() {
         if (r.look.beamOn) {
             ue_wrap::FVector eye{};
             if (!rp || !rp->TryGetEyePosition(eye)) eye = BeamStart(body, dir);
+            g_beamWidthNow = KamePower(g_rLevel[i]);
             DrawBeam(r.look, BeamStart(body, dir), BeamEnd(eye, dir, body, nullptr));
             if (NowMs() >= r.beamUntil) LookBeamOff(r.look);   // a lost "off"
         }
+    }
+}
+
+// The kit's sounds and rings each tick: the clips warmed one a tick while a Goku is around, the local and the others'
+// flight wind (the others' from the take their body plays), the shockwave rings.
+void TickKitSounds() {
+    bool anyGoku = g_l.goku;
+    const int64_t now = NowMs();
+    FlySounds(-1, g_l.goku && g_l.flying, g_l.flying && g_l.flyClip == kDash);
+    AuraSounds(-1, g_l.me, g_l.look.auraOn);
+    for (int i = 0; i < coop::players::kMaxPeers; ++i) {
+        const Remote& r = g_r[i];
+        const bool on = r.body != nullptr;
+        anyGoku |= on && r.look.auraOn;
+        FlySounds(i, on && r.look.clip != kClipNone && FlyingClip(r.look.clip), on && r.look.clip == kDash);
+        AuraSounds(i, r.body, on && r.look.auraOn);
+    }
+    for (int i = 0; i <= coop::players::kMaxPeers; ++i) {   // the transform's voice, a second on
+        if (g_voTransformAt[i] == 0 || now < g_voTransformAt[i]) continue;
+        g_voTransformAt[i] = 0;
+        KitSay(kLaneVoice, i == coop::players::kMaxPeers ? -1 : i, kVoTransform, 1.f, true, kVoiceRangeCm);
+    }
+    if (anyGoku) KitWarm();
+    TickRings();
+}
+
+// ---- no walk head-bob in flight (Kam 12-12) ----
+// mainPlayer_C.ReceiveTick bobs the first-person camera from the movement speed alone (headbobAnim advances with
+// |Velocity|, camera RelativeRotation = sin/cos(headbobAnim) * headbobStrength plus a tilt from vertical and side speed
+// * headbobTiltStrength) and the arms with viewmodelBob; the movement mode is never read, so a flight bobs like a walk.
+// While the local Goku flies the three are held at 0 (the game's own "bob off" values); the player's values come back
+// the tick the flight ends, whatever ended it (land, a double-tap, SSJ gone, a seat or swim, a new body, session end).
+// The settings event writes them again on a settings change: a non-zero value seen in flight is taken as the new one.
+struct FlightBob {
+    void* body = nullptr;   // the body held at 0, or none
+    void* cls = nullptr;
+    int32_t off[3] = {-1, -1, -1};
+    float base[3] = {0.f, 0.f, 0.f};
+    bool seen[3] = {false, false, false};
+};
+FlightBob g_bob;
+constexpr const wchar_t* kBobProps[3] = {L"headbobStrength", L"headbobTiltStrength", L"viewmodelBob"};
+
+void SyncFlightBob(void* me, bool want) {
+    if (g_bob.body && (!want || g_bob.body != me)) {
+        if (R::IsLive(g_bob.body) && R::ClassOf(g_bob.body) == g_bob.cls)
+            for (int i = 0; i < 3; ++i)
+                if (float* f = FloatAt(g_bob.body, g_bob.off[i]); f && g_bob.seen[i]) *f = g_bob.base[i];
+        g_bob = FlightBob{};
+        UE_LOGI("goku_kit: flight head-bob back to the player's own");
+    }
+    if (!want || !me || !R::IsLive(me)) return;
+    if (!g_bob.body) {
+        g_bob.body = me;
+        g_bob.cls = R::ClassOf(me);
+        for (int i = 0; i < 3; ++i) g_bob.off[i] = R::FindPropertyOffset(g_bob.cls, kBobProps[i]);
+        UE_LOGI("goku_kit: flight head-bob held at 0 (headbob=%d tilt=%d viewmodel=%d)", g_bob.off[0], g_bob.off[1],
+                g_bob.off[2]);
+    }
+    for (int i = 0; i < 3; ++i) {
+        float* f = FloatAt(me, g_bob.off[i]);
+        if (!f || *f == 0.f) continue;
+        g_bob.base[i] = *f;
+        g_bob.seen[i] = true;
+        *f = 0.f;
     }
 }
 
@@ -876,7 +1215,9 @@ void SetSession(coop::net::Session* session) { g_session.store(session, std::mem
 
 void Tick() {
     TickLocal();
+    SyncFlightBob(g_l.me, g_l.flying);
     TickRemotes();
+    TickKitSounds();
 }
 
 bool IsKitCue(uint8_t kind) {
@@ -910,27 +1251,36 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
     switch (pick) {
     case kFxBallOn:
         r.look.ballOn = true;
-        PlayAt(kSCharge, at);
-        PlayAt(kSVoiceCharge, at);
+        KameChargeSounds(slot);
         break;
-    case kFxBallOff:
+    case kFxBallOff:   // a cancel, or the fire's first cue: the charge's chant and ki end (the fire's replace them)
         LookBallOff(r.look);
+        KameHushSounds(slot);
         break;
-    case kFxBeamOn:
+    case kFxShortSay:
+        KitSay(kLaneVoice, slot, kVoShortCharge, 1.f, true, kVoiceRangeCm);
+        break;
+    case kFxBeamOn:    // an older build's fire: the full beam with the short "HA!"
         r.look.beamOn = true;
         r.beamUntil = NowMs() + kBeamHoldMs + 2000;
-        PlayAt(kSFire, at);
-        PlayAt(kSVoiceFire, at);
+        g_rLevel[slot] = kLevelMax;
+        KameFireSounds(slot, 0);
         break;
     case kFxBeamOff:
         LookBeamOff(r.look);
         break;
     case kFxTransform:
-        PlayAt(kSTransform, at);
-        PlayAt(kSPowerUp, at, 0.8f);
-        PlayAt(kSVoiceTransform, at);
+        TransformSounds(slot);
         break;
     default:
+        if ((pick & 0xC0) == kFxFireLevel) {   // the beam on at its level: sounds, beam width, shake, ring, host push
+            const uint8_t level = static_cast<uint8_t>((std::min)(pick & 0x3F, static_cast<int>(kLevelMax)));
+            r.look.beamOn = true;
+            r.beamUntil = NowMs() + KameHoldMs(level) + 2000;
+            g_rLevel[slot] = level;
+            KameFireSounds(slot, level);
+            KameBlast(slot, body, level, FlyingClip(r.look.clip));
+        }
         break;
     }
 }
@@ -941,12 +1291,26 @@ void OnSessionEnd() {
     void* me = g_l.me;
     if (me && R::IsLive(me)) LocalReset("the session ended");
     else LookAllOff(g_l.look, nullptr);
+    SyncFlightBob(me, false);
     g_l = Local{};
     g_qOwned.store(false, std::memory_order_release);
     for (Remote& r : g_r) {
         LookAllOff(r.look, r.body && R::IsLive(r.body) ? r.body : nullptr);
         r = Remote{};
     }
+    // the kit's sounds and rings (hero_voice drops its voices itself when its ticks stop)
+    for (int i = -1; i < coop::players::kMaxPeers; ++i) {
+        KameHushSounds(i);
+        KitHush(kLaneFlyLoop, i);
+        KitHush(kLaneAura, i);
+    }
+    for (FlySnd& f : g_flySnd) f = FlySnd{};
+    for (AuraSnd& a : g_auraSnd) a = AuraSnd{};
+    for (int64_t& t : g_voTransformAt) t = 0;
+    for (Ring& rg : g_rings) { FxKill(rg.fx); rg = Ring{}; }
+    for (uint8_t& lv : g_rLevel) lv = 0;
+    g_kx = KameRelease{};
+    g_kitWarm = 0;
 }
 
 bool OnKey(unsigned msg, uintptr_t wParam, intptr_t) {

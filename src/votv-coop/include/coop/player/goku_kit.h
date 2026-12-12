@@ -4,7 +4,7 @@
 //  - The transform: goku_kit_tp_ssj_transform on his body, timed so its hair change lands on goku_quirks' burst, with
 //    goku_ssj_transform and his voice; goku_ssj_aura_loop held while he is Super Saiyan (goku_ssj_aura_off at the end).
 //    Other players see the clip and, on any Super Saiyan Goku's puppet (skin goku_kakarot_ssj*), the aura: the pak's
-//    MI_GokuKit_SSJAura on STM_useful_dome_04_00 and STM_useful_curve_22_00 around the body, with the loop.
+//    MI_GokuKit_SSJAuraTube on two STM_useful_kameha_05_00 tubes (the Valheim mod's SS aura) around the body, with the loop.
 //  - Flight (Minecraft creative): double-tap Space to fly (MOVE_Flying), Space rises, Ctrl descends, WASD flies,
 //    Shift dashes; a second double-tap, or touching the ground while descending, lands him. Leaving Super Saiyan in
 //    the air drops him with no fall damage. hover / fly / fly_up / fly_down / ascend / descend / dash and the

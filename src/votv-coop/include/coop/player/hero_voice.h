@@ -84,6 +84,20 @@ bool WorldPlaying(int channel);
 int  WorldClipMs(const char* name, Event e, int pick);
 int  WorldClipCount(const char* name, Event e);
 
+// goku_kit's own sounds (Kam 12-12 "missing Kamehame sounds"; the flight wind): a loose <name>.wav beside the paks
+// (the same folders as a skin's clips, no dot in the stem), loaded once by name. KitLoad returns its length in ms, or
+// -1 when it is not there or not 16-bit PCM (said once). KitPlay starts it on peer slot `slot`'s body (`local`: this
+// player's own, heard unplaced) in `lane` (0..kKitLanes-1: one voice per body and lane, the running one fades out),
+// at `gain`; `line` plays it at the hero lines level, else at the mod effects level; `loop` repeats it until KitStop;
+// `rangeCm` is its silent distance (0: the voices' 30 m). It follows the body. Nothing is sent: each peer is cued by
+// goku_kit's own HeroCues. False when hero voices are off or the clip, the body's pose, the device or a free voice is
+// not ready. Game thread.
+inline constexpr int kKitLanes = 8;   // (at most 16: the lane rides 4 bits of the voice owner)
+int  KitLoad(const char* name);
+bool KitPlay(int lane, int slot, bool local, const char* name, float gain, bool line, bool loop, float rangeCm = 0.0f);
+void KitStop(int lane, int slot, bool local);
+bool KitPlaying(int lane, int slot, bool local);
+
 // Hero chatter's lines (coop/player/hero_chatter): a loose clip by its own path, kept by name for the session (freed
 // only with the device, so a voice never outlives its clip), loaded through the same WAV reader and 20 s / 8 MB
 // limits as a skin's clips. ChatLoad loads it once and returns its length in ms (-1: not a 16-bit PCM WAV, or too

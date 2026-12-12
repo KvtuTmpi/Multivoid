@@ -110,7 +110,7 @@ constexpr int64_t kHumWarmMaxMs = 30000;
 constexpr int     kLocalHumWaitTicks = 600;  // the own hum's retries while its clip warms
 
 constexpr int     kSampleRate = 48000;
-constexpr int     kMaxVoices = 16;
+constexpr int     kMaxVoices = 32;   // 16, plus room for goku_kit's lanes (KitPlay: up to 8 per Goku)
 constexpr int     kMaxVariants = 8;
 constexpr float   kRangeCm = 3000.0f;        // silent at 30 m, linear
 constexpr float   kPi = 3.14159265358979f;
@@ -1036,12 +1036,21 @@ constexpr int kChatPlaceOwner = 0x200000;
 // play at once; one per body, and a body's own chatter line (ChatPlay) cuts its aside (one voice per speaker).
 constexpr int kChatAsideOwner = 0x400000;
 bool IsAsideOwner(int owner) { return owner >= kChatAsideOwner && owner <= (kChatAsideOwner | kLocalIdx); }
+// goku_kit's sounds (KitPlay): kKitOwner | lane << 4 | body, past the aside owner. Its clips by name, freed with the
+// chatter's (after the device is stopped); a name that did not load is remembered so it is looked for once.
+constexpr int kKitOwner = 0x800000;
+int KitOwner(int lane, int idx) { return kKitOwner | (lane << 4) | idx; }
+bool IsKitOwnerOf(int owner, int idx) { return (owner & ~0xF0) == (kKitOwner | idx) && owner >= kKitOwner && owner < 2 * kKitOwner; }
+std::unordered_map<std::string, std::unique_ptr<std::vector<int16_t>>> g_kitClips;
+std::unordered_map<std::string, bool> g_kitMissing;
 
 // A session ended and another began: nothing of the old one is kept, and the folder is listed again.
 void ResetSession() {
     StopDevice();  // the callback is joined before any clip is freed
     g_clips.clear();
     g_chatClips.clear();
+    g_kitClips.clear();
+    g_kitMissing.clear();
     g_teleportClip.reset();
     g_teleportTried = false;
     g_index.clear();
@@ -1390,7 +1399,7 @@ void Tick() {
         for (Voice& v : g_voices)   // the hums and a chatter line go where their body goes
             if ((v.owner == (kLoopOwner | i) || v.owner == OwnerOf(kHum, i) || v.owner == OwnerOf(kOcMusic, i) ||
                  v.owner == (kChatOwner | i) ||
-                 v.owner == (kChatAsideOwner | i)) &&
+                 v.owner == (kChatAsideOwner | i) || IsKitOwnerOf(v.owner, i)) &&
                 v.active.load(std::memory_order_acquire)) {
                 v.x = b.x; v.y = b.y; v.z = b.z;
             }
@@ -1411,6 +1420,9 @@ void Tick() {
             if (b.seeded && now - b.lastFeedMs > kLeaveGapMs) {   // longer than a loading-screen stall
                 b = Body{};
                 ForgetSlot(i);
+                for (Voice& v : g_voices)   // goku_kit's flight wind and lines go with the player too
+                    if (IsKitOwnerOf(v.owner, i) && v.active.load(std::memory_order_acquire))
+                        v.stop.store(true, std::memory_order_relaxed);
             }
             // Another player's body: only the cues its own peer sent play here, so every peer hears the same take
             // at the same moment. The pose-read edges stay unused for it.
@@ -1749,6 +1761,92 @@ bool ChatPlaySelf(const std::string& name, float gain) {
         v.active.store(true, std::memory_order_release);
         return true;
     }
+    return false;
+}
+
+// ---- goku_kit's sounds ----
+int KitLoad(const char* name) {
+    UE_ASSERT_GAME_THREAD("hero_voice::KitLoad");
+    if (!name || !coop::skins::IsValidSkinName(name)) return -1;
+    auto it = g_kitClips.find(name);
+    if (it == g_kitClips.end()) {
+        if (g_kitMissing.count(name)) return -1;
+        const std::wstring file = std::wstring(name, name + std::strlen(name)) + L".wav";
+        for (const std::wstring& dir : coop::skins::PakDirs()) {
+            const fs::path p = fs::path(dir) / file;
+            std::error_code ec;
+            if (!fs::is_regular_file(p, ec) || ec) continue;
+            auto clip = std::make_unique<std::vector<int16_t>>();
+            // No fades on a loop's ends (they would dip at every seam); a one-shot keeps its 5 ms.
+            const bool loop = std::strstr(name, "_loop") != nullptr;
+            if (!LoadWav(p, *clip, !loop, false)) {
+                UE_LOGW("hero_voice: kit clip '%s' is not 16-bit PCM WAV (or is too long) -- skipped", name);
+                break;
+            }
+            it = g_kitClips.emplace(name, std::move(clip)).first;
+            g_deviceWanted = true;
+            break;
+        }
+        if (it == g_kitClips.end()) {
+            g_kitMissing[name] = true;
+            UE_LOGW("hero_voice: kit clip %s.wav is not beside the paks -- that sound stays silent", name);
+            return -1;
+        }
+    }
+    return static_cast<int>(static_cast<uint64_t>(it->second->size()) * 1000u / kSampleRate);
+}
+
+bool KitPlay(int lane, int slot, bool local, const char* name, float gain, bool line, bool loop, float rangeCm) {
+    UE_ASSERT_GAME_THREAD("hero_voice::KitPlay");
+    EnsureLoaded();
+    if (lane < 0 || lane >= kKitLanes || !g_enabled.load(std::memory_order_relaxed)) return false;
+    if (!local && (slot < 0 || slot >= coop::players::kMaxPeers)) return false;
+    const int idx = local ? kLocalIdx : slot;
+    const Body& b = g_body[idx];
+    if (!local && !b.seeded) return false;   // no pose of that body yet: nowhere to place it
+    if (KitLoad(name) < 0) return false;
+    const auto it = g_kitClips.find(name);
+    if (it == g_kitClips.end() || it->second->empty() || !g_dev) return false;
+    const int owner = KitOwner(lane, idx);
+    for (Voice& v : g_voices)   // one voice per body and lane: the running one fades out
+        if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.loop = loop;
+        v.owner = owner;
+        v.group = line ? kGroupLines : kGroupEffects;
+        v.story = false;
+        v.pcm = it->second->data();
+        v.frames = static_cast<uint32_t>(it->second->size());
+        v.fadeOut = 0;
+        v.cursor = 0;
+        v.spatial = !local;
+        v.minAtt = 0.0f;
+        v.range = std::isfinite(rangeCm) && rangeCm > 1.0f ? rangeCm : kRangeCm;
+        v.limit = false;
+        v.x = b.x; v.y = b.y; v.z = b.z;
+        const float g = std::isfinite(gain) && gain > 0.0f ? std::min(gain, 1.0f) : 1.0f;
+        v.gain = (local ? 0.8f : 1.0f) * g;
+        v.active.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
+void KitStop(int lane, int slot, bool local) {
+    if (lane < 0 || lane >= kKitLanes || (!local && (slot < 0 || slot >= coop::players::kMaxPeers))) return;
+    const int owner = KitOwner(lane, local ? kLocalIdx : slot);
+    for (Voice& v : g_voices)
+        if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+}
+
+bool KitPlaying(int lane, int slot, bool local) {
+    if (lane < 0 || lane >= kKitLanes || (!local && (slot < 0 || slot >= coop::players::kMaxPeers))) return false;
+    const int owner = KitOwner(lane, local ? kLocalIdx : slot);
+    for (const Voice& v : g_voices)
+        if (v.owner == owner && v.active.load(std::memory_order_acquire) && !v.stop.load(std::memory_order_relaxed))
+            return true;
     return false;
 }
 
