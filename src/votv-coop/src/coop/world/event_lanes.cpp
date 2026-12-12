@@ -31,6 +31,7 @@
 #include "coop/world/trash_fling_sync.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/majin_buu.h"
+#include "coop/world/teto_visit.h"
 #include "coop/player/link_ocarina.h"
 #include "coop/player/jack_echo_shop.h"
 #include "ue_wrap/core/walk_timer.h"  // per-sync [WALK-TIME] attribution (diagnostic)
@@ -52,6 +53,7 @@ void Install(coop::net::Session& session) {
     coop::perfect_cell::Install(&session);  // Perfect Cell's visit: a player's swing at him
     coop::vegeta_drop::Install(&session);  // Vegeta's weekly food drop for Goku
     coop::majin_buu::Install(&session);    // Majin Buu's visit: he eats the base's food
+    coop::teto_visit::Install(&session);   // Kasane Teto's visit to Miku at the front door
     coop::link_ocarina::Install(&session);  // Link's ocarina: a song asked of the host, its answer and heal
     coop::jack_echo_shop::Install(&session);  // Jack's ECHO shop: a buy asked of the host, its Moonshot and bots
     coop::event_world_sync::Install(&session);  // the lake, the ship tower, the radio-tower vanish, the red phone, the locker roll, the meat rain
@@ -72,6 +74,7 @@ void Tick(coop::net::Session& session, bool isHost) {
     coop::perfect_cell::Tick();  // Perfect Cell's visit: HOST the radio watch and his run; every peer its copy and the music
     coop::vegeta_drop::Tick();  // Vegeta's food drop: HOST the weekly watch and his run; every peer its copy and the lines
     coop::majin_buu::Tick();    // Majin Buu's visit: HOST the daily roll and his run; every peer its copy and the lines
+    coop::teto_visit::Tick();   // Teto's visit: HOST the night roll and her run; every peer her copy, the lines and the song
     coop::hunger_share::Tick(&session);  // the host's hunger rule on this peer's own player, once a second
     coop::hero_passives::Tick(&session);  // the worn hero's debuff on this peer's own player (Miku's hum, Jack's sanity); Jack's sale watch
     coop::custom_content_force::Tick();  // the host's Custom Content switch on this peer's rules, once a second
@@ -106,6 +109,7 @@ void OnDisconnect() {
     coop::perfect_cell::OnDisconnect();  // his copy, the music and the event state
     coop::vegeta_drop::OnDisconnect();  // Vegeta's copy and the visit
     coop::majin_buu::OnDisconnect();    // Buu's copy and the visit
+    coop::teto_visit::OnDisconnect();   // Teto's copy and the visit
     coop::link_ocarina::OnDisconnect();  // the ocarina put away, the song cooldowns and the Song of Time history
     coop::jack_echo_shop::OnDisconnect();  // the ECHO closed, the pods and the Hyperion bots gone
     coop::event_world_sync::OnDisconnect();  // the held cues, the announced lockers and the two seams

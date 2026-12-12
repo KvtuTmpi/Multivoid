@@ -58,7 +58,8 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-12 local build: 2918 -> 2919 (JackShop: the CL4P unit's Omega actions -- Fix Servers, Fix Transformers, Turn Off/On, Pat;
 // kJackModeOff).
 // Kam 12-12 local build: 2919 -> 2920 (VegetaEvent: kVegOpScareHit / kVegOpScareKill, the Goku vs scares fights).
-inline constexpr uint16_t kProtocolVersion = 2920;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights
+// Kam 12-12 local build: 2920 -> 2921 (StoryEvent: kStoryEventTeto, Kasane Teto's visit to Miku).
+inline constexpr uint16_t kProtocolVersion = 2921;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1530,6 +1531,7 @@ enum class ReliableKind : uint8_t {
     // each peer shows its own copy of him. The food he eats is the host's props (prop sync carries their destroys).
     // A joiner is sent the start and the current pose at its connect replay. Never from a client; not relayed.
     // kStoryEventPk: Piccolo + Krillin's substitute delivery (coop/world/vegeta_drop), the same shape with two copies.
+    // kStoryEventTeto: Kasane Teto's visit to Miku (coop/world/teto_visit), Buu's shape with one copy at the door.
     // StoryEventPayload.
     StoryEvent = 255,
 
@@ -4792,6 +4794,19 @@ inline constexpr uint8_t kPkSceneMeetAny  = 4;  // PK_MEET_ANY: anyone else
 inline constexpr uint8_t kPkSceneGoku     = 5;  // PK_SUB_GOKU_D10 1-24: the 3-way talk (GOKU at that Goku's body)
 inline constexpr uint8_t kPkSceneDelivery = 6;  // PK_SUB_DELIVERY 1-6: no Goku came, they leave the box and go
 inline constexpr uint8_t kPkSceneLast     = kPkSceneDelivery;
+// Kasane Teto's visit to Miku (coop/world/teto_visit, Kam 12-12): the visitor shape, one copy. kStorySpeakerVisitor
+// is Teto (and King Kai's aside, at her copy); a MIKU line names that Miku's slot. On a start or pose cue `speaker` is
+// the Miku she talks to (0xFF none) and, while the song plays, `order` the song's seconds so far (a joiner's offset).
+inline constexpr uint8_t kStoryEventTeto = 3;   // coop/world/teto_visit
+inline constexpr uint8_t kTetoSceneArrive  = 0;  // TETO_ARRIVE 1-6: Miku came (MIKU at that body)
+inline constexpr uint8_t kTetoSceneVisit   = 1;  // TETO_VISIT 1-6
+inline constexpr uint8_t kTetoSceneArgue   = 2;  // TETO_ARGUE 1-4: bread vs leeks, the trade
+inline constexpr uint8_t kTetoSceneDuet    = 3;  // TETO_DUET 1-5: then Miku's song (KAI's aside at her copy)
+inline constexpr uint8_t kTetoSceneBye     = 4;  // TETO_BYE 1-4
+inline constexpr uint8_t kTetoSceneNote    = 5;  // TETO_NOTE 1-3: no Miku came, the bread left at the door
+inline constexpr uint8_t kTetoSceneHello   = 6;  // TETO_HELLO_OTHER 1-3: someone else walked up
+inline constexpr uint8_t kTetoSceneCallout = 7;  // TETO_CALLOUT 1-6: called base-wide while she waits
+inline constexpr uint8_t kTetoSceneLast    = kTetoSceneCallout;
 struct StoryEventPayload {
     uint8_t  event;      // 1 -- kStoryEvent*
     uint8_t  op;         // 1 -- kStoryOp*

@@ -68,7 +68,7 @@ void StopIntro();
 // not ready yet (the caller tries again). WorldMove moves a placed channel, WorldGain sets a channel's level (a fade is
 // the caller's), WorldStop fades it out. WorldPlaying: the channel sounds now. WorldClipMs: a take's length in ms, -1
 // when it is not loaded; WorldClipCount: the loaded takes. Game thread.
-inline constexpr int kWorldChannels = 14;  // 0-3 perfect_cell/vegeta_drop, 4 majin_buu's steps, 5-6 his music, 7-13 Jack's shop (jack_echo_shop, moonshot, hyperion_bots)
+inline constexpr int kWorldChannels = 16;  // 0-3 perfect_cell/vegeta_drop, 4 majin_buu's steps, 5-6 his music, 7-13 Jack's shop (jack_echo_shop, moonshot, hyperion_bots), 14 teto_visit's song (Miku's), 15 free
 void WorldWarm(const char* name);
 // `line`: a speaker's spoken line (perfect_cell's Cell), played at the player's hero lines level; any other world
 // sound plays at the mod effects level (coop/voice/mod_volume).

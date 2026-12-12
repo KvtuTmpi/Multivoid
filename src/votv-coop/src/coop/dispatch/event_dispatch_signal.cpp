@@ -31,6 +31,7 @@
 #include "coop/world/scare_fights.h"    // VegetaEvent's scare ops
 #include "coop/world/vegeta_drop.h"     // VegetaEvent
 #include "coop/world/majin_buu.h"       // StoryEvent (kStoryEventBuu)
+#include "coop/world/teto_visit.h"      // StoryEvent (kStoryEventTeto)
 #include "coop/player/link_ocarina.h"   // LinkOcarina
 #include "coop/player/jack_echo_shop.h" // JackShop
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
@@ -235,6 +236,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         std::memcpy(&se, msg.payload, sizeof(se));
         if (se.event == net::kStoryEventBuu) coop::majin_buu::OnCue(se);
         else if (se.event == net::kStoryEventPk) coop::vegeta_drop::OnStoryCue(se);
+        else if (se.event == net::kStoryEventTeto) coop::teto_visit::OnCue(se);
         break;
     }
     case net::ReliableKind::LinkOcarina: {

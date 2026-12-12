@@ -310,6 +310,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/ki_crater.cpp
     src/coop/world/vegeta_drop.cpp
     src/coop/world/majin_buu.cpp
+    src/coop/world/teto_visit.cpp
     src/coop/world/jack_actors.cpp
     src/coop/world/moonshot.cpp
     src/coop/world/hyperion_bots.cpp

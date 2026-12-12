@@ -272,6 +272,7 @@ Kind KindOf(const std::string& id) {
     if (u.rfind("PK_", 0) == 0) return Kind::Event;           // vegeta_drop's Piccolo + Krillin visit (Kam 12-11)
     if (u.rfind("HJ_LOADER_", 0) == 0 || u.rfind("HJ_CLAP_", 0) == 0) return Kind::Event;   // hyperion_bots' lines (Kam 12-12)
     if (EndsWith(u, "_FIGHT")) return Kind::Event;            // scare_fights' GOKU_KRAMPUS_FIGHT etc. (Kam 12-12)
+    if (u.rfind("TETO_", 0) == 0) return Kind::Event;         // teto_visit's lines (Kam 12-12)
     if (u.rfind("NIGHT_", 0) == 0) return Kind::Night;
     if (u.rfind("SIGNAL_", 0) == 0) return Kind::Signal;
     if (u.rfind("RAIN_", 0) == 0) return Kind::Rain;
@@ -329,9 +330,11 @@ void LoadData() {
         // An EV_ scene never goes on the wire by name (story_reactions sends "EV#<index>"): it may be longer. Nor do
         // hyperion_bots' HJ_LOADER_ / HJ_CLAP_ scenes (its JackShop Line carries the scene's index).
         const std::string upScene = Upper(l.scene);
-        // Nor do the scare fights' *_FIGHT scenes (story_reactions sends them as "EV#<index>" too).
+        // Nor do the scare fights' *_FIGHT scenes (story_reactions sends them as "EV#<index>" too), nor teto_visit's
+        // TETO_* scenes (its StoryEvent carries a scene id; TETO_HELLO_OTHER is 16 characters).
         const bool evScene = upScene.rfind("EV_", 0) == 0 || upScene.rfind("HJ_LOADER_", 0) == 0 ||
-                             upScene.rfind("HJ_CLAP_", 0) == 0 || EndsWith(upScene, "_FIGHT");
+                             upScene.rfind("HJ_CLAP_", 0) == 0 || EndsWith(upScene, "_FIGHT") ||
+                             upScene.rfind("TETO_", 0) == 0;
         if (l.scene.empty() || (l.scene.size() >= N::kHeroChatSceneMax && !evScene) || l.scene.size() > 48 || l.order < 1 || l.order > 255 ||
             l.role.empty() || !SafeFile(l.file) || l.durMs <= 0 || l.durMs > 20000) {
             UE_LOGW("hero_chatter: chatter.tsv row '%s' %s is malformed -- skipped", r[0].c_str(), r[1].c_str());

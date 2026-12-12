@@ -490,8 +490,11 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
                         gainL = gainR = rg * radioLevel;
                         const uint8_t mine = radioStatic_.load(std::memory_order_relaxed);
                         const uint8_t st = coop::net::RadioStaticOf(rb) > mine ? coop::net::RadioStaticOf(rb) : mine;
-                        static const float kNoise[4] = {0.035f, 0.08f, 0.16f, 0.30f};
-                        noiseAmp = kNoise[st];
+                        // Kam 12-12: "the Radio Static ... should be 60% less loud than the person talking when MIC
+                        // is locked open or being used". The static bed follows the speaker's voice (0.4 x its level,
+                        // set per sample below); only a dying battery's static adds on top of it, as before.
+                        static const float kLowBattery[4] = {0.0f, 0.045f, 0.125f, 0.265f};
+                        noiseAmp = kLowBattery[st];
                         voiceCut = 1.0f - 0.2f * static_cast<float>(st);
                     }
                 }
@@ -525,8 +528,15 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
                 if (ch.holdN == 0) { ch.fHold = std::round(d * 16.0f) / 16.0f; ch.holdN = 6; }
                 --ch.holdN;
                 d = ch.fHold * 1.25f * voiceCut;
+                // The voice's level: mean square, fast attack (~5 ms) and slow release (~400 ms) so the bed does not
+                // pump between words. Uniform noise of amplitude a has RMS a / sqrt(3), so a = 0.4 * sqrt(3) * RMS
+                // puts the static bed at 0.4 x the voice (both take the same gain below).
+                const float sq = d * d;
+                ch.fVoiceMs += (sq > ch.fVoiceMs ? 0.0042f : 0.000052f) * (sq - ch.fVoiceMs);
+                constexpr float kBedOfVoice = 0.4f * 1.7320508f;
+                const float bed = kBedOfVoice * std::sqrt(ch.fVoiceMs);
                 radioNoise_ ^= radioNoise_ << 13; radioNoise_ ^= radioNoise_ >> 17; radioNoise_ ^= radioNoise_ << 5;
-                s = d + noiseAmp * (static_cast<float>(radioNoise_ & 0xFFFF) / 32768.0f - 1.0f);
+                s = d + (bed + noiseAmp) * (static_cast<float>(radioNoise_ & 0xFFFF) / 32768.0f - 1.0f);
             }
             out[2 * i + 0] += s * gainL;
             out[2 * i + 1] += s * gainR;
