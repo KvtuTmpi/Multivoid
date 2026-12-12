@@ -31,6 +31,7 @@
 #include "coop/world/vegeta_drop.h"     // VegetaEvent
 #include "coop/world/majin_buu.h"       // StoryEvent (kStoryEventBuu)
 #include "coop/player/link_ocarina.h"   // LinkOcarina
+#include "coop/player/jack_echo_shop.h" // JackShop
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
 #include "coop/player/hero_voice.h"  // HeroCue
 #include "coop/interactables/sat_console_sync.h"  // SatConsole
@@ -243,6 +244,18 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         net::LinkOcarinaPayload lo{};
         std::memcpy(&lo, msg.payload, sizeof(lo));
         coop::link_ocarina::OnReliable(lo, msg.senderPeerSlot);
+        break;
+    }
+    case net::ReliableKind::JackShop: {
+        // Jack's ECHO shop: a client's buy on the host; the host's answer, pods, bot poses, lines and ends on a client.
+        if (msg.payloadLen < sizeof(net::JackShopPayload)) {
+            UE_LOGW("event_feed: JackShop payload too short (%zu < %zu)", static_cast<size_t>(msg.payloadLen),
+                    sizeof(net::JackShopPayload));
+            break;
+        }
+        net::JackShopPayload js{};
+        std::memcpy(&js, msg.payload, sizeof(js));
+        coop::jack_echo_shop::OnReliable(js, msg.senderPeerSlot);
         break;
     }
     case net::ReliableKind::OvenProgressState: {

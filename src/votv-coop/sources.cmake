@@ -176,6 +176,7 @@ set(VOTVCOOP_SOURCES
     src/coop/player/link_ocarina_host.cpp
     src/coop/player/link_bag.cpp
     src/coop/player/link_sword.cpp
+    src/coop/player/jack_echo_shop.cpp
     src/coop/items/order_queue_sync.cpp
     src/coop/world/firefly_sync.cpp
     src/coop/world/spawn_authority.cpp
@@ -307,6 +308,9 @@ set(VOTVCOOP_SOURCES
     src/coop/world/ki_crater.cpp
     src/coop/world/vegeta_drop.cpp
     src/coop/world/majin_buu.cpp
+    src/coop/world/jack_actors.cpp
+    src/coop/world/moonshot.cpp
+    src/coop/world/hyperion_bots.cpp
     src/coop/world/link_time_rewind.cpp
     src/coop/world/vent_crawler_sync.cpp
     src/coop/props/prop_food_sync.cpp
@@ -652,6 +656,7 @@ set(VOTVCOOP_SOURCES
     src/ui/loading_screen.cpp
     src/ui/console.cpp
     src/ui/hud.cpp
+    src/ui/jack_echo_hud.cpp
     src/ui/net_stats_panel.cpp
     src/ui/chat_input.cpp
     src/ui/chat_view.cpp

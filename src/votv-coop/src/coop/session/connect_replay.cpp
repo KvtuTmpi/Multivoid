@@ -92,6 +92,7 @@
 #include "coop/world/solto_sync.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/majin_buu.h"
+#include "coop/player/jack_echo_shop.h"
 #include "coop/world/vent_crawler_sync.h"
 #include "coop/world/weather_sync.h"
 #include "ue_wrap/core/log.h"
@@ -234,6 +235,7 @@ void ConnectReplayForSlot(int slot) {
     coop::perfect_cell::QueueConnectBroadcastForSlot(slot);  // Perfect Cell's visit in progress
     coop::vegeta_drop::QueueConnectBroadcastForSlot(slot);  // Vegeta's food drop in progress
     coop::majin_buu::QueueConnectBroadcastForSlot(slot);    // Majin Buu's visit in progress
+    coop::jack_echo_shop::QueueConnectBroadcastForSlot(slot);  // Jack's Moonshot pods and Hyperion bots in progress
     coop::event_world_sync::QueueConnectBroadcastForSlot(slot);  // the lake lit, the ship tower shown, a ring, a vanish, a rain, a locker's head
 }
 

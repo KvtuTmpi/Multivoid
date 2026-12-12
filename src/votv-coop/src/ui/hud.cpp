@@ -15,6 +15,7 @@
 #include "coop/voice/voice_chat.h"
 #include "ui/chat_view.h"
 #include "ui/fonts.h"
+#include "ui/jack_echo_hud.h"
 #include "ui/link_format.h"
 #include "ui/overlay_backend.h"
 #include "ui/scale.h"
@@ -299,7 +300,8 @@ bool IsActive() {
            coop::voice_chat::Enabled() ||  // the local mic indicator works before a join too
            coop::radio_walkie::GetHud().show ||
            coop::miku_quirks::GetHud().show ||
-           coop::link_ocarina::GetHud().slotShown;
+           coop::link_ocarina::GetHud().slotShown ||
+           ui::jack_echo_hud::Active();
 }
 
 // The local voice indicator: a compact bottom-left icon (talking, whispering, muted,
@@ -551,6 +553,7 @@ void Render() {
     DrawMikuBar();
     DrawLinkOcarina();
     DrawLinkSword();
+    ui::jack_echo_hud::Draw();  // Jack's ECHO shop (ui/jack_echo_hud)
 }
 
 }  // namespace ui::hud

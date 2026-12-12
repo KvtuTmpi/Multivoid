@@ -50,7 +50,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-11 local build: 2913 -> 2914 (StoryEvent: kStoryEventPk, Piccolo + Krillin's substitute delivery for Vegeta's
 // second visit -- its scenes kPkScene*, kPkSpeakerKrillin, the two clips packed in `clip`).
 // Kam 12-11 local build: 2914 -> 2915 (VegetaEvent: kVegOpCrater, the crater + smoke his rage blast leaves).
-inline constexpr uint16_t kProtocolVersion = 2915;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater
+// Kam 12-11 local build: 2915 -> 2916 (JackShop, kind byte 203 -- never assigned before: Handsome Jack's ECHO shop,
+// its Moonshot deliveries and the Hyperion bots they bring).
+inline constexpr uint16_t kProtocolVersion = 2916;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1521,6 +1523,14 @@ enum class ReliableKind : uint8_t {
     // kStoryEventPk: Piccolo + Krillin's substitute delivery (coop/world/vegeta_drop), the same shape with two copies.
     // StoryEventPayload.
     StoryEvent = 255,
+
+    // Handsome Jack's ECHO shop (coop/player/jack_echo_shop, Kam 12-11), one kind for every op (`op`): a client's Buy
+    // (its Jack picked an item) to the host alone; the host's Result to the buyer; and to all, a Moonshot drop (the pod
+    // falls at a place, every peer runs its own copy of the fall from `eventMs`), the bots' poses about ten times a
+    // second with their clip and sound cue, a CL4P-TP line and a bot's end. A joiner is sent the drops and bots in
+    // progress at its connect replay. Client-allowed (as a request: the host drops any other op from a client); not
+    // relayed. JackShopPayload.
+    JackShop = 203,
 };
 
 #pragma pack(push, 1)
@@ -4660,6 +4670,52 @@ struct VegetaEventPayload {
     float    yaw;        // 4
 };
 static_assert(sizeof(VegetaEventPayload) == 28, "VegetaEventPayload must be 28 bytes");
+
+// One message of Jack's ECHO shop (JackShop), by `op`. Buy (client to host): `item` wanted by the sender, its feet at
+// x, y, z facing `yaw`, `seq` its own counter. Result (host to the buyer): `result` kJackResult* (0 bought), `price`
+// spent, `amount` the cooldown seconds left on a refusal, `seq` echoed. Drop (host to all): pod `id` carrying `item`
+// for `slot` lands at x, y, z facing `yaw`, `eventMs` into its fall. Pose (host to all): bot `id` (`item`, owner
+// `slot`) at x, y, z facing `yaw`, showing clip `clip`; `cue`/`cueArg` its newest sound, played once per new
+// `cueSeq`; `amount` its seconds left (0: no limit). Line (host to all): bot `id` says chatter.tsv row `cueArg` of
+// CL4P-TP scene `cue`. End (host to all): bot or pod `id` is gone (`result` 1: destroyed, 0: timed out or left).
+inline constexpr uint8_t kJackOpBuy    = 1;
+inline constexpr uint8_t kJackOpResult = 2;
+inline constexpr uint8_t kJackOpDrop   = 3;
+inline constexpr uint8_t kJackOpPose   = 4;
+inline constexpr uint8_t kJackOpLine   = 5;
+inline constexpr uint8_t kJackOpEnd    = 6;
+// The stock, in the menu's order.
+inline constexpr uint8_t kJackItemClaptrap = 1;   // CL4P-TP: follows its buyer, opens doors, talks
+inline constexpr uint8_t kJackItemLoader   = 2;   // a Hyperion Loader, no guns: patrols the base
+inline constexpr uint8_t kJackItemCount    = 3;   // one past the last id
+// Result's `result`.
+inline constexpr uint8_t kJackResultOk       = 0;
+inline constexpr uint8_t kJackResultNotJack  = 1;   // the sender's skin is not Handsome Jack on the host
+inline constexpr uint8_t kJackResultCooldown = 2;   // the item is cooling down (`amount` seconds left)
+inline constexpr uint8_t kJackResultPoints   = 3;   // not enough points
+inline constexpr uint8_t kJackResultNoSky    = 4;   // no open sky near the buyer for the pod
+inline constexpr uint8_t kJackResultDeployed = 5;   // one of these is already out
+inline constexpr uint8_t kJackResultNoPrice  = 6;   // the host could not price or charge it
+inline constexpr uint8_t kJackResultTooFar   = 7;   // the claimed place is not where the host sees the body
+struct JackShopPayload {
+    uint8_t  op;        // 1 -- kJackOp*
+    uint8_t  item;      // 1 -- kJackItem*
+    uint8_t  slot;      // 1 -- the buyer / owner's slot (the host fills it)
+    uint8_t  result;    // 1 -- kJackResult* on a Result; End: 1 destroyed
+    uint8_t  clip;      // 1 -- Pose: the clip shown
+    uint8_t  cue;       // 1 -- Pose: the sound cue; Line: the scene
+    uint8_t  cueArg;    // 1 -- the cue's take; Line: the row's order
+    uint8_t  flags;     // 1 -- reserved, 0
+    uint32_t id;        // 4 -- the pod / bot
+    uint32_t seq;       // 4 -- the requester's counter, echoed
+    int32_t  price;     // 4 -- Result: points spent
+    uint32_t eventMs;   // 4 -- Drop: the host's time since the pod's fall began
+    float    x, y, z;   // 12
+    float    yaw;       // 4
+    float    amount;    // 4 -- Result: cooldown seconds left; Pose: seconds left
+    uint32_t cueSeq;    // 4 -- Pose: the cue's counter
+};
+static_assert(sizeof(JackShopPayload) == 48, "JackShopPayload must be 48 bytes");
 
 // One cue of a story event (StoryEvent). `event` names it (kStoryEvent*; a peer drops an id it does not know). The
 // rest is the visitor shape of CellEvent / VegetaEvent: `eventMs` the host's time since the visit began; the pose

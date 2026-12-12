@@ -28,6 +28,7 @@
 #include "coop/player/goku_quirks.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_echo_shop.h"
 #include "coop/player/link_ocarina.h"
 #include "coop/player/link_sword.h"
 #include "coop/player/miku_quirks.h"
@@ -68,6 +69,7 @@ void Tick() {
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:miku_quirks"}; coop::miku_quirks::Tick(); }  // Miku skin: music box, wake alarm, PoPiPo run
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:link_ocarina"}; coop::link_ocarina::Tick(); }  // Link skin: the locked ocarina slot, the staff and songs, the bag; HOST the Song of Time history
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:link_sword"}; coop::link_sword::Tick(); }  // Link skin: the Master Sword (a crowbar with the sword's look and sounds)
+    { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:jack_echo_shop"}; coop::jack_echo_shop::Tick(); }  // Jack skin: the ECHO shop on Q; HOST the buys; every peer the Moonshot pods and the Hyperion bots
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:order"}; coop::order_sync::Tick(); }  // drone economy: host commits assembled client orders; the queue mirror's retry
     // The barrier for coingun_sync: the client's own coins are captured inside the gun's verb
     // bracket (reads only; an engine call mid-bytecode corrupts) and destroyed here, one pump tick

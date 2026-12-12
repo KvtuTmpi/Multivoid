@@ -174,6 +174,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::CellEvent:          // a client's kCellOpHit request alone; the host drops any other op
     case ReliableKind::VegetaEvent:        // a client's kVegOpHit request alone; the host drops any other op
     case ReliableKind::LinkOcarina:        // a client's kLinkOpSongRequest alone; the host drops any other op
+    case ReliableKind::JackShop:           // a client's kJackOpBuy alone; the host drops any other op
         return ClientAuthorship::Client;
     // The Host row matches MTA's protected element data, which a client may not write: opt-in there
     // (reference/mtasa-blue/Server/mods/deathmatch/logic/CGame.cpp:2743-2755), the only mode here.

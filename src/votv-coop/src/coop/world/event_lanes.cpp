@@ -31,6 +31,7 @@
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/majin_buu.h"
 #include "coop/player/link_ocarina.h"
+#include "coop/player/jack_echo_shop.h"
 #include "ue_wrap/core/walk_timer.h"  // per-sync [WALK-TIME] attribution (diagnostic)
 
 namespace coop::event_lanes {
@@ -51,6 +52,7 @@ void Install(coop::net::Session& session) {
     coop::vegeta_drop::Install(&session);  // Vegeta's weekly food drop for Goku
     coop::majin_buu::Install(&session);    // Majin Buu's visit: he eats the base's food
     coop::link_ocarina::Install(&session);  // Link's ocarina: a song asked of the host, its answer and heal
+    coop::jack_echo_shop::Install(&session);  // Jack's ECHO shop: a buy asked of the host, its Moonshot and bots
     coop::event_world_sync::Install(&session);  // the lake, the ship tower, the radio-tower vanish, the red phone, the locker roll, the meat rain
 }
 
@@ -103,6 +105,7 @@ void OnDisconnect() {
     coop::vegeta_drop::OnDisconnect();  // Vegeta's copy and the visit
     coop::majin_buu::OnDisconnect();    // Buu's copy and the visit
     coop::link_ocarina::OnDisconnect();  // the ocarina put away, the song cooldowns and the Song of Time history
+    coop::jack_echo_shop::OnDisconnect();  // the ECHO closed, the pods and the Hyperion bots gone
     coop::event_world_sync::OnDisconnect();  // the held cues, the announced lockers and the two seams
     coop::starter_suitcase::OnDisconnect();  // the suitcases still owed
     coop::atv_fleet::OnDisconnect();  // the session's ATV check starts over
