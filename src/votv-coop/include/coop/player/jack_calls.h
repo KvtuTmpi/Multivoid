@@ -3,7 +3,7 @@
 //
 //   RINGING   The ECHO ring tone (BL2's beacon call, every 2 s, mod effects group) on Tim's body for up to 30 s: his own
 //             ears unplaced, the others 3D at his body within 15 m (JackShop CallRingFx). From 4 s in, a JT_RING line of
-//             Jack's every ~8 s: Tim's ears alone (2D, the hero lines group). A ring starts only while Tim is ALONE: no
+//             Jack's every ~8 s (any of the 12, never the same twice running): Tim's ears alone (2D, the hero lines group). A ring starts only while Tim is ALONE: no
 //             other player within the voice range (the voice.distance_cm row, 48 m by default); someone walking up
 //             mid-ring does not stop it.
 //   SOUNDS    echo_fx (tools\make_call_fx.py), all mod effects group, Tim's ears: pickup (ECHO pickup + static burst),
@@ -11,7 +11,7 @@
 //             after Tim's, hang-up (static cut + close blip), and a disconnect tone when the ring times out.
 //   ANSWER    The ECHO menu (Q, jack_echo_shop) has "The Boss": greyed out unless a call rings AND no other player is in
 //             voice range (Kam: "Tim can only answer when out of Voice range from other players 48m"). Answered: the
-//             pickup, the scene (JT_FIRST the first time in a save, else the next of JT_CALL_1..4, cycling per save),
+//             pickup, the scene (JT_FIRST the first time in a save, else the next of JT_CALL_1..10, cycling per save),
 //             the hang-up. Jack's rows: Tim's ears alone. Tim's rows (TIM): from Tim's body, 3D, so anyone near hears
 //             his side (hero_voice ChatPlay; his own machine unplaced). After a hunter Loader, the call leads with a
 //             JT_LOADER_DEAD / JT_LOADER_WIN row.
@@ -19,10 +19,14 @@
 //             peer sees it) comes for him. It dies first: DEAD. It blows up on him: WIN, and JT_LOADER_WIN about 3 s later.
 //   SCHEDULE  One call per in-game day while Tim is alone, at a random game time; the first ever in a save 2-5 minutes
 //             after a Jack first loads in. Never during a story event (hero_voice StoryActive) or sleep.
+//   RANT      Tim's peer alone (no wire, no answer): while Tim is alone and no call rings or runs, about one JT_RANT every
+//             15-25 in-game minutes -- the pickup, Jack's rant over the line bed (2D, Tim's ears), the hang-up. Never
+//             during a story event or sleep; a ring meanwhile gets "busy" and is tried again.
 //   TEST      VOTVCOOP_JACKCALL_TEST=1 on the HOST, read only by builds with VOTVCOOP_DEV_SSJ_BUTTON (test builds):
-//             15 s after a Jack skin is picked, every call in order (FIRST, CALL_1..4, again), 20 s after each one ends;
+//             15 s after a Jack skin is picked, every call in order (FIRST, CALL_1..10, again), 20 s after each one ends;
 //             a missed one sends the Loader and the next waits for it to end (then it leads with DEAD / WIN, and the
-//             missed call rings again). No alone rule at the ring; the answer keeps the voice-range rule.
+//             missed call rings again). No alone rule at the ring; the answer keeps the voice-range rule. A rant
+//             every ~60 s between the calls (Tim's peer knows from the test ring's flag), no alone rule either.
 //
 // The HOST owns the schedule and the progress (story_once, per save) for every Jack player (per slot) and the Loader;
 // Tim's own peer rings, answers and plays (JackShop Call* ops, protocol 2924; CallRingFx 2925). Game thread.

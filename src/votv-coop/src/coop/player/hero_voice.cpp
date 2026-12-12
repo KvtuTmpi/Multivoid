@@ -50,7 +50,8 @@ namespace CFG = coop::config;
 // 19 is a hero's intro; 20 Miku's random hum (hero_passives); 21..26 Link's ocarina (link_ocarina).
 // They are appended, so the older kinds keep their wire values.
 // kHumStop, kSleepStop, kSongStop, kGlowOn and kGlowOff have no clip: they only end or switch something on the
-// body, so they are never looked for beside the paks.
+// body, so they are never looked for beside the paks -- except glowon, which a world sound may have (WorldPlay: the
+// Loader's command beeps, bl2_loader.glowon<N>.wav); a body still never plays it.
 enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
                   kRage = 5, kBurst = 6, kSsjLoop = 7, kPowerDown = 8, kPunch = 9, kRumble = 10, kHumStop = 11,
                   kWake = 12, kSleepLoop = 13, kSong = 14, kSleepStop = 15, kSongStop = 16, kGlowOn = 17,
@@ -518,7 +519,7 @@ void BuildIndex() {
             if (!ascii || !coop::skins::IsValidSkinName(skin)) continue;
             const std::wstring rest = stem.substr(dot + 1);
             for (int k = 0; k < kKinds; ++k) {
-                if (WireOnly(k)) continue;  // a wire-only kind: a file of that name is not a clip
+                if (WireOnly(k) && k != kGlowOn) continue;  // not a clip (glowon: the Loader's beeps, WorldPlay)
                 const std::wstring name = kKindName[k];
                 if (rest.compare(0, name.size(), name) != 0) continue;
                 const std::wstring digits = rest.substr(name.size());
@@ -1913,7 +1914,7 @@ Kind KindOfEvent(Event e) {
 // The loaded takes of `name`'s `kind`, or null.
 std::vector<std::unique_ptr<std::vector<int16_t>>>* WorldList(const char* name, Kind kind, SkinClips** scOut = nullptr) {
     const std::string key = name ? Key(name) : std::string();
-    if (key.empty() || WireOnly(kind)) return nullptr;
+    if (key.empty() || (WireOnly(kind) && kind != kGlowOn)) return nullptr;
     const auto it = g_clips.find(key);
     if (it == g_clips.end()) return nullptr;
     if (scOut) *scOut = &it->second;

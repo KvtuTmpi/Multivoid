@@ -4,7 +4,8 @@
 // FindEventLine, Jack's own row on the speaker's machine through ChatPlaySelf and on the others' at his body through
 // ChatPlay, the Loader itself -- now also the hunter), jack_echo_shop (the ECHO menu the answer lives in, its hero_voice
 // world-channel UI sounds), story_once (per-save progress), teto_visit / yamcha_visit (the test env read once on the
-// host), story_reactions (no line during a story event).
+// host), story_reactions (no line during a story event). JT_RANT reuses the call's own steps (pickup, line bed, Jack's
+// row, hang-up) and PickRow's no-repeat pick.
 
 #include "coop/player/jack_calls.h"
 
@@ -59,12 +60,22 @@ namespace HV = coop::hero_voice;
 using ue_wrap::FVector;
 constexpr int kMaxPeers = coop::players::kMaxPeers;
 
-// ---- the scenes (Fish "Jack calls Tim" -> hero_chatter\export_jack_tim_1 -> chatter.tsv) ----
-const char* const kScenes[] = {"JT_FIRST", "JT_RING",   "JT_CALL_1",      "JT_CALL_2",    "JT_CALL_3",
-                               "JT_CALL_4", "JT_MISSED", "JT_LOADER_DEAD", "JT_LOADER_WIN"};
-enum : uint8_t { kJtFirst = 0, kJtRing, kJtCall1, kJtCall2, kJtCall3, kJtCall4, kJtMissed, kJtDead, kJtWin, kJtCount };
-// A Ring's `cue`: 0 JT_FIRST, 1-4 JT_CALL_N.
-uint8_t SceneOfCue(uint8_t cue) { return cue == 0 ? kJtFirst : static_cast<uint8_t>(kJtCall1 + std::min<int>(cue, 4) - 1); }
+// ---- the scenes (Fish "Jack calls Tim" -> hero_chatter\export_jack_tim_1 + _2 -> chatter.tsv) ----
+// Appended only: a scene's index goes on the wire (CallLine's cue), so the older ones keep theirs.
+const char* const kScenes[] = {"JT_FIRST",   "JT_RING",    "JT_CALL_1",      "JT_CALL_2",     "JT_CALL_3",
+                               "JT_CALL_4",  "JT_MISSED",  "JT_LOADER_DEAD", "JT_LOADER_WIN", "JT_CALL_5",
+                               "JT_CALL_6",  "JT_CALL_7",  "JT_CALL_8",      "JT_CALL_9",     "JT_CALL_10",
+                               "JT_RANT"};
+enum : uint8_t { kJtFirst = 0, kJtRing, kJtCall1, kJtCall2, kJtCall3, kJtCall4, kJtMissed, kJtDead, kJtWin,
+                 kJtCall5, kJtCall6, kJtCall7, kJtCall8, kJtCall9, kJtCall10, kJtRant, kJtCount };
+static_assert(sizeof(kScenes) / sizeof(kScenes[0]) == kJtCount, "a scene name per index");
+constexpr int kCalls = 10;   // JT_CALL_1..10, cycled per save after JT_FIRST
+// A Ring's `cue`: 0 JT_FIRST, 1-10 JT_CALL_N.
+uint8_t SceneOfCue(uint8_t cue) {
+    if (cue == 0) return kJtFirst;
+    const int n = std::min<int>(cue, kCalls);
+    return static_cast<uint8_t>(n <= 4 ? kJtCall1 + n - 1 : kJtCall5 + n - 5);
+}
 
 // ---- the ECHO's sounds (echo_fx, BL2's own; tools\make_call_fx.py), all in the mod effects group ----
 // One-shots on Tim's peer, 2D, world channel 15: jt_echo.step<N>.wav, take N-1. 1-2 the ECHO open / close blips (kept,
@@ -106,6 +117,9 @@ constexpr int64_t kRingTimeoutMs = 60000;    // no answer nor miss from Tim's pe
 constexpr int64_t kCallTimeoutMs = 300000;   // an answered call never said Done: dropped
 constexpr int64_t kLoaderGraceMs = 10000;    // the Loader phase with no Loader out and no result: over (DEAD)
 constexpr int64_t kTestFirstMs = 15000, kTestGapMs = 20000;
+// Tim's peer: JT_RANT, Jack's one-off rant (no answer), while Tim is alone and no call rings or runs
+constexpr int32_t kRantMinGameMin = 15, kRantMaxGameMin = 25;   // one every 15-25 in-game minutes
+constexpr int64_t kTestRantMs = 60000;                          // test: one every ~60 s, between the calls
 
 int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
@@ -166,7 +180,8 @@ bool TestMode() {
         size_t n = 0;
         s = (_dupenv_s(&v, &n, "VOTVCOOP_JACKCALL_TEST") == 0 && v && v[0] == '1') ? 1 : 0;
         std::free(v);
-        if (s) UE_LOGI("jack_calls: VOTVCOOP_JACKCALL_TEST=1 -- every call in order, 15 s after a Jack pick, 20 s apart");
+        if (s) UE_LOGI("jack_calls: VOTVCOOP_JACKCALL_TEST=1 -- every call in order, 15 s after a Jack pick, 20 s apart; "
+                       "a rant every ~60 s");
     }
     return s == 1;
 #else
@@ -289,6 +304,11 @@ int64_t g_ringStart = 0, g_nextPulse = 0;
 int g_lastRing = 0, g_lastLead = 0;
 int64_t g_winAt = 0;            // JT_LOADER_WIN due (0: none)
 bool g_wasJack = false;
+bool g_rant = false;            // a JT_RANT plays (its steps are queued)
+int g_lastRant = 0;
+int64_t g_rantDueMin = -1;      // the next rant, absolute game minutes (-1: not rolled)
+int64_t g_rantDueMs = 0;        // test: the next rant, NowMs (0: not set)
+bool g_testSeen = false;        // a test ring reached this peer (the env is read on the host)
 
 std::mutex g_bossMu;
 Boss g_boss;
@@ -384,10 +404,11 @@ void Reply(uint8_t result) {
 
 void StopLocal(const char* why) {
     if (g_phase == kIdle && g_steps.empty()) return;
-    UE_LOGI("jack_calls: the ECHO call stops (%s)", why);
+    UE_LOGI("jack_calls: the ECHO %s stops (%s)", g_rant ? "rant" : "call", why);
     g_steps.clear();
     g_stepAt = 0;
     g_phase = kIdle;
+    g_rant = false;
     HV::ChatStopAt();   // Jack's running row (the placed line's voice)
     StopRing();
     StopLine();
@@ -397,12 +418,14 @@ void OnRing(const N::JackShopPayload& p) {
     g_callId = p.seq;
     g_callCue = p.cue;
     g_lead = p.cueArg;
+    if (p.flags) g_testSeen = true;
     const char* busy = nullptr;
     if (!jack_echo_shop::IsJackSkin(coop::local_body::LocalSkinName())) busy = "not Jack";
     else if (!coop::players::Registry::Get().Local()) busy = "no body";
     else if (HV::StoryActive()) busy = "a story event";
     else if (ue_wrap::sleep::IsSleeping()) busy = "asleep";
     else if (g_phase != kIdle) busy = "already on the ECHO";
+    else if (g_rant) busy = "Jack's rant";
     if (busy) {
         UE_LOGI("jack_calls: call %u can't ring (%s)", p.seq, busy);
         Reply(N::kJackCallReplyBusy);
@@ -419,6 +442,60 @@ void OnRing(const N::JackShopPayload& p) {
                           coop::chat_feed::Keep::Transient);
 }
 
+// The game time in minutes since day 0 (-1: unreadable).
+int64_t GameMinutes() {
+    int32_t h = 0, m = 0, day = 0;
+    if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, day)) return -1;
+    return static_cast<int64_t>(day) * 24 * 60 + h * 60 + m;
+}
+
+// JT_RANT: Jack leaves Tim a one-off rant now and then -- the pickup, the line bed under his row, the hang-up; 2D,
+// Tim's ears alone, no answer. Only while Tim is alone (nobody within the voice range), no call rings or runs and no
+// story event or sleep; the clock restarts after a call, a story event, sleep or a skin change. Test (a test ring seen
+// here, or the env on the host): every ~60 s between the calls, no alone rule (as the test rings).
+void TickRant(int64_t now, bool jack, bool body) {
+    if (g_rant) {
+        if (StepsDone(now)) g_rant = false;
+        return;
+    }
+    const bool test = g_testSeen || TestMode();
+    const bool busy = g_phase != kIdle || !g_steps.empty() || g_winAt != 0;
+    if (!jack || !body || HV::StoryActive() || ue_wrap::sleep::IsSleeping() || (busy && !test)) {
+        g_rantDueMin = -1;   // rolled again from the moment it may play
+        return;
+    }
+    if (busy || now < g_stepAt) return;
+    if (test) {
+        if (!g_rantDueMs) g_rantDueMs = now + kTestRantMs;
+        if (now < g_rantDueMs) return;
+    } else {
+        const int64_t gm = GameMinutes();
+        if (gm < 0) return;
+        if (g_rantDueMin < 0 || g_rantDueMin - gm > kRantMaxGameMin) {   // unrolled, or the clock went back (a load)
+            g_rantDueMin = gm + Roll(kRantMinGameMin, kRantMaxGameMin);
+            return;
+        }
+        if (gm < g_rantDueMin) return;
+        if (NearestOtherCm(LocalSlot()) < VoiceRangeCm()) return;   // someone near: when he is alone again
+    }
+    const int row = PickRow(kJtRant, g_lastRant);
+    if (row <= 0) {   // no JT_RANT rows: nothing to say
+        g_rantDueMin = -1;
+        g_rantDueMs = now + kTestRantMs;
+        return;
+    }
+    g_lastRant = row;
+    g_rantDueMin = -1;
+    g_rantDueMs = now + kTestRantMs;
+    g_rant = true;
+    HV::WorldWarm(kBlipSfx);
+    QueueBlip(kFxPickup);
+    QueueLine(true);
+    QueueRow(kJtRant, row);
+    QueueBlip(kFxHangup);
+    UE_LOGI("jack_calls: Jack rants (%s %d)%s", kScenes[kJtRant], row, test ? " [test]" : "");
+}
+
 void TickTim(int64_t now) {
     const bool jack = jack_echo_shop::IsJackSkin(coop::local_body::LocalSkinName());
     if (jack != g_wasJack) {
@@ -426,12 +503,15 @@ void TickTim(int64_t now) {
         if (jack) HV::WorldWarm(kBlipSfx);
     }
     const bool body = coop::players::Registry::Get().Local() != nullptr;
+    if (g_rant && (!jack || !body || HV::StoryActive() || ue_wrap::sleep::IsSleeping()))
+        StopLocal(!jack ? "not Jack" : !body ? "no body" : HV::StoryActive() ? "a story event" : "asleep");
     if (g_phase != kIdle && (!jack || !body || HV::StoryActive() || ue_wrap::sleep::IsSleeping())) {
         const bool wasRinging = g_phase == kRinging;
         StopLocal(!jack ? "not Jack" : !body ? "no body" : HV::StoryActive() ? "a story event" : "asleep");
         Reply(wasRinging ? N::kJackCallReplyBusy : N::kJackCallReplyDone);
     }
     TickSteps(now);
+    TickRant(now, jack, body);
     // the loops start before their clip or the device is ready: tried again until they sound
     if (g_ringOn && g_phase == kRinging && !HV::KitPlaying(kCallLane, 0, true)) PlayRingAt(0, true);
     if (g_lineOn && !HV::KitPlaying(kCallLane, 0, true) && HV::KitLoad(kLineLoop) >= 0)
@@ -536,8 +616,8 @@ bool RingDue(HostTim& t, int64_t now, bool test) {
 
 void HostRing(uint8_t slot, HostTim& t, int64_t now, bool test) {
     t.callId = ++g_callSeq;
-    if (test) t.cue = static_cast<uint8_t>(t.testIdx % 5);
-    else t.cue = !coop::story_once::Done("jt_first") ? 0 : static_cast<uint8_t>(CallCount() % 4 + 1);
+    if (test) t.cue = static_cast<uint8_t>(t.testIdx % (kCalls + 1));
+    else t.cue = !coop::story_once::Done("jt_first") ? 0 : static_cast<uint8_t>(CallCount() % kCalls + 1);
     t.phase = kHRinging;
     t.phaseAt = now;
     N::JackShopPayload p{};
@@ -692,6 +772,9 @@ void OnDisconnect() {
     StopLocal("the session ended");
     for (int i = 0; i < kMaxPeers; ++i) RemoteRing(i, false);
     g_winAt = 0;
+    g_testSeen = false;
+    g_rantDueMin = -1;
+    g_rantDueMs = 0;
     for (HostTim& t : g_tim) t = HostTim{};
     g_callCount = -1;
     std::lock_guard<std::mutex> lk(g_bossMu);
