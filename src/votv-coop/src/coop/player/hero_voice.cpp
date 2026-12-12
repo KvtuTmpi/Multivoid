@@ -1853,6 +1853,14 @@ void KitStop(int lane, int slot, bool local) {
         if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
 }
 
+void KitRange(int lane, int slot, bool local, float rangeCm) {
+    if (lane < 0 || lane >= kKitLanes || (!local && (slot < 0 || slot >= coop::players::kMaxPeers))) return;
+    if (!std::isfinite(rangeCm) || rangeCm <= 1.0f) return;
+    const int owner = KitOwner(lane, local ? kLocalIdx : slot);
+    for (Voice& v : g_voices)
+        if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.range = rangeCm;
+}
+
 bool KitPlaying(int lane, int slot, bool local) {
     if (lane < 0 || lane >= kKitLanes || (!local && (slot < 0 || slot >= coop::players::kMaxPeers))) return false;
     const int owner = KitOwner(lane, local ? kLocalIdx : slot);

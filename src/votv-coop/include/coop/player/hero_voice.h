@@ -96,6 +96,7 @@ inline constexpr int kKitLanes = 8;   // (at most 16: the lane rides 4 bits of t
 int  KitLoad(const char* name);
 bool KitPlay(int lane, int slot, bool local, const char* name, float gain, bool line, bool loop, float rangeCm = 0.0f);
 void KitStop(int lane, int slot, bool local);
+void KitRange(int lane, int slot, bool local, float rangeCm);   // a running lane's silent distance (the full Kamehameha)
 bool KitPlaying(int lane, int slot, bool local);
 
 // Hero chatter's lines (coop/player/hero_chatter): a loose clip by its own path, kept by name for the session (freed

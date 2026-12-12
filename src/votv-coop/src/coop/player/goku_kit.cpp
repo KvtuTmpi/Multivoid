@@ -751,6 +751,14 @@ constexpr const char* const kKitSnds[] = {kVoShortCharge, kVoShortFire, kVoChant
                                           kSsjPowerUpSnd, kVoTransform, kAuraLoopSnd, kAuraOffSnd};
 constexpr float kVoiceRangeCm = 6000.f;      // the shouts carry 60 m
 constexpr float kKiRangeCm = 4500.f;
+// The full Kamehameha (Kam 12-12: "shake the whole map and he should be heard across the whole map when full charge").
+// kMapFarCm: past the map's far corner from anywhere on it. hero_voice's fall-off is 1 - distance / range, so at
+// kKameWorldRangeCm a player at kMapFarCm still hears it at ~60%, nobody on the map at 0. The chant's reach grows to it
+// from the short one's end (kShortMaxMs: no short release is changed) to the full one's (kChantBuildMs); the full
+// release's "HAAAAA!" and blast start at it.
+constexpr float kMapFarCm = 300000.f;          // 3 km
+constexpr float kKameWorldRangeCm = 750000.f;  // ~60% left at kMapFarCm
+int64_t g_chantAt[coop::players::kMaxPeers] = {};   // a remote Goku's charge start (his chant on our side), or 0
 constexpr float kFlyGain = 0.12f, kFlyFxGain = 0.15f;   // Kam: the flight "pretty silent"
 constexpr float kFlyRangeCm = 1500.f;
 size_t g_kitWarm = 0;                        // the next clip KitWarm loads (one a tick)
@@ -776,8 +784,20 @@ void KameChargeSounds(int slot) {
 }
 // The fire on a body: the full "HAAAAA!" or the short "HA!", and the blast.
 void KameFireSounds(int slot, uint8_t level) {
-    KitSay(kLaneVoice, slot, level >= kLevelMax ? kVoChantFire : kVoShortFire, 1.f, true, kVoiceRangeCm);
-    KitSay(kLaneKi, slot, kKiFireSnd, 1.f, false, kKiRangeCm);
+    const bool full = level >= kLevelMax;   // the full one is heard across the whole map
+    KitSay(kLaneVoice, slot, full ? kVoChantFire : kVoShortFire, 1.f, true, full ? kKameWorldRangeCm : kVoiceRangeCm);
+    KitSay(kLaneKi, slot, kKiFireSnd, 1.f, false, full ? kKameWorldRangeCm : kKiRangeCm);
+}
+// A remote Goku's chant on our side: its reach grows with his hold, the short one's untouched (see kKameWorldRangeCm).
+void TickChantReach(int64_t now) {
+    for (int i = 0; i < coop::players::kMaxPeers; ++i) {
+        if (g_chantAt[i] == 0) continue;
+        const int64_t held = now - g_chantAt[i];
+        if (held <= kShortMaxMs) continue;
+        const float t = (std::min)(1.f, static_cast<float>(held - kShortMaxMs) / static_cast<float>(kChantBuildMs - kShortMaxMs));
+        HV::KitRange(kLaneVoice, i, false, kVoiceRangeCm + (kKameWorldRangeCm - kVoiceRangeCm) * t);
+        if (t >= 1.f) g_chantAt[i] = 0;   // at the whole map's reach: nothing more to grow
+    }
 }
 void KameHushSounds(int slot) {
     KitHush(kLaneVoice, slot);
@@ -890,6 +910,16 @@ void HostPush(const ue_wrap::FVector& at, uint8_t level) {
     E::DestroyActor(a);
 }
 
+// The full Kamehameha's map-wide shake's outer radius. UE's PlayWorldCameraShake scales by (1 - p)^Falloff, p the
+// distance's place between inner and outer (ki_fx: inner 500 cm, Falloff 3): the outer is set so a player at
+// kMapFarCm still shakes at kKameWorldShakeFar, full near Goku and easing off gently on the way out.
+constexpr float kKameWorldShakeFar = 0.4f;
+constexpr float kKiShakeInnerCm = 500.f, kKiShakeFalloff = 3.f;   // ki_fx's kShakeInner / kShakeFalloff
+float KameWorldShakeCm() {
+    const float p = 1.f - std::pow(kKameWorldShakeFar, 1.f / kKiShakeFalloff);   // ~0.263
+    return kKiShakeInnerCm + (kMapFarCm - kKiShakeInnerCm) / p;                    // ~11.4 km
+}
+
 // `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet).
 void KameBlast(int slot, void* body, uint8_t level, bool air) {
     ue_wrap::FVector at{};
@@ -901,7 +931,8 @@ void KameBlast(int slot, void* body, uint8_t level, bool air) {
     const ue_wrap::FVector feet{at.X, at.Y, at.Z - half};
     const bool ground = !air;
     coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, reach, ground ? 0.5f + f : 0.f);
-    if (level >= kLevelMax) coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, reach, 0.f);   // the full one, twice
+    // The full one, twice: the second over the whole map (Kam 12-12), so every player shakes, Goku's side the most.
+    if (level >= kLevelMax) coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, KameWorldShakeCm(), 0.f);
     Ring& r = g_rings[slot < 0 ? coop::players::kMaxPeers : slot];
     FxKill(r.fx);
     r.at = NowMs();
@@ -1379,6 +1410,7 @@ void TickKitSounds() {
         KitSay(kLaneVoice, i == coop::players::kMaxPeers ? -1 : i, kVoTransform, 1.f, true, kVoiceRangeCm);
     }
     if (anyGoku) KitWarm();
+    TickChantReach(now);
     TickRings();
 }
 
@@ -1468,12 +1500,15 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
     case kFxBallOn:
         r.look.ballOn = true;
         KameChargeSounds(slot);
+        g_chantAt[slot] = NowMs();
         break;
     case kFxBallOff:   // a cancel, or the fire's first cue: the charge's chant and ki end (the fire's replace them)
         LookBallOff(r.look);
         KameHushSounds(slot);
+        g_chantAt[slot] = 0;
         break;
     case kFxShortSay:
+        g_chantAt[slot] = 0;
         KitSay(kLaneVoice, slot, kVoShortCharge, 1.f, true, kVoiceRangeCm);
         break;
     case kFxBeamOn:    // an older build's fire: the full beam with the short "HA!"
@@ -1527,6 +1562,7 @@ void OnSessionEnd() {
     }
     for (FlySnd& f : g_flySnd) f = FlySnd{};
     for (AuraSnd& a : g_auraSnd) a = AuraSnd{};
+    for (int64_t& c : g_chantAt) c = 0;
     for (int64_t& t : g_voTransformAt) t = 0;
     for (Ring& rg : g_rings) { FxKill(rg.fx); rg = Ring{}; }
     for (uint8_t& lv : g_rLevel) lv = 0;
