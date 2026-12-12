@@ -72,7 +72,11 @@ constexpr int kTagInsert = 0x4C4B5331, kTagDrop = 0x4C4B5332, kTagThrow = 0x4C4B
               kTagPryBegin = 0x4C4B5338, kTagPryEnd = 0x4C4B5339;   // 'LKS1'..'LKS9'
 
 constexpr UINT kSlotKey = 'B';   // OoT's sword button; VotV binds nothing to B
-constexpr const wchar_t* kSwordMeshPath = L"/Game/Mods/VOTVCoop/link_sword/SM_MasterSword.SM_MasterSword";
+// Round 5 (Kam's FP shot: a giant grey blade): the local hand shows SM_MasterSwordFP, the sword with its grip where a
+// hand holds the game's crowbar mesh (81 cm along +Z, pivot at its centre; the grip-at-origin sword reached 83 cm
+// past the crowbar's middle). Its slots now carry the MIs (rounds 1-4 cooked them as WorldGridMaterial).
+constexpr const wchar_t* kSwordMeshPath = L"/Game/Mods/VOTVCoop/link_sword/SM_MasterSwordFP.SM_MasterSwordFP";
+constexpr const wchar_t* kPeerSwordPath = L"/Game/Mods/VOTVCoop/link_sword/SM_MasterSword.SM_MasterSword";
 // Round 2 (Kam 12-11: "Untextured and floating", "Doesnt he have a sheathed and unsheathed"): the skin's baked back
 // sheath is gone from oot_link_adult_skin.pak; each Link body (the own one and every peer's puppet) carries attached
 // static meshes instead, in the bone frames the baked sheath had (the skin's own scale, link_sword\model\
@@ -83,7 +87,11 @@ constexpr const wchar_t* kSheathEmptyPath = L"/Game/Mods/VOTVCoop/link_sword/SM_
 // Round 3 (Kam's shot: the hand sword long, sideways, dark): the sheaths are authored in the body component's own frame
 // (where the baked one sat) and attached with no socket; a peer's drawn sword is SM_MasterSword placed each tick at
 // the puppet's right fist from live bone positions (no bone-axis guess), blade forward.
-constexpr const wchar_t* kHandSwordPath = kSwordMeshPath;
+constexpr const wchar_t* kHandSwordPath = kPeerSwordPath;
+// Round 5 (Kam's shot: the attached back sheath big and grey): the original skin pak with its own baked sheath is back
+// (play_pair / pack_friend copy heroes\link's pak); the attached full/empty sheaths are off, so the back always shows
+// the full sheath (the empty-sheath swap is dropped for now).
+constexpr bool kAttachedSheaths = false;
 constexpr int64_t kRigRetryMs = 2000;      // a body whose attachments did not make: tried again this often
 constexpr const wchar_t* kCrowbarClass = L"prop_crowbar_C";
 constexpr const wchar_t* kCrowbarPath = L"/Game/objects/prop_crowbar.prop_crowbar_C";
@@ -162,6 +170,23 @@ void* ShownMesh(void* comp) {
     return o < 0 ? nullptr : *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(comp) + o);
 }
 
+// One attached sword/sheath mesh's real world size, logged after it is placed: the component's world bounds
+// (FBoxSphereBounds: origin, extent, radius) and its world scale.
+void LogBounds(void* comp, const char* what) {
+    if (!comp || !R::IsLive(comp)) return;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(comp), L"Bounds");
+    void* scaleFn = R::FindDispatchFunctionCached(R::ClassOf(comp), L"K2_GetComponentScale");
+    ue_wrap::FVector sc{-1.f, -1.f, -1.f};
+    if (scaleFn) {
+        ue_wrap::ParamFrame f(scaleFn);
+        if (f.valid() && ue_wrap::Call(comp, f)) sc = f.Get<ue_wrap::FVector>(L"ReturnValue");
+    }
+    if (off < 0) { UE_LOGI("link_sword: bounds %s: no Bounds property, world scale (%.2f %.2f %.2f)", what, sc.X, sc.Y, sc.Z); return; }
+    const float* b = reinterpret_cast<const float*>(static_cast<const uint8_t*>(comp) + off);
+    UE_LOGI("link_sword: bounds %s: world centre (%.0f %.0f %.0f) size (%.1f %.1f %.1f) cm, radius %.1f, world scale (%.2f %.2f %.2f)",
+            what, b[0], b[1], b[2], 2.f * b[3], 2.f * b[4], 2.f * b[5], b[6], sc.X, sc.Y, sc.Z);
+}
+
 // The sword's look on a static-mesh component: its mesh, with every slot back to the mesh's own materials (a prop's
 // component can carry the crowbar's material as an override).
 void LookOn(void* comp) {
@@ -169,6 +194,7 @@ void LookOn(void* comp) {
     if (!comp || !mesh || ShownMesh(comp) == mesh) return;
     if (!E::SetStaticMesh(comp, mesh)) return;
     for (int i = 0; i < 4; ++i) E::SetComponentMaterial(comp, i, nullptr);
+    LogBounds(comp, "local held sword");
 }
 
 // The player's `weapon` component (better_holdItem_mainhand sets it to the held item's list_props mesh).
@@ -594,6 +620,7 @@ bool PlaceHandSword(Rig& r, bool logIt) {
                 "length 102 cm at scale 1, blade dir (%.2f %.2f %.2f), actor fwd (%.2f %.2f %.2f), hand->finger %.1f cm",
                 src, grip.X, grip.Y, grip.Z, tip.X, tip.Y, tip.Z, butt.X, butt.Y, butt.Z, blade.X, blade.Y, blade.Z,
                 fwd.X, fwd.Y, fwd.Z, std::sqrt(Dot(d, d)));
+        LogBounds(r.hand.comp, "peer hand sword");
     }
     return true;
 }
@@ -608,9 +635,14 @@ void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, int64_t
         r.body = body; r.bodyIdx = R::InternalIndexOf(body);
         r.failAt = 0;
     }
-    if (!PartLive(r.full) || !PartLive(r.empty) || (handSword && !PartLive(r.hand))) {
+    const bool needSheaths = kAttachedSheaths && (!PartLive(r.full) || !PartLive(r.empty));
+    if (needSheaths || (handSword && !PartLive(r.hand))) {
         if (r.failAt && now - r.failAt < kRigRetryMs) return;
-        bool ok = EnsurePart(r.full, r, 2, g_full) && EnsurePart(r.empty, r, 2, g_empty);
+        bool ok = true;
+        if (kAttachedSheaths) {
+            ok = EnsurePart(r.full, r, 2, g_full) && EnsurePart(r.empty, r, 2, g_empty);
+            if (ok) { LogBounds(r.full.comp, "back sheath full"); LogBounds(r.empty.comp, "back sheath empty"); }
+        }
         if (handSword) ok = EnsurePart(r.hand, r, 1, g_handSword) && ok;
         r.failAt = ok ? 0 : now;
     }
