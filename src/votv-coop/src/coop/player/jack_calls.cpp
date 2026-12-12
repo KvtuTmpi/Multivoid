@@ -302,7 +302,8 @@ uint8_t g_callCue = 0;
 uint8_t g_lead = 0;
 int64_t g_ringStart = 0, g_nextPulse = 0;
 int g_lastRing = 0, g_lastLead = 0;
-int64_t g_winAt = 0;            // JT_LOADER_WIN due (0: none)
+int64_t g_winAt = 0;            // the Loader's after-line due (0: none): JT_LOADER_WIN or JT_LOADER_DEAD
+uint8_t g_postScene = 0;        // which one (kJtWin / kJtDead)
 bool g_wasJack = false;
 bool g_rant = false;            // a JT_RANT plays (its steps are queued)
 int g_lastRant = 0;
@@ -546,8 +547,9 @@ void TickTim(int64_t now) {
         g_winAt = 0;
         QueueBlip(kFxPickup);   // Jack's line opens on its own: no ring
         QueueLine(true);
-        g_lastLead = PickRow(kJtWin, 0);
-        QueueRow(kJtWin, g_lastLead);
+        const uint8_t sc = g_postScene ? g_postScene : kJtWin;
+        g_lastLead = PickRow(sc, 0);
+        QueueRow(sc, g_lastLead);
         QueueBlip(kFxHangup);
     }
     Boss b;
@@ -754,7 +756,10 @@ void ApplyFromHost(const N::JackShopPayload& p) {
         OnRing(p);
     } else if (p.op == N::kJackOpCallLoader) {
         UE_LOGI("jack_calls: the Loader ended (%s)", p.result == N::kJackCallLeadWin ? "WIN: it got him" : "DEAD: he lived");
-        if (p.result == N::kJackCallLeadWin) g_winAt = NowMs() + kWinLineMs;
+        // Kam 12-12: Jack's Loader line is its own ECHO message right after the Loader ends (it got him, or he
+        // killed it), never the opening of the next answered call.
+        g_postScene = p.result == N::kJackCallLeadWin ? kJtWin : kJtDead;
+        g_winAt = NowMs() + kWinLineMs;
     }
 }
 
@@ -852,10 +857,6 @@ bool Answer() {
     g_phase = kInCall;
     QueueBlip(kFxPickup);
     QueueLine(true);
-    if (g_lead == N::kJackCallLeadDead || g_lead == N::kJackCallLeadWin) {
-        const uint8_t sc = g_lead == N::kJackCallLeadWin ? kJtWin : kJtDead;
-        QueueRow(sc, PickRow(sc, sc == kJtWin ? g_lastLead : 0));
-    }
     const uint8_t scene = SceneOfCue(g_callCue);
     QueueScene(scene);
     QueueBlip(kFxHangup);

@@ -97,6 +97,7 @@ int  KitLoad(const char* name);
 bool KitPlay(int lane, int slot, bool local, const char* name, float gain, bool line, bool loop, float rangeCm = 0.0f);
 void KitStop(int lane, int slot, bool local);
 void KitRange(int lane, int slot, bool local, float rangeCm);   // a running lane's silent distance (the full Kamehameha)
+void KitGain(int lane, int slot, bool local, float gain);       // a running lane's gain (the Kamehameha's rising hum)
 bool KitPlaying(int lane, int slot, bool local);
 
 // Hero chatter's lines (coop/player/hero_chatter): a loose clip by its own path, kept by name for the session (freed

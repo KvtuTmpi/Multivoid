@@ -1862,6 +1862,15 @@ void KitRange(int lane, int slot, bool local, float rangeCm) {
         if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.range = rangeCm;
 }
 
+void KitGain(int lane, int slot, bool local, float gain) {
+    if (lane < 0 || lane >= kKitLanes || (!local && (slot < 0 || slot >= coop::players::kMaxPeers))) return;
+    if (!std::isfinite(gain) || gain <= 0.0f) return;
+    const float g = (local ? 0.8f : 1.0f) * std::min(gain, 1.0f);   // KitPlay's own scale
+    const int owner = KitOwner(lane, local ? kLocalIdx : slot);
+    for (Voice& v : g_voices)
+        if (v.owner == owner && v.active.load(std::memory_order_acquire)) v.gain = g;
+}
+
 bool KitPlaying(int lane, int slot, bool local) {
     if (lane < 0 || lane >= kKitLanes || (!local && (slot < 0 || slot >= coop::players::kMaxPeers))) return false;
     const int owner = KitOwner(lane, local ? kLocalIdx : slot);

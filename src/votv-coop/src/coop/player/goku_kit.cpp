@@ -46,7 +46,10 @@
 #include "ue_wrap/engine/engine_audio.h"
 #include "ue_wrap/engine/engine_bones.h"
 #include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/engine/engine_widget.h"
+#include "ue_wrap/engine/scs_rig.h"
 #include "ue_wrap/world/explosion.h"
 #include "ue_wrap/world/world_singleton.h"
 
@@ -57,6 +60,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <string>
 
@@ -132,7 +136,6 @@ constexpr float kBeamDamage = 1500.f;        // the game's addDamage on what it 
 constexpr float kBeamImpulse = 60000.f;
 constexpr float kScareDamage = 10.f;         // Kam: "10 HP to the Krampus, Insomniac or figura"
 constexpr float kScareRadiusCm = 200.f;
-constexpr float kBallScale = 0.35f;
 constexpr float kBeamWidth = 0.7f;           // x 100 cm
 constexpr float kAuraVolume = 0.6f;
 float g_beamWidthNow = 1.f;                  // DrawBeam's width factor, set by its caller to that Kamehameha's power
@@ -336,6 +339,7 @@ void FxKill(FxActor& f) {
 }
 bool FxMake(FxActor& f, uint8_t m, const ue_wrap::FVector& at) {
     if (FxLive(f)) return true;
+    f.mid = nullptr;   // a dead actor's MID went with it
     void* mesh = MeshAsset(m);
     void* cls = R::FindClass(L"StaticMeshActor");
     if (!mesh || !cls) return false;
@@ -380,26 +384,130 @@ ue_wrap::FVector DirOf(const ue_wrap::FRotator& r) {
 
 // One body's kit look (the local player's, or a puppet's): its ball, its beam, its aura.
 struct Look {
-    FxActor ball, ballCore, beam, beamCore, head;
+    FxActor ball, ballCore, ballShell, beam, beamCore, head;
     FxActor auraTubes[2];
     void* auraSound = nullptr;
     int32_t auraSoundIdx = -1;   // its object index: a pointer alone may name a recycled object once it auto-destroyed
+    void* ballLight = nullptr;   // the ball's point light: a component on ballCore's actor, gone with it
+    int32_t ballLightIdx = -1;
+    void* ballLightOn = nullptr; // the core actor the light was added to (one add per core spawn)
     bool ballOn = false, beamOn = false, auraOn = false;
     uint8_t clip = kClipNone;
 };
 
-// The ball at `body`'s right hand, toward `dir`.
-void DrawBall(Look& l, void* body, const ue_wrap::FVector& dir) {
+// ---- the charging ball (Kam 12-12: "a glowing blue ball with glow effects when held") ----
+// Before (u7_rips prev\ball\ball_before.png): kameha_01 + kameha_10 at a fixed 0.35 with the MIs' own strengths (x4 / x3):
+// a flat pale-cyan disc. Now (ball_after_half / _full): it grows with the hold from kBallMinCm to kBallFullCm across at
+// the full charge (kChantBuildMs), breathing; the ball's MID is a deeper cyan-blue at a lower strength (M_GokuKit_FX_Add
+// is additive: the edge reads by its noise, no opaque blob), the water core inside it pulses, and kameha_12 (the beam's
+// head) at kBallShellK of it is a faint spinning glow shell. A blue point light on the core lights the ground, rising with
+// the charge. The local Goku in first person sees his own ball in front of his view (his body's hands are not on his
+// screen); the others see it at his puppet's right hand.
+constexpr float kBallMinCm = 10.f, kBallFullCm = 45.f;
+constexpr float kBallCoreK = 0.3f, kBallShellK = 1.35f;
+constexpr float kBallColor[4] = {0.04f, 0.42f, 1.f, 1.f};      // MI_GokuKit_KameBall's "color" (its own 0.1, 0.35, 1)
+constexpr uint32_t kBallLightColor = 0xFF46B4FFu;              // ARGB: cyan-blue
+constexpr float kBallLightMin = 1500.f, kBallLightFull = 24000.f, kBallLightRadiusCm = 1200.f;
+constexpr float kFpBallAheadCm = 55.f, kFpBallDownCm = 22.f;   // first person: ahead (+0.6 x its size) and under the view
+constexpr float kFpBallGain = 0.75f, kFpLightK = 0.4f;         // ... a little dimmer so close to the eye
+constexpr float kFpEyeCm = 100.f;                              // the camera this near his head: first person
+
+void* g_setVecFn = nullptr;
+// The FX actor's slot 0 MID (made once; the first time it is tinted to `rgba` when given).
+void* FxMid(FxActor& f, const float* rgba) {
+    if (f.mid || !FxLive(f)) return f.mid;
+    void* comp = E::GetStaticMeshComponent(f.a);
+    f.mid = comp ? E::CreateDynamicMaterialInstance(comp, 0) : nullptr;
+    if (f.mid && rgba) {
+        if (!g_setVecFn)
+            if (void* c = R::FindClass(L"MaterialInstanceDynamic")) g_setVecFn = R::FindFunction(c, L"SetVectorParameterValue");
+        if (g_setVecFn) {
+            ue_wrap::ParamFrame fr(g_setVecFn);
+            const R::FName n = ue_wrap::fname_utils::StringToFName(L"color");
+            if (fr.valid() && fr.SetRaw(L"ParameterName", &n, sizeof(n)) && fr.SetRaw(L"Value", rgba, 16))
+                ue_wrap::Call(f.mid, fr);
+        }
+    }
+    return f.mid;
+}
+void FxStrength(FxActor& f, float strength, const float* rgba = nullptr) {
+    if (void* mid = FxMid(f, rgba)) E::SetScalarParameterValue(mid, L"strength", strength);
+}
+
+// The charge's share (0..1) of the full one, from its start.
+float ChargeFrac(int64_t chargeAt) {
+    if (chargeAt == 0) return 0.f;
+    const float t = static_cast<float>(NowMs() - chargeAt) / static_cast<float>(kChantBuildMs);
+    return t < 0.f ? 0.f : t > 1.f ? 1.f : t;
+}
+float BallCm(float cf) { return kBallMinCm + (kBallFullCm - kBallMinCm) * cf; }
+
+// The ball centred at `c`, toward `dir`, at the charge's share `cf`; `gain` its brightness, `lightK` its light's.
+void DrawBallAt(Look& l, const ue_wrap::FVector& c, const ue_wrap::FVector& dir, float cf, float gain, float lightK) {
+    const float t = static_cast<float>(NowMs() % 3600000) * 0.001f;
+    const float pulse = 1.f + 0.05f * std::sin(t * 9.f) + 0.03f * std::sin(t * 23.f);
+    const float core = 0.75f + 0.25f * std::sin(t * 14.f);
+    const float d = BallCm(cf) * pulse;
+    const ue_wrap::FRotator r = RotOf(dir);
+    const float sb = d / 100.f;                   // kameha_01: X 0..100, YZ +-50
+    const float sk = kBallCoreK * d / 49.f;       // kameha_10: X 4..53
+    const float ss = kBallShellK * d / 134.f;     // kameha_12: X -7..114, YZ +-67
+    if (FxMake(l.ball, kMBall, c)) {
+        FxPlace(l.ball, Add(c, Mul(dir, -50.f * sb)), r, ue_wrap::FVector{sb, sb, sb});
+        FxStrength(l.ball, (0.7f + 0.6f * cf) * gain, kBallColor);
+    }
+    if (FxMake(l.ballCore, kMBallCore, c)) {
+        FxPlace(l.ballCore, Add(c, Mul(dir, -28.5f * sk)), r, ue_wrap::FVector{sk, sk, sk});
+        FxStrength(l.ballCore, (1.2f + 1.0f * cf) * core * gain);
+    }
+    if (FxMake(l.ballShell, kMHead, c)) {
+        const ue_wrap::FRotator spin{r.Pitch, r.Yaw, std::fmod(t * 90.f, 360.f)};
+        FxPlace(l.ballShell, Add(c, Mul(dir, -53.5f * ss)), spin, ue_wrap::FVector{ss, ss, ss});
+        FxStrength(l.ballShell, (0.22f + 0.28f * cf) * (0.85f + 0.15f * std::sin(t * 6.f)) * gain, kBallColor);
+    }
+    // the light: once per core actor (scs_rig adds a component each call), then its intensity each tick
+    if (FxLive(l.ballCore)) {
+        if (l.ballLightOn != l.ballCore.a) {
+            l.ballLightOn = l.ballCore.a;
+            void* comp = E::GetStaticMeshComponent(l.ballCore.a);
+            l.ballLight = comp ? ue_wrap::scs_rig::AddGlowLightAt(l.ballCore.a, comp, kBallLightColor, kBallLightMin * lightK,
+                                                                  kBallLightRadiusCm, 28.5f, 0.f, 0.f)
+                               : nullptr;
+            l.ballLightIdx = l.ballLight ? R::InternalIndexOf(l.ballLight) : -1;
+            if (!l.ballLight) UE_LOGW("goku_kit: the Kamehameha ball's light could not be added");
+        }
+        if (l.ballLight && R::IsLiveByIndex(l.ballLight, l.ballLightIdx))
+            E::SetLightIntensity(l.ballLight, (kBallLightMin + (kBallLightFull - kBallLightMin) * cf) * (0.8f + 0.2f * core) * lightK);
+    }
+}
+// The ball at `body`'s right hand, toward `dir` (Kakarot's charge point: 10 cm out and 10 cm under the hand, plus its
+// growing radius).
+void DrawBall(Look& l, void* body, const ue_wrap::FVector& dir, float cf) {
     void* bodies[2];
     ue_wrap::FVector hand{};
     bool have = Bodies(body, bodies) > 0 && E::GetBoneWorldLocationByName(bodies[0], L"hand_R", hand);
     if (!have && !E::TryGetActorLocation(body, hand)) return;
-    // Kakarot's charge point: 10 cm out and 10 cm under the hand.
-    const ue_wrap::FVector c = Add(Add(hand, Mul(dir, 10.f)), ue_wrap::FVector{0.f, 0.f, -10.f});
-    if (FxMake(l.ball, kMBall, c)) FxPlace(l.ball, Add(c, Mul(dir, -50.f * kBallScale)), RotOf(dir),
-                                         ue_wrap::FVector{kBallScale, kBallScale, kBallScale});
-    if (FxMake(l.ballCore, kMBallCore, c)) FxPlace(l.ballCore, Add(c, Mul(dir, -28.f * kBallScale)), RotOf(dir),
-                                                 ue_wrap::FVector{kBallScale, kBallScale, kBallScale});
+    const ue_wrap::FVector c = Add(Add(hand, Mul(dir, 10.f + 0.5f * BallCm(cf))), ue_wrap::FVector{0.f, 0.f, -10.f});
+    DrawBallAt(l, c, dir, cf, 1.f, 1.f);
+}
+// The local Goku's: in front of his view in first person, else at his hand.
+void DrawLocalBall(Look& l, void* me, float cf) {
+    const ue_wrap::FVector cam = E::GetCameraLocation();
+    const ue_wrap::FRotator cr = E::GetCameraRotation();
+    const ue_wrap::FVector fwd = DirOf(cr);
+    ue_wrap::FVector c{};
+    float half = E::GetActorCharacterHalfHeight(me);
+    if (!(half > 10.f)) half = 90.f;
+    bool fp = false;
+    if (E::TryGetActorLocation(me, c)) {
+        const ue_wrap::FVector head{c.X, c.Y, c.Z + half * 0.8f};
+        fp = Len(ue_wrap::FVector{cam.X - head.X, cam.Y - head.Y, cam.Z - head.Z}) <= kFpEyeCm;
+    }
+    if (!fp) { DrawBall(l, me, fwd, cf); return; }
+    const float p = cr.Pitch * 0.0174532925f, y = cr.Yaw * 0.0174532925f;
+    const ue_wrap::FVector up{-std::sin(p) * std::cos(y), -std::sin(p) * std::sin(y), std::cos(p)};
+    const ue_wrap::FVector at = Add(Add(cam, Mul(fwd, kFpBallAheadCm + 0.6f * BallCm(cf))), Mul(up, -kFpBallDownCm));
+    DrawBallAt(l, at, fwd, cf, kFpBallGain, kFpLightK);
 }
 void DrawBeam(Look& l, const ue_wrap::FVector& from, const ue_wrap::FVector& to) {
     const ue_wrap::FVector d = {to.X - from.X, to.Y - from.Y, to.Z - from.Z};
@@ -412,7 +520,15 @@ void DrawBeam(Look& l, const ue_wrap::FVector& from, const ue_wrap::FVector& to)
     if (FxMake(l.beamCore, kMBeamCore, from)) FxPlace(l.beamCore, from, r, ue_wrap::FVector{len / 100.f, c, c});
     if (FxMake(l.head, kMHead, to)) FxPlace(l.head, Add(to, Mul(u, -53.f * c)), r, ue_wrap::FVector{c, c, c});
 }
-void LookBallOff(Look& l) { FxKill(l.ball); FxKill(l.ballCore); l.ballOn = false; }
+void LookBallOff(Look& l) {
+    FxKill(l.ball);
+    FxKill(l.ballCore);   // its light goes with it
+    FxKill(l.ballShell);
+    l.ballLight = nullptr;
+    l.ballLightIdx = -1;
+    l.ballLightOn = nullptr;
+    l.ballOn = false;
+}
 void LookBeamOff(Look& l) { FxKill(l.beam); FxKill(l.beamCore); FxKill(l.head); l.beamOn = false; }
 void LookAuraOff(Look& l, void* owner, bool sound) {
     for (FxActor& t : l.auraTubes) FxKill(t);
@@ -783,13 +899,66 @@ void KitWarm() {
     if (g_kitWarm < sizeof(kKitSnds) / sizeof(kKitSnds[0])) HV::KitLoad(kKitSnds[g_kitWarm++]);
 }
 
-// The charge's start on a body: the long chant from the press, and the ki gathering.
+// ---- the charge's hum (Kam 12-12: "a charge up sound for goku to hear of the blast charging") ----
+// goku_kit_kame_charge (2.66 s) once was over long before a held charge was. Now it loops for the whole hold, in two
+// layers half a clip apart (kLaneKi and kLaneHum2: each loop's 5 ms seam fade and its attack fall in the other's middle,
+// so the hum never dips), the gain rising from kHumGainMin at the press to 1 at the full charge (kChantBuildMs), where
+// the Super Saiyan power-up burst marks it. Unplaced for the local Goku (he hears it clearly), 3D at the body for the
+// others. It stops with the fire (whose ki sound takes kLaneKi), on a cancel, and when a puppet goes.
+constexpr int kLaneHum2 = kLaneSsj;   // free while he charges (the transform is over before Q is his)
+constexpr float kHumGainMin = 0.45f, kHumGain2 = 0.7f;   // the second layer under the first
+constexpr int64_t kHumLayerMs = 1330;                    // half of goku_kit_kame_charge
+constexpr int64_t kHumWatchdogMs = 30000;                // a remote's hum with no "off" this long: stopped
+struct Hum { int64_t at = 0; bool layer2 = false, fullSaid = false; };
+Hum g_hum[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+int HumIdx(int slot) { return slot < 0 ? coop::players::kMaxPeers : slot; }
+void HumStop(int slot) {
+    Hum& h = g_hum[HumIdx(slot)];
+    if (h.at == 0) return;
+    KitHush(kLaneHum2, slot);
+    h = Hum{};
+}
+
+// The charge's start on a body: the long chant from the press, and the ki gathering (the hum's first layer).
 void KameChargeSounds(int slot) {
     KitSay(kLaneVoice, slot, kVoChant, 1.f, true, kVoiceRangeCm);
-    KitSay(kLaneKi, slot, kKiChargeSnd, 1.f, false, kKiRangeCm);
+    KitSay(kLaneKi, slot, kKiChargeSnd, kHumGainMin, false, kKiRangeCm, true);
+    Hum& h = g_hum[HumIdx(slot)];
+    h = Hum{};
+    h.at = NowMs();
+}
+// The hum on every charging body: its second layer, its rising gain, its full-charge burst, a lost loop restarted.
+void TickHum(int64_t now) {
+    for (int i = 0; i <= coop::players::kMaxPeers; ++i) {
+        Hum& h = g_hum[i];
+        if (h.at == 0) continue;
+        const int slot = i == coop::players::kMaxPeers ? -1 : i;
+        const bool local = slot < 0;
+        const int64_t held = now - h.at;
+        if (!local && held > kHumWatchdogMs) {   // a lost "off"
+            KitHush(kLaneKi, slot);
+            HumStop(slot);
+            continue;
+        }
+        const float cf = (std::min)(1.f, static_cast<float>(held) / static_cast<float>(kChantBuildMs));
+        const float g = kHumGainMin + (1.f - kHumGainMin) * cf;
+        if (!HV::KitPlaying(kLaneKi, local ? 0 : slot, local)) KitSay(kLaneKi, slot, kKiChargeSnd, g, false, kKiRangeCm, true);
+        if (held >= kHumLayerMs && (!h.layer2 || !HV::KitPlaying(kLaneHum2, local ? 0 : slot, local))) {
+            h.layer2 = true;
+            KitSay(kLaneHum2, slot, kKiChargeSnd, g * kHumGain2, false, kKiRangeCm, true);
+        }
+        HV::KitGain(kLaneKi, local ? 0 : slot, local, g);
+        HV::KitGain(kLaneHum2, local ? 0 : slot, local, g * kHumGain2);
+        // (not once the local Goku let go: his hum runs on to the beam, past kChantBuildMs on a level-30 release)
+        if (cf >= 1.f && !h.fullSaid && !(local && g_kx.heldMs != 0)) {
+            h.fullSaid = true;
+            KitSay(kLaneSsj2, slot, kSsjPowerUpSnd, kPowerUpGain, false, kSsjRangeCm);
+        }
+    }
 }
 // The fire on a body: the full "HAAAAA!" or the short "HA!", and the blast.
 void KameFireSounds(int slot, uint8_t level) {
+    HumStop(slot);   // (its first layer: the fire's ki sound below takes kLaneKi)
     const bool full = level >= kLevelMax;   // the full one is heard across the whole map
     KitSay(kLaneVoice, slot, full ? kVoChantFire : kVoShortFire, 1.f, true, full ? kKameWorldRangeCm : kVoiceRangeCm);
     KitSay(kLaneKi, slot, kKiFireSnd, 1.f, false, full ? kKameWorldRangeCm : kKiRangeCm);
@@ -808,6 +977,7 @@ void TickChantReach(int64_t now) {
 void KameHushSounds(int slot) {
     KitHush(kLaneVoice, slot);
     KitHush(kLaneKi, slot);
+    HumStop(slot);
 }
 
 // The flight's wind on a body: the loop while it flies, a whoosh on the take-off and on a dash, the stop on the end.
@@ -864,8 +1034,9 @@ bool FlyingClip(uint8_t c) {
 // the Kamehameha's own ring in Kakarot) at the body. The host alone pushes: an engine RadialForceActor fired once at the
 // body (no pawns), so the host's loose props and ragdolls fly and its prop sync carries them.
 Asset g_shockMesh, g_shockMi;
-struct Ring { FxActor fx; int64_t at = 0; float radius = 0.f; ue_wrap::FVector c{}; };
+struct Ring { FxActor fx; int64_t at = 0; float radius = 0.f; ue_wrap::FVector c{}; int64_t ms = 0; };
 Ring g_rings[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+Ring g_impactRings[coop::players::kMaxPeers + 1];   // the impact's own, bigger and slower (Kam 12-12 crazier blast)
 void* g_rfClass = nullptr;
 void* g_fireImpulseFn = nullptr;
 void* g_removeTypeFn = nullptr;
@@ -1058,6 +1229,109 @@ ue_wrap::FVector ImpactOf(const ue_wrap::FVector& eye, const ue_wrap::FVector& d
     return h.blocked ? Add(end, Mul(dir, -kImpactLiftCm)) : end;
 }
 
+// ---- the blast on the ears and eyes (Kam 12-12: "explosives on this game can leave shockwaves and be crazier
+// looking, with ear ringing.. do that for the Kame") ----
+// The game's own explosion_C.processDeaf, at the Kamehameha's reach: by this peer's camera distance to the impact
+// inside kDeafMinCm..kDeafFullCm (the charge's; ~60 m for a full one, Goku's own camera too), the local mainPlayer_C's
+// tinnitus(type 0 close / 1 mid / 2 far) (its own enableTinnitus and forceDisableExplosionTinnitus checks) and
+// smix_expDeaf_close / _mid / _far pushed (only with the settings' enableDeaf on and the mode not forcing it off, as
+// processDeaf; the game never pops them either, their own Duration ends them), and the game's ui_flashbang (a
+// blue-white flash fading out). explosion_C's own processDeaf may ring the nearest again: the tinnitus restarts, the
+// mix is the same one.
+constexpr float kDeafMinCm = 1000.f, kDeafFullCm = 6000.f;
+constexpr float kDeafCloseK = 0.35f, kDeafMidK = 0.7f;   // the close / mid tiers' share of the reach
+constexpr float kFlashColorA[4] = {0.85f, 0.95f, 1.f, 1.f}, kFlashColorB[4] = {0.25f, 0.6f, 1.f, 1.f};
+constexpr float kFlashMinS = 0.8f, kFlashFullS = 2.5f;     // its fade (ui_flashbang.time) near the impact
+constexpr float kFlashFar = 0.35f;                        // its opacity at the reach's edge (1 at the impact)
+constexpr float kImpactRingMinCm = 400.f, kImpactRingFullCm = 3500.f;
+constexpr int64_t kImpactRingMs = 900;
+Asset g_smix[3], g_flashCls;
+const wchar_t* const kSmixPaths[3] = {L"/Game/audio/misc/smix_expDeaf_close.smix_expDeaf_close",
+                                      L"/Game/audio/misc/smix_expDeaf_mid.smix_expDeaf_mid",
+                                      L"/Game/audio/misc/smix_expDeaf_far.smix_expDeaf_far"};
+
+void* ObjField(void* o, const wchar_t* name) {
+    if (!o || !R::IsLive(o)) return nullptr;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(o), name);
+    void* v = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(o) + off) : nullptr;
+    return v && R::IsLive(v) ? v : nullptr;
+}
+int BoolField(void* o, const wchar_t* name) {   // -1: not there
+    if (!o) return -1;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(o), name);
+    return off >= 0 ? (static_cast<uint8_t*>(o)[off] != 0 ? 1 : 0) : -1;
+}
+void SetFloatField(void* o, const wchar_t* name, float v) {
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(o), name);
+    if (off >= 0) *reinterpret_cast<float*>(static_cast<uint8_t*>(o) + off) = v;
+}
+void SetColorField(void* o, const wchar_t* name, const float* rgba) {
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(o), name);
+    if (off >= 0) std::memcpy(static_cast<uint8_t*>(o) + off, rgba, 16);
+}
+
+void Flash(void* ctx, float opacity, float seconds) {
+    void* cls = LoadAsset(g_flashCls, L"/Game/umg/interfaces/ui_flashbang.ui_flashbang_C");
+    static void* s_wbl = nullptr;
+    static void* s_create = nullptr;
+    if (!s_create) {
+        s_wbl = R::FindClassDefaultObject(L"WidgetBlueprintLibrary");
+        s_create = s_wbl ? R::FindFunction(R::ClassOf(s_wbl), L"Create") : nullptr;
+    }
+    if (!cls || !s_create) return;
+    ue_wrap::ParamFrame f(s_create);
+    void* noPlayer = nullptr;
+    if (!f.valid() || !f.Set(L"WorldContextObject", ctx) || !f.Set(L"WidgetType", cls) ||
+        !f.Set(L"OwningPlayer", noPlayer) || !ue_wrap::Call(s_wbl, f))
+        return;
+    void* w = f.Get<void*>(L"ReturnValue");
+    if (!w || !R::IsLive(w)) return;
+    // as the game's own flashes set it (its Construct only zeroes the render opacity; Tick runs alpha down by
+    // delta / time and removes it under 0)
+    SetColorField(w, L"color_a", kFlashColorA);
+    SetColorField(w, L"color_b", kFlashColorB);
+    SetFloatField(w, L"time", seconds);
+    SetFloatField(w, L"opacity", opacity);
+    SetFloatField(w, L"alpha", 1.f);
+    E::AddWidgetToViewport(w, 50);
+}
+
+void EarRing(const ue_wrap::FVector& impact, uint8_t level) {
+    void* me = coop::players::Registry::Get().Local();
+    if (!me || !R::IsLive(me)) return;
+    const float f = LevelFrac(level);
+    const float reach = kDeafMinCm + (kDeafFullCm - kDeafMinCm) * f * f;   // a short one rings only those close by
+    const ue_wrap::FVector cam = E::GetCameraLocation();
+    const float d = Len(ue_wrap::FVector{cam.X - impact.X, cam.Y - impact.Y, cam.Z - impact.Z});
+    if (d > reach) return;
+    const uint8_t type = d <= reach * kDeafCloseK ? 0 : d <= reach * kDeafMidK ? 1 : 2;
+    bool rang = false;
+    if (void* fn = R::FindFunction(R::ClassOf(me), L"tinnitus")) {
+        ue_wrap::ParamFrame fr(fn);
+        if (fr.valid() && fr.Set<uint8_t>(L"type", type)) rang = ue_wrap::Call(me, fr);
+    }
+    void* gm = ObjField(me, L"gamemode");
+    const bool deaf = BoolField(ObjField(gm, L"activeSettingsFile"), L"enableDeaf") != 0 &&
+                      BoolField(gm, L"forceDisableExplosionTinnitus") != 1;
+    bool muffled = false;
+    if (deaf) {
+        if (!g_gsCdo) g_gsCdo = R::FindClassDefaultObject(P::name::GameplayStaticsClass);
+        static void* s_push = nullptr;
+        if (!s_push && g_gsCdo) s_push = R::FindFunction(R::ClassOf(g_gsCdo), L"PushSoundMixModifier");
+        void* mix = LoadAsset(g_smix[type], kSmixPaths[type]);
+        if (s_push && mix) {
+            ue_wrap::ParamFrame fp(s_push);
+            if (fp.valid() && fp.Set<void*>(L"WorldContextObject", me) && fp.Set<void*>(L"InSoundMixModifier", mix))
+                muffled = ue_wrap::Call(g_gsCdo, fp);
+        }
+    }
+    const float near01 = 1.f - d / reach;
+    Flash(me, kFlashFar + (1.f - kFlashFar) * near01, (kFlashMinS + (kFlashFullS - kFlashMinS) * f) * (0.4f + 0.6f * near01));
+    UE_LOGI("goku_kit: the Kamehameha's blast (level %u) %.0f cm from this camera (reach %.0f): tinnitus %u%s, "
+            "muffle %s, flash", level, d, reach, type, rang ? "" : " (not called)",
+            muffled ? "on" : deaf ? "failed" : "off in settings");
+}
+
 // `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet). `impact`: where
 // the beam ends (ImpactOf), `hit`: on a surface (its dust).
 void KameBlast(int slot, void* body, uint8_t level, bool air, const ue_wrap::FVector& impact, bool hit) {
@@ -1089,16 +1363,26 @@ void KameBlast(int slot, void* body, uint8_t level, bool air, const ue_wrap::FVe
     r.at = NowMs();
     r.radius = kRingMinCm + (kRingFullCm - kRingMinCm) * f;
     r.c = ground ? ue_wrap::FVector{feet.X, feet.Y, feet.Z + 20.f} : at;
+    // the impact's own shockwave, bigger and slower (a short one a puff, a full one ~35 m out)
+    Ring& ir = g_impactRings[slot < 0 ? coop::players::kMaxPeers : slot];
+    FxKill(ir.fx);
+    ir.at = NowMs();
+    ir.ms = kImpactRingMs;
+    ir.radius = kImpactRingMinCm + (kImpactRingFullCm - kImpactRingMinCm) * f;
+    ir.c = impact;
+    EarRing(impact, level);
     HostPush(at, r.radius, kPushMin + (kPushFull - kPushMin) * f, level);
     HostImpact(impact, level, body);
 }
 // The rings grow from a tenth to their radius over kRingMs, flat (the mesh's X, its axis, turned up), then go.
-void TickRings() {
+void TickRingSet(Ring* rings, int n) {
     const int64_t now = NowMs();
-    for (Ring& r : g_rings) {
+    for (int i = 0; i < n; ++i) {
+        Ring& r = rings[i];
         if (r.at == 0) continue;
         const int64_t t = now - r.at;
-        if (t >= kRingMs) { FxKill(r.fx); r = Ring{}; continue; }
+        const int64_t len = r.ms > 0 ? r.ms : kRingMs;
+        if (t >= len) { FxKill(r.fx); r = Ring{}; continue; }
         if (!FxLive(r.fx)) {
             void* mesh = LoadAsset(g_shockMesh, KitPath(L"fx/", L"STM_useful_shock_01_00"));
             void* cls = R::FindClass(L"StaticMeshActor");
@@ -1114,10 +1398,14 @@ void TickRings() {
             r.fx.a = a;
             r.fx.idx = R::InternalIndexOf(a);
         }
-        const float k = 0.1f + 0.9f * static_cast<float>(t) / static_cast<float>(kRingMs);
+        const float k = 0.1f + 0.9f * static_cast<float>(t) / static_cast<float>(len);
         const float s = r.radius * k / 13.f;   // the ring's own radius is ~13 cm (its Y/Z extent)
         FxPlace(r.fx, r.c, ue_wrap::FRotator{90.f, 0.f, 0.f}, ue_wrap::FVector{0.6f, s, s});
     }
+}
+void TickRings() {
+    TickRingSet(g_rings, coop::players::kMaxPeers + 1);
+    TickRingSet(g_impactRings, coop::players::kMaxPeers + 1);
 }
 
 void* PuppetOf(uint8_t slot);
@@ -1306,7 +1594,7 @@ void TickKame(bool input) {
         break;
     }
     // the look follows him
-    if (g_l.look.ballOn) DrawBall(g_l.look, me, dir);
+    if (g_l.look.ballOn) DrawLocalBall(g_l.look, me, ChargeFrac(g_l.chargeAt));
     if (g_l.look.beamOn) {
         const ue_wrap::FVector end = BeamEnd(E::GetCameraLocation(), dir, me, nullptr);
         g_beamWidthNow = KamePower(g_kx.level);
@@ -1343,7 +1631,11 @@ void TickLocal() {
         g_l = Local{};
         g_l.me = me;
     }
-    if (!me || !R::IsLive(me)) { g_qOwned.store(false, std::memory_order_release); return; }
+    if (!me || !R::IsLive(me)) {
+        g_qOwned.store(false, std::memory_order_release);
+        if (g_hum[coop::players::kMaxPeers].at != 0) KameHushSounds(-1);   // no body: no charge to hum for
+        return;
+    }
     const std::string& skin = coop::local_body::LocalSkinName();
     g_l.goku = skin.rfind("goku_kakarot_", 0) == 0;
     const int phase = g_l.goku ? coop::goku_quirks::FormPhase() : 0;
@@ -1389,6 +1681,7 @@ struct Remote {
     void* body = nullptr;
     Look look;
     int64_t beamUntil = 0;
+    int64_t ballAt = 0;   // his charge's start (kFxBallOn), the ball's size
 };
 Remote g_r[coop::players::kMaxPeers];
 
@@ -1407,6 +1700,7 @@ void TickRemotes() {
         void* body = PuppetOf(slot);
         if (body != r.body) {
             LookAllOff(r.look, r.body);
+            if (r.body) { KameHushSounds(i); g_chantAt[i] = 0; }   // a puppet gone mid-charge: its hum with it
             r = Remote{};
             r.body = body;
         }
@@ -1420,7 +1714,7 @@ void TickRemotes() {
         ue_wrap::FVector dir = rp ? rp->GetLatestAimDirection() : ue_wrap::FVector{};
         if (Len(dir) < 0.5f) dir = E::GetActorForwardVector(body);
         dir = Unit(dir);
-        if (r.look.ballOn) DrawBall(r.look, body, dir);
+        if (r.look.ballOn) DrawBall(r.look, body, dir, ChargeFrac(r.ballAt));
         if (r.look.beamOn) {
             ue_wrap::FVector eye{};
             if (!rp || !rp->TryGetEyePosition(eye)) eye = BeamStart(body, dir);
@@ -1568,6 +1862,7 @@ void TickKitSounds() {
     }
     if (anyGoku) KitWarm();
     TickChantReach(now);
+    TickHum(now);
     TickRings();
     TickQuakes();
 }
@@ -1637,6 +1932,7 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
     Remote& r = g_r[slot];
     if (r.body != body) {
         LookAllOff(r.look, r.body);
+        if (r.body) { KameHushSounds(slot); g_chantAt[slot] = 0; }
         r = Remote{};
         r.body = body;
     }
@@ -1657,6 +1953,7 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
     switch (pick) {
     case kFxBallOn:
         r.look.ballOn = true;
+        r.ballAt = NowMs();
         KameChargeSounds(slot);
         g_chantAt[slot] = NowMs();
         break;
@@ -1728,9 +2025,11 @@ void OnSessionEnd() {
     }
     for (FlySnd& f : g_flySnd) f = FlySnd{};
     for (AuraSnd& a : g_auraSnd) a = AuraSnd{};
+    for (Hum& h : g_hum) h = Hum{};
     for (int64_t& c : g_chantAt) c = 0;
     for (int64_t& t : g_voTransformAt) t = 0;
     for (Ring& rg : g_rings) { FxKill(rg.fx); rg = Ring{}; }
+    for (Ring& rg : g_impactRings) { FxKill(rg.fx); rg = Ring{}; }
     for (uint8_t& lv : g_rLevel) lv = 0;
     for (Quake& q : g_quakes) q = Quake{};
     g_kx = KameRelease{};
