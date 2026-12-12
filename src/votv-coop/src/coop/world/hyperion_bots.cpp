@@ -69,10 +69,19 @@ constexpr const wchar_t* kDir = L"/Game/Mods/VOTVCoop/jack/";
 constexpr float kYawOffset = 0.f;   // BL2's rips face +X
 struct ClipDef { const wchar_t* name; bool loop; float seconds; };
 // Loader: A_Loader_<name> (jack_shop's build_jack.py picks from BL2's Base_BattleDroid).
-enum : uint8_t { kLIdle = 0, kLWalk, kLTurnL, kLTurnR, kLSignal, kLDeath, kLUnbox, kLClips };
+// Jack's hunter EXP-Loader (12-12) adds A_LoaderEXP_<name> (build_jack.py JK_CHAR=LoaderEXP, on SK_Loader's skeleton):
+// Run_F, sprint_F, Signal_Suicide (BL2's Anim_LoaderEXP_SelfDestructLegs: its wind-up, played at 0.75), HardFlinch_L_var1,
+// cringe_Suicide (the shake before the blast).
+enum : uint8_t { kLIdle = 0, kLWalk, kLTurnL, kLTurnR, kLSignal, kLDeath, kLUnbox,
+                 kLRun, kLSprint, kLSuicide, kLFlinch, kLShake, kLClips };
+constexpr uint8_t kLFirstExp = kLRun;   // from here on: A_LoaderEXP_<name>
 constexpr ClipDef kLoaderClips[kLClips] = {
     {L"Idle", true, 2.0f}, {L"Walk", true, 1.9667f}, {L"TurnL", false, 2.0f}, {L"TurnR", false, 2.0f},
-    {L"Signal", true, 1.5667f}, {L"Death", false, 0.6333f}, {L"Unbox", false, 3.3667f}};
+    {L"Signal", true, 1.5667f}, {L"Death", false, 0.6333f}, {L"Unbox", false, 3.3667f},
+    {L"Run", true, 1.3f}, {L"Sprint", true, 0.7f}, {L"Suicide", false, 1.1f}, {L"Flinch", false, 1.0f}, {L"Shake", true, 4.0667f}};
+// An EXP clip missing from an older jack.pak: the shop Loader's nearest one instead.
+constexpr uint8_t kLExpFallback[kLClips] = {kLIdle, kLWalk, kLTurnL, kLTurnR, kLSignal, kLDeath, kLUnbox,
+                                            kLWalk, kLWalk, kLSignal, kLIdle, kLSignal};
 // The CL4P unit: A_Claptrap_<name> (Anim_Claptrap_Pruned; a generic CL4P, Kam 12-11, not BL2's Claptrap).
 enum : uint8_t { kCIdle = 0, kCMove, kCRotate, kCDance, kCStumped, kCPanic, kCClips };
 constexpr ClipDef kClapClips[kCClips] = {
@@ -88,7 +97,15 @@ constexpr int kClapChannel = 10, kStepChannel = 11, kVoiceChannel = 12, kWheelCh
 constexpr const char* kClapSfx = "bl2_clap";
 constexpr float kWheelGain = 0.22f, kWheelRangeCm = 1500.f, kWheelHearCm = 2000.f, kClapRollGain = 0.3f;
 enum : uint8_t { kCueNone = 0, kCueServoUp, kCueServoDown, kCueBark, kCueSignal, kCueDigi, kCueReply, kCueAck, kCueWarn,
-                 kCueWork };
+                 kCueWork, kCueExpSpawn, kCueExpSpot, kCueExpArm, kCueExpCount, kCueExpPre, kCueExpHurt, kCueExpDie };
+// The hunter EXP-Loader's own sounds (12-12): bl2_exp.<kind><N>.wav, BL2's EXP-Loader banks (jack_shop/scripts/
+// make_exp_clips.py): intro spawn bark (Start_Aggro), wake spotting bark (vox_aggro), rage the wind-up (Suicide_Start),
+// ssjloop the beeping countdown (Suicide_Loop), hum the countdown bark ("Firing in three, two, one" / "Target death
+// imminent"), rumble the last second (Suicide_PreCharge), burst the blast (Suicide_Explode), powerdown its tail
+// (Mon_Loader_Explosion), swhit a hit (EXP pain), swgrunt killed (react_death). All placed, the mod effects level.
+constexpr const char* kExpSfx = "bl2_exp";
+constexpr float kExpBarkGain = 1.0f, kExpBeepGain = 0.75f, kExpBlastGain = 1.0f;
+constexpr float kExpBarkRangeCm = 4000.f, kExpBeepRangeCm = 3000.f, kExpBlastRangeCm = 9000.f;
 // Kam 12-11: "light response from the Loader if Jack talks to it nearby" and "ALWAYS makes a sound when its 10 secs from
 // leaving" (jack_shop/scripts/make_loader_extra.py): bl2_loader.wake<N> replies (BL2's idle Loader chatter, no threat
 // lines), glowon<N> command acknowledges (eye power-up beeps: Patrol 1, Follow 2, Stay 3), hum<N> the leave warning
@@ -212,7 +229,7 @@ constexpr float kPodRingCm = 900.f;
 // ---- the hunter EXP-Loader (Kam 12-12, "Real Jack calls Tim": a missed call; jack_calls) ----
 constexpr float kHuntSpeed = 340.f;          // GUESS: cm/s, a jog -- Tim outruns it sprinting
 constexpr float kHuntWalkRate = 2.4f;        // its Walk clip's rate at that speed (Patrol_Walk_F is ~120 cm/s at 1)
-constexpr float kHuntBlastCm = 230.f;        // its feet this near his: it blows
+constexpr float kHuntBlastCm = 230.f;        // armed, its feet this near his: it stops sprinting, shakes and blows
 constexpr int   kHuntHp = 5;                 // left clicks on it in reach (any player)
 constexpr int64_t kHuntMaxMs = 150000;       // not at him in this long: it digistructs away (he lived: DEAD)
 constexpr float kHuntMinCm = 4000.f, kHuntMaxCm = 6000.f;   // its pod lands this far from him (Kam: 40-60 m)
@@ -222,6 +239,24 @@ constexpr int64_t kHitGapMs = 350;           // one hit per swing
 constexpr float kHuntCatchCm = 1500.f;       // stuck: it digistructs this far from him
 constexpr int64_t kHuntStuckMs = 6000, kHuntCatchGapMs = 20000;
 constexpr int64_t kHuntNoTargetMs = 60000;   // its target gone this long: it leaves
+// 12-12 (Kam: "the EXP loader sounds, model and animations from BL2"): BL2's EXP self-destruct. Within kHuntArmCm it stops
+// for its wind-up (Signal_Suicide at 0.75, Suicide_Start, the beeping starts), barks the countdown and sprints at him;
+// on him (kHuntBlastCm) or after kHuntDashMs it shakes with the PreCharge and goes off kHuntPreMs later. The blast is the
+// old one (kHuntBlast*): WIN when he is inside kHuntBlastRadius as it goes off. Killed while armed: harmless, as before.
+constexpr float kHuntArmCm = 400.f;          // the 12-12 ask: "within ~4 m"
+constexpr float kHuntRunRate = 1.0f;         // GUESS: Run_F's rate at kHuntSpeed
+constexpr float kHuntNearCm = 1000.f;        // closer than this: it stalks at a walk
+constexpr float kHuntNearSpeed = 240.f, kHuntNearRate = 2.0f;   // GUESS: Patrol_Walk_F is ~120 cm/s at 1
+constexpr float kHuntSuicideRate = 0.75f;    // BL2's Anim_LoaderEXP_SelfDestructLegs PlayRate
+constexpr int64_t kHuntWindMs = 1467;        // Signal_Suicide's 1.1 s at 0.75
+constexpr int64_t kHuntCountMs = 2350;       // the countdown bark, once Suicide_Start (2.35 s) is over
+constexpr int64_t kHuntDashMs = 3000;        // the armed sprint at most this long
+constexpr int64_t kHuntPreMs = 1300;         // Suicide_PreCharge's peak, then the blast
+constexpr int64_t kHuntFlinchMs = 600;       // a hit: HardFlinch, standing this long (not while armed)
+constexpr float kHuntSpotCm = 2500.f, kHuntLoseCm = 4500.f;   // the spotting bark: in sight this near; again once lost
+constexpr float kFuseLamp = 2600.f, kFuseLampRadius = 700.f, kFuseLampZ = 175.f, kFuseLampAhead = 45.f;
+constexpr uint32_t kFuseLampColor = 0xFFFF2A10u;   // A, R, G, B: the EXP's red eye glow (Switch_EyeGlow) while armed
+constexpr float kFusePulseHz = 2.8f;         // Suicide_Loop's beeps a second
 
 // ---- the wire ----
 constexpr int64_t kPoseEveryMs = 100;
@@ -329,6 +364,12 @@ struct Bot {
     int hp = 0;
     int64_t huntUntil = 0, blowAt = 0, lastHit = 0, targetGoneAt = 0;
     bool blowWin = false;      // HOST: the blast at blowAt is on its target (damage), else it was killed (the look)
+    int64_t armAt = 0, flinchUntil = 0;   // HOST: the self-destruct began (0: not armed); a hit's flinch
+    bool counted = false, precharged = false, spotted = false;   // HOST: the countdown bark, the PreCharge, the spotting bark
+    // every peer: the armed EXP's red eye light, pulsing with the beeps
+    void* fuseLamp = nullptr;
+    int32_t fuseLampIdx = -1;
+    bool fuseLampTried = false;
 };
 std::vector<Bot> g_bots;
 uint32_t g_nextId = 1;
@@ -348,10 +389,18 @@ const wchar_t* MeshOf(uint8_t item) {
     return item == N::kJackItemLoader ? L"/Game/Mods/VOTVCoop/jack/SK_Loader.SK_Loader"
                                       : L"/Game/Mods/VOTVCoop/jack/SK_Claptrap.SK_Claptrap";
 }
+constexpr const wchar_t* kExpMesh = L"/Game/Mods/VOTVCoop/jack/SK_LoaderEXP.SK_LoaderEXP";   // BL2's Mati_Loader_EXP tint
 std::wstring AnimPath(const Bot& b, uint8_t c) {
-    const std::wstring n = std::wstring(b.item == N::kJackItemLoader ? L"A_Loader_" : L"A_Claptrap_") + Clip(b, c).name;
+    const bool loader = b.item == N::kJackItemLoader;
+    const std::wstring n = std::wstring(!loader ? L"A_Claptrap_" : c >= kLFirstExp && c < kLClips ? L"A_LoaderEXP_" : L"A_Loader_") +
+                           Clip(b, c).name;
     return std::wstring(kDir) + n + L"." + n;
 }
+// The hunter's armed clips (every peer, from the pose): the wind-up, the sprint, the shake.
+bool Armed(const Bot& b) {
+    return b.hunter && b.item == N::kJackItemLoader && (b.clip == kLSuicide || b.clip == kLSprint || b.clip == kLShake);
+}
+uint32_t g_fuseBot = 0;   // every peer: the hunter whose beeping countdown plays on kStepChannel (0: none)
 const char* ItemName(uint8_t item) { return item == N::kJackItemLoader ? "Hyperion Loader" : "CL4P unit"; }
 
 Bot* Find(uint32_t id) {
@@ -423,7 +472,11 @@ void ShowCopy(Bot& b) {
     if (!b.copy.Live()) {
         if (b.spawnTried) return;
         b.spawnTried = true;
-        if (!JA::SpawnSkel(b.copy, MeshOf(b.item), b.pos, b.yaw, kYawOffset)) return;
+        const bool exp = b.hunter && b.item == N::kJackItemLoader;
+        if (!(exp && JA::SpawnSkel(b.copy, kExpMesh, b.pos, b.yaw, kYawOffset))) {
+            if (exp) UE_LOGW("hyperion_bots: SK_LoaderEXP did not load (an old jack.pak?) -- the hunter %u wears the shop Loader", b.id);
+            if (!JA::SpawnSkel(b.copy, MeshOf(b.item), b.pos, b.yaw, kYawOffset)) return;
+        }
         const bool loader = b.item == N::kJackItemLoader;
         JA::TraceIgnore(b.copy.actor, true);   // its own capsule is never its ground (the climb into the sky)
         b.body = coop::visitor_body::Add(b.copy.actor, b.copy.comp, loader ? kLoaderRadiusCm : kClapRadiusCm,
@@ -434,9 +487,17 @@ void ShowCopy(Bot& b) {
     JA::Place(b.copy, b.pos, b.yaw, kYawOffset);
     if (b.copy.shownClip != b.clip) {
         const float rate = b.item == N::kJackItemClaptrap && b.clip == kCMove && b.walking ? 1.3f
-                           : b.hunter && b.clip == kLWalk                                 ? kHuntWalkRate
+                           : b.hunter && b.clip == kLWalk                                 ? kHuntNearRate
+                           : b.hunter && b.clip == kLRun                                  ? kHuntRunRate
+                           : b.hunter && b.clip == kLSuicide                              ? kHuntSuicideRate
                                                                                           : 1.f;
-        JA::PlayAnim(b.copy, AnimPath(b, b.clip).c_str(), Clip(b, b.clip).loop, rate, b.clip);
+        if (!JA::PlayAnim(b.copy, AnimPath(b, b.clip).c_str(), Clip(b, b.clip).loop, rate, b.clip) &&
+            b.item == N::kJackItemLoader && b.clip >= kLFirstExp && b.clip < kLClips) {   // an old jack.pak: once, not every tick
+            const uint8_t f = kLExpFallback[b.clip];
+            UE_LOGW("hyperion_bots: A_LoaderEXP_%ls did not load -- the hunter %u plays A_Loader_%ls", Clip(b, b.clip).name, b.id,
+                    kLoaderClips[f].name);
+            JA::PlayAnim(b.copy, AnimPath(b, f).c_str(), kLoaderClips[f].loop, f == kLWalk ? kHuntWalkRate : 1.f, b.clip);
+        }
     }
 }
 
@@ -465,14 +526,35 @@ void PlayCue(Bot& b) {
             HV::WorldRange(ch, kWarnRangeCm);
         UE_LOGI("hyperion_bots: %s %u leave warning", ItemName(b.item), b.id);
         return;
+    // the hunter EXP-Loader (bl2_exp): barks and the self-destruct on the voice channel, the beeps on the step channel
+    case kCueExpSpawn: case kCueExpSpot: case kCueExpCount: case kCueExpArm: case kCueExpPre: case kCueExpHurt: case kCueExpDie: {
+        const HV::Event e = b.cue == kCueExpSpawn ? HV::Event::Intro : b.cue == kCueExpSpot ? HV::Event::Wake
+                            : b.cue == kCueExpCount ? HV::Event::Hum : b.cue == kCueExpArm ? HV::Event::Rage
+                            : b.cue == kCueExpPre ? HV::Event::Rumble : b.cue == kCueExpHurt ? HV::Event::SwHit : HV::Event::SwGrunt;
+        if (HV::WorldPlay(kVoiceChannel, kExpSfx, e, b.cueArg, false, at.X, at.Y, at.Z, kExpBarkGain, 0) >= 0)
+            HV::WorldRange(kVoiceChannel, kExpBarkRangeCm);
+        if (b.cue == kCueExpArm) {   // the beeping countdown, following it until it goes off
+            if (HV::WorldPlay(kStepChannel, kExpSfx, HV::Event::SsjLoop, 0, false, at.X, at.Y, at.Z, kExpBeepGain, 0) >= 0) {
+                HV::WorldRange(kStepChannel, kExpBeepRangeCm);
+                g_fuseBot = b.id;
+            }
+        } else if (b.cue == kCueExpDie && g_fuseBot == b.id) {   // killed: the countdown stops
+            HV::WorldStop(kStepChannel);
+            g_fuseBot = 0;
+        }
+        UE_LOGI("hyperion_bots: the hunter %u cue %u (take %u)", b.id, static_cast<unsigned>(b.cue), static_cast<unsigned>(b.cueArg));
+        return;
+    }
     default: break;
     }
     if (played >= 0) HV::WorldRange(ch, kSfxRangeCm);
 }
 
 void TickSteps(Bot& b, int64_t now) {
-    if (b.item != N::kJackItemLoader || !b.copy.Live() || b.clip != kLWalk) { b.lastPhase = 0.f; return; }
-    const float len = kLoaderClips[kLWalk].seconds * 1000.f;
+    const bool stepClip = b.clip == kLWalk || b.clip == kLRun || b.clip == kLSprint;
+    if (b.item != N::kJackItemLoader || !b.copy.Live() || !stepClip || g_fuseBot == b.id) { b.lastPhase = 0.f; return; }
+    const float rate = b.hunter && b.clip == kLWalk ? kHuntNearRate : b.hunter && b.clip == kLRun ? kHuntRunRate : 1.f;
+    const float len = kLoaderClips[b.clip].seconds * 1000.f / rate;   // GUESS: Run_F / sprint_F step at Walk's fractions
     const float phase = std::fmod(static_cast<float>(now - b.clipAt), len) / len;
     for (float c : kStepContact) {
         const bool crossed = b.lastPhase <= phase ? (b.lastPhase < c && phase >= c) : (b.lastPhase < c || phase >= c);
@@ -963,6 +1045,32 @@ void TickLamp(Bot& b, bool dark, float dt) {
     if ((was <= 0.f) != (b.lampLevel <= 0.f)) E::SetSceneComponentVisibility(b.lamp, b.lampLevel > 0.f, false);
 }
 
+// Every peer: the armed hunter (its clip off the pose) glows red at the eye, pulsing with the beeps, and its beeping
+// countdown follows it. BL2's Anim_LoaderEXP_SelfDestructLegs turns Switch_EyeGlow / Switch_PowerCore on; our copy has
+// one material, so a light stands in for that glow.
+void TickFuse(Bot& b, int64_t now) {
+    if (!b.hunter || !b.copy.Live()) return;
+    const bool armed = Armed(b);
+    if (g_fuseBot == b.id && HV::WorldPlaying(kStepChannel)) HV::WorldMove(kStepChannel, b.pos.X, b.pos.Y, b.pos.Z + 120.f);
+    if (!b.fuseLampTried) {
+        if (!armed) return;
+        b.fuseLampTried = true;
+        b.fuseLamp = ue_wrap::scs_rig::AddGlowLightAt(b.copy.actor, b.copy.comp, kFuseLampColor, kFuseLamp, kFuseLampRadius,
+                                                      kFuseLampAhead, 0.f, kFuseLampZ - b.copy.feetOffset);
+        b.fuseLampIdx = b.fuseLamp ? R::InternalIndexOf(b.fuseLamp) : -1;
+        UE_LOGI("hyperion_bots: the hunter %u armed -- red eye light %s", b.id, b.fuseLamp ? "made" : "NOT made");
+    }
+    if (!b.fuseLamp || !R::IsLiveByIndex(b.fuseLamp, b.fuseLampIdx)) return;
+    if (!armed) {
+        E::SetSceneComponentVisibility(b.fuseLamp, false, false);
+        return;
+    }
+    const float t = static_cast<float>(now % 100000) / 1000.f;
+    const float pulse = 0.35f + 0.65f * (0.5f + 0.5f * std::sin(t * kFusePulseHz * 6.2831853f));
+    E::SetSceneComponentVisibility(b.fuseLamp, true, false);
+    E::SetLightIntensity(b.fuseLamp, kFuseLamp * (b.clip == kLShake ? 1.f : pulse));
+}
+
 // ---- HOST: the tasks ----
 
 struct Skip { void* obj; int64_t until; };
@@ -1338,26 +1446,89 @@ void Patrol(Bot& b, float dt, int64_t now) {
     }
 }
 
-// HOST: the hunter EXP-Loader walks at its target (his feet) on the NavMesh, opening doors; stuck for a while, it
-// digistructs closer (Follow's catch-up); at him, its blast is armed (the Tick sets it off). Killed: it stands.
+// HOST: a hunter cue, on the wire with the very next pose (a later cue in the same 100 ms would replace it there).
+void HuntCue(Bot& b, uint8_t cue, uint8_t arg = 0) {
+    HostCue(b, cue, arg);
+    b.nextPose = 0;
+}
+
+// HOST: the hunter's self-destruct (BL2's EXP: Anim_LoaderEXP_SelfDestructLegs, then Anim_LoaderEXP_Explode): the wind-up
+// where it stands, the countdown bark and a sprint at him, then the PreCharge shake and the blast (the Tick sets it off).
+void HuntArmed(Bot& b, const FVector* feet, float dt, int64_t now) {
+    const int64_t t = now - b.armAt;
+    if (t < kHuntWindMs) {   // the wind-up
+        b.walking = false;
+        if (feet) b.yaw = WrapDeg(b.yaw + std::clamp(WrapDeg(YawTo(b.pos, *feet) - b.yaw), -120.f * dt, 120.f * dt));
+        SetClip(b, kLSuicide);
+        return;
+    }
+    if (!b.counted && !b.precharged && t >= kHuntCountMs) {   // after Suicide_Start has played out on the voice channel
+        b.counted = true;
+        HuntCue(b, kCueExpCount, static_cast<uint8_t>(Roll(0, 1)));
+    }
+    const bool onHim = feet && std::hypot(Dist2D(b.pos, *feet), b.pos.Z - feet->Z) <= kHuntBlastCm;
+    if (!b.precharged && (onHim || !feet || t >= kHuntWindMs + kHuntDashMs)) {
+        b.precharged = true;
+        b.walking = false;
+        b.nav = Nav{};
+        SetClip(b, kLShake);
+        HuntCue(b, kCueExpPre);
+        b.blowAt = now + kHuntPreMs;
+        b.blowWin = true;
+        UE_LOGI("hyperion_bots: HOST the hunter %u shakes -- %s, it goes off in %lld ms", b.id,
+                onHim ? "on its target" : feet ? "its sprint ran out" : "its target is gone", static_cast<long long>(kHuntPreMs));
+        return;
+    }
+    if (b.precharged || !feet) return;
+    Walk(b, *feet, kHuntSpeed, dt, now, false);
+    b.walking = true;
+    SetClip(b, kLSprint);
+    OpenDoors(b, now);
+}
+
+// HOST: the hunter EXP-Loader runs at its target (his feet) on the NavMesh, opening doors; stuck for a while, it
+// digistructs closer (Follow's catch-up); within kHuntArmCm its self-destruct starts (HuntArmed). Hit: it flinches.
 void Hunt(Bot& b, float dt, int64_t now) {
-    if (b.blowAt) return;
+    if (b.blowAt && !b.armAt) return;   // killed: it falls
     void* body = BodyOf(b.prey);
     FVector him{};
-    if (!body || !E::TryGetActorLocation(body, him)) {   // down or gone: it waits (the Tick sends it off after a minute)
+    const bool haveHim = body && E::TryGetActorLocation(body, him);
+    FVector feet{him.X, him.Y, him.Z - 90.f};
+    float gz = 0.f;
+    if (haveHim && JA::Ground(him, 50.f, 250.f, &gz, nullptr)) feet.Z = gz;
+    if (b.armAt) {   // armed: nothing stops it now but its death
+        HuntArmed(b, haveHim ? &feet : nullptr, dt, now);
+        return;
+    }
+    if (!haveHim) {   // down or gone: it waits (the Tick sends it off after a minute)
         if (!b.targetGoneAt) b.targetGoneAt = now;
         StandGuard(b, now);
         b.walking = false;
         return;
     }
     b.targetGoneAt = 0;
-    FVector feet{him.X, him.Y, him.Z - 90.f};
-    float gz = 0.f;
-    if (JA::Ground(him, 50.f, 250.f, &gz, nullptr)) feet.Z = gz;
-    if (std::hypot(Dist2D(b.pos, feet), b.pos.Z - feet.Z) <= kHuntBlastCm) {
-        b.blowAt = now;
-        b.blowWin = true;
-        UE_LOGI("hyperion_bots: HOST the hunter %u reached slot %u -- it blows", b.id, static_cast<unsigned>(b.prey));
+    if (now < b.flinchUntil) {   // a hit: HardFlinch where it stands
+        b.walking = false;
+        return;
+    }
+    const float d3 = std::hypot(Dist2D(b.pos, feet), b.pos.Z - feet.Z);
+    // the spotting bark: him in sight within kHuntSpotCm; once more after losing him past kHuntLoseCm
+    if (b.spotted && d3 > kHuntLoseCm) b.spotted = false;
+    if (!b.spotted && d3 <= kHuntSpotCm && d3 > kHuntArmCm &&
+        JA::Clear(FVector{b.pos.X, b.pos.Y, b.pos.Z + 180.f}, FVector{him.X, him.Y, him.Z + 40.f})) {
+        b.spotted = true;
+        b.nextBark = now + Roll(kBarkMinMs / 5, kBarkMaxMs / 5);
+        HuntCue(b, kCueExpSpot, static_cast<uint8_t>(Roll(0, 5)));
+        UE_LOGI("hyperion_bots: HOST the hunter %u spots slot %u %.0f m out", b.id, static_cast<unsigned>(b.prey), d3 / 100.f);
+    }
+    if (d3 <= kHuntArmCm) {
+        b.armAt = now;
+        b.walking = false;
+        b.nav = Nav{};
+        SetClip(b, kLSuicide);
+        HuntCue(b, kCueExpArm);
+        UE_LOGI("hyperion_bots: HOST the hunter %u is %.1f m from slot %u -- self-destruct sequence", b.id, d3 / 100.f,
+                static_cast<unsigned>(b.prey));
         return;
     }
     const bool stuck = b.blocked || (b.nav.at != 0 && !b.nav.ok);
@@ -1380,9 +1551,10 @@ void Hunt(Bot& b, float dt, int64_t now) {
                 d / 100.f, static_cast<unsigned>(b.prey), kHuntCatchCm / 100.f);
         return;
     }
-    Walk(b, feet, kHuntSpeed, dt, now, false);
+    const bool near = d3 <= kHuntNearCm;
+    Walk(b, feet, near ? kHuntNearSpeed : kHuntSpeed, dt, now, false);
     b.walking = true;
-    SetClip(b, kLWalk);
+    SetClip(b, near ? kLWalk : kLRun);
     OpenDoors(b, now);
     if (now >= b.nextServo) {
         b.nextServo = now + Roll(kServoMinMs / 2, kServoMaxMs / 2);
@@ -1396,7 +1568,11 @@ void BrainLoader(Bot& b, float dt, int64_t now) {
     if (b.nextServo == 0) b.nextServo = now + Roll(kServoMinMs, kServoMaxMs);
     if (now >= b.nextBark) {
         b.nextBark = now + (b.hunter ? Roll(kBarkMinMs / 5, kBarkMaxMs / 5) : Roll(kBarkMinMs, kBarkMaxMs));
-        if (!b.blowAt) HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
+        if (b.hunter) {   // its aggro chatter (vox_aggro), never over the self-destruct
+            if (!b.blowAt && !b.armAt) HostCue(b, kCueExpSpot, static_cast<uint8_t>(Roll(0, 5)));
+        } else {
+            HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
+        }
     }
     if (b.hunter) {
         Hunt(b, dt, now);
@@ -1560,6 +1736,7 @@ void Reveal(Bot& b, int64_t now, bool host) {
             b.busyUntil = now + static_cast<int64_t>(kLoaderClips[kLUnbox].seconds * 1000.f);
             b.huntUntil = b.busyUntil + kHuntMaxMs;
             b.hp = kHuntHp;
+            HuntCue(b, kCueExpSpawn, static_cast<uint8_t>(Roll(0, 3)));   // its spawn bark (Start_Aggro) as it unboxes
         } else if (b.item == N::kJackItemLoader) {
             b.mode = N::kJackCmdPatrol;
             SetClip(b, kLUnbox);
@@ -1581,6 +1758,18 @@ void Remove(uint32_t id, bool destroyed) {
     for (auto it = g_bots.begin(); it != g_bots.end(); ++it) {
         if (it->id != id) continue;
         if (it->revealed && !(destroyed && it->hunter)) coop::moonshot::Digistruct(it->pos);   // a blown hunter: no flash
+        if (g_fuseBot == id) {
+            HV::WorldStop(kStepChannel);
+            g_fuseBot = 0;
+        }
+        if (it->revealed && destroyed && it->hunter) {   // every peer: BL2's EXP blast (Suicide_Explode) and its tail
+            const FVector at{it->pos.X, it->pos.Y, it->pos.Z + 100.f};
+            if (HV::WorldPlay(kStepChannel, kExpSfx, HV::Event::Burst, -1, false, at.X, at.Y, at.Z, kExpBlastGain, 0) >= 0)
+                HV::WorldRange(kStepChannel, kExpBlastRangeCm);
+            const int tail = g_wheelBot == 0 ? kWheelChannel : kVoiceChannel;   // the wheel channel when no CL4P rolls
+            if (HV::WorldPlay(tail, kExpSfx, HV::Event::PowerDown, -1, false, at.X, at.Y, at.Z, kExpBlastGain, 0) >= 0)
+                HV::WorldRange(tail, kExpBlastRangeCm);
+        }
         if (g_wheelBot == id) {
             HV::WorldStop(kWheelChannel);
             g_wheelBot = 0;
@@ -1617,6 +1806,12 @@ namespace X = ue_wrap::explosion;
 void HunterEnd(Bot& b, bool blast, bool hurts) {
     const uint8_t target = b.prey;
     const uint32_t id = b.id;
+    bool caught = false;   // WIN: he is inside the blast as it goes off
+    if (blast && hurts) {
+        FVector him{};
+        if (void* body = BodyOf(target); body && E::TryGetActorLocation(body, him))
+            caught = std::hypot(Dist2D(him, b.pos), him.Z - (b.pos.Z + 100.f)) <= kHuntBlastRadius;
+    }
     if (blast) {
         if (X::ResolveNow(X::Cls::Explosion)) {
             const float loc[3] = {b.pos.X, b.pos.Y, b.pos.Z + 100.f}, rot[3] = {0.f, 0.f, 0.f}, scale[3] = {1.f, 1.f, 1.f};
@@ -1639,7 +1834,8 @@ void HunterEnd(Bot& b, bool blast, bool hurts) {
     p.result = blast ? 1 : 0;
     Send(p);
     Remove(id, blast);
-    coop::jack_calls::HostLoaderEnded(target, blast && hurts ? N::kJackCallLeadWin : N::kJackCallLeadDead);
+    UE_LOGI("hyperion_bots: HOST the hunter %u ended -- %s", id, caught ? "slot in the blast (WIN)" : "he lived (DEAD)");
+    coop::jack_calls::HostLoaderEnded(target, caught ? N::kJackCallLeadWin : N::kJackCallLeadDead);
 }
 
 // HOST: peer `senderSlot` hit hunter `id` (a left click in reach). kHuntHp hits: it falls and goes off harmlessly.
@@ -1657,12 +1853,20 @@ void HostHit(uint32_t id, int senderSlot) {
     if (now - b->lastHit < kHitGapMs) return;
     b->lastHit = now;
     --b->hp;
-    HostCue(*b, (g_rng() & 1) ? kCueServoUp : kCueServoDown);
-    b->nextPose = 0;
     UE_LOGI("hyperion_bots: HOST slot %d hits the hunter %u (%d left)", senderSlot, id, std::max(0, b->hp));
-    if (b->hp > 0) return;
+    if (b->hp > 0) {
+        HuntCue(*b, kCueExpHurt, static_cast<uint8_t>(Roll(0, 5)));
+        if (!b->armAt && now >= b->busyUntil) {   // not while armed or unboxing
+            b->flinchUntil = now + kHuntFlinchMs;
+            b->walking = false;
+            SetClip(*b, kLFlinch);
+        }
+        return;
+    }
+    HuntCue(*b, kCueExpDie, static_cast<uint8_t>(Roll(0, 5)));
     b->blowAt = now + kHuntDieMs;
     b->blowWin = false;
+    b->armAt = 0;   // a dead fuse: Hunt leaves it lying
     b->walking = false;
     b->busyUntil = 0;
     SetClip(*b, kLDeath);
@@ -2022,6 +2226,7 @@ uint32_t HostSendHunter(uint8_t target) {
     b.pos = b.land = land;
     b.yaw = b.landYaw = yaw;
     HV::WorldWarm(kSfx);
+    HV::WorldWarm(kExpSfx);
     coop::moonshot::Begin(b.id, land, yaw, 0);
     Send(DropOf(b, land, yaw));
     g_bots.push_back(b);
@@ -2193,6 +2398,7 @@ void OnWire(const N::JackShopPayload& p) {
         b.yaw = b.targetYaw = b.landYaw = p.yaw;
         HV::WorldWarm(kSfx);
         HV::WorldWarm(kClapSfx);
+        if (b.hunter) HV::WorldWarm(kExpSfx);
         g_bots.push_back(b);
         return;
     }
@@ -2210,6 +2416,7 @@ void OnWire(const N::JackShopPayload& p) {
             nb.hunter = p.flags == N::kJackModeHunt;
             HV::WorldWarm(kSfx);
             HV::WorldWarm(kClapSfx);
+            if (nb.hunter) HV::WorldWarm(kExpSfx);
             g_bots.push_back(nb);
             b = &g_bots.back();
         }
@@ -2292,7 +2499,7 @@ void Tick() {
             if (b.dieAt != 0 && now >= b.dieAt) ended.push_back(b.id);
             if (b.hunter) {
                 if (b.blowAt && now >= b.blowAt) hunterEnds.emplace_back(b.id, true);
-                else if (!b.blowAt && ((b.huntUntil && now >= b.huntUntil) ||
+                else if (!b.blowAt && !b.armAt && ((b.huntUntil && now >= b.huntUntil) ||
                                        (b.targetGoneAt && now - b.targetGoneAt >= kHuntNoTargetMs)))
                     hunterEnds.emplace_back(b.id, false);
             }
@@ -2313,6 +2520,7 @@ void Tick() {
         }
         ShowCopy(b);
         TickLamp(b, dark && b.mode != N::kJackCmdOff, dt);
+        TickFuse(b, now);
         TickSteps(b, now);
     }
     for (const auto& [id, blast] : hunterEnds)
