@@ -183,6 +183,23 @@ constexpr float kStepRangeCm = 2200.f;
 constexpr float kStepContactS[] = {0.034f, 0.532f};
 constexpr float kStepMinMoveCm = 25.f;        // less since the last contact: he is held (a wall), no step
 
+// ---- his bites and his flight (12-12: "no sound effects for his eating and his flying", kept subtle) ----
+// Kakarot has no Fat Buu eat or fly sound of his own, so both are Kakarot's field sounds (buu_event/scripts/
+// make_sfx.py): buu.chomp1..4.wav (the field meal's bites, pitched down) and buu.flyloop1.wav (the slow-flight wind,
+// its own seamless loop). Both at his copy on every peer, mod effects level, like his steps; nothing on the wire.
+// A chomp at each bob of the chew clip showing on the copy (kChewMs = three bobs of Sk4Loop2), kChompAtS into the bob.
+// The wind loops while he flies -- the float down, the landing, the float out of the base and the lift off -- faded
+// in and out, following him; it fades on past the visit's end like the music.
+constexpr int kChompChannel = 16, kFlyChannel = 17;   // hero_voice's world channels (kWorldChannels)
+constexpr float kChompGain = 0.3f;
+constexpr float kChompRangeCm = 1500.f;
+constexpr float kChompAtS = 0.1f;
+constexpr int64_t kChompsPerChew = 3;
+constexpr float kMouthAboveFeet = 190.f;
+constexpr float kFlyGain = 0.22f;
+constexpr float kFlyRangeCm = 6000.f;          // he comes down from ~26 m over the roof
+constexpr int64_t kFlyFadeInMs = 800, kFlyFadeOutMs = 1200;
+
 // ---- his music (Kam 12-11: "(40% Volume to not over power Dialoge) For when Buu appears... and Dogsong when he
 // starts to walk for food") ----
 // perfect_cell's music (a SleepLoop world clip, world-wide, looping, WorldGain fades), on channels of its own so it
@@ -368,6 +385,8 @@ struct Copy {
     int64_t walkFrom = 0;         // this peer's clock when the walk clip started on the copy; 0: not walking
     int64_t stepsDone = 0;        // foot contacts of this walk so far
     Pt stepFrom{};                // where the last contact was
+    int64_t chewFrom = 0;         // this peer's clock when the chew clip started on the copy; 0: not chewing
+    int64_t chompsDone = 0;       // bobs of this chew so far
     coop::visitor_body::Body body;   // Kam 12-11: his capsule, on while he stands on the ground
 };
 Copy g_c;
@@ -1492,6 +1511,62 @@ void TickSteps() {
         HV::WorldRange(kStepChannel, kStepRangeCm);
 }
 
+// Every peer: a chomp at each bob of the chew clip showing on its copy (see kChompChannel).
+void TickChomp() {
+    if (g_c.chewFrom == 0 || g_c.shownClip != kChew || !ActorLive()) return;
+    const double c = static_cast<double>(NowMs() - g_c.chewFrom) / 1000.0 * kClipDefs[kChew].rate;
+    if (c < kChompAtS) return;
+    const int64_t n = static_cast<int64_t>(std::floor((c - kChompAtS) / kClipDefs[kChew].seconds)) + 1;
+    if (n <= g_c.chompsDone) return;
+    g_c.chompsDone = n;
+    if (n > kChompsPerChew) return;
+    if (HV::WorldPlay(kChompChannel, kBuuSfx, HV::Event::Chomp, -1, false, g_c.pos.x, g_c.pos.y,
+                      g_c.pos.z + kMouthAboveFeet, kChompGain, 0) >= 0)
+        HV::WorldRange(kChompChannel, kChompRangeCm);
+}
+
+// Every peer: the flight wind while his copy flies (see kFlyChannel). Kept apart from g_c, like the music, so the
+// fade outlives the visit's end (EndLocal).
+struct FlyTrack { bool on = false; int64_t from = 0, fadeFrom = 0; };
+FlyTrack g_fly;
+
+bool Flying() {
+    if (!g_c.active || !ActorLive()) return false;
+    switch (g_c.phase) {
+    case kPhDescend:
+    case kPhFlyUp: return true;
+    case kPhApproach: return g_c.shownClip == kFloatDown;   // his landing
+    case kPhLeave: return g_c.shownClip == kFloatF;         // floating out from the porch
+    default: return false;
+    }
+}
+
+void TickFly(int64_t now) {
+    if (Flying()) {
+        g_fly.fadeFrom = 0;
+        if (g_fly.from == 0) g_fly.from = now;
+        const float k = std::min(1.f, static_cast<float>(now - g_fly.from) / static_cast<float>(kFlyFadeInMs));
+        const float z = g_c.pos.z + kChestAboveFeet;
+        if (!HV::WorldPlaying(kFlyChannel)) {
+            g_fly.on = HV::WorldPlay(kFlyChannel, kBuuSfx, HV::Event::FlyLoop, 0, false, g_c.pos.x, g_c.pos.y, z,
+                                     kFlyGain * k, 0) >= 0;
+            if (g_fly.on) HV::WorldRange(kFlyChannel, kFlyRangeCm);
+            return;
+        }
+        g_fly.on = true;
+        HV::WorldMove(kFlyChannel, g_c.pos.x, g_c.pos.y, z);
+        HV::WorldGain(kFlyChannel, kFlyGain * k);
+        return;
+    }
+    g_fly.from = 0;
+    if (!g_fly.on) return;
+    if (g_fly.fadeFrom == 0) g_fly.fadeFrom = now;
+    const float k = 1.f - static_cast<float>(now - g_fly.fadeFrom) / static_cast<float>(kFlyFadeOutMs);
+    if (k > 0.f) { HV::WorldGain(kFlyChannel, kFlyGain * k); return; }
+    HV::WorldStop(kFlyChannel);
+    g_fly = FlyTrack{};
+}
+
 // Every peer: his music (see kThemeChannel). Kept apart from g_c so a fade outlives the visit's end (EndLocal).
 struct Track { bool on = false; int64_t from = 0, fadeFrom = 0, fadeInMs = 0; };
 Track g_theme, g_dog;
@@ -1573,9 +1648,12 @@ void TickCopy(int64_t dtMs, bool host) {
             g_c.walkFrom = started && g_c.clip == kWalk ? NowMs() : 0;
             g_c.stepsDone = 0;
             g_c.stepFrom = g_c.pos;
+            g_c.chewFrom = started && g_c.clip == kChew ? NowMs() : 0;
+            g_c.chompsDone = 0;
         }
     }
     TickSteps();
+    TickChomp();
     if (g_c.placedVoice) HV::ChatMoveAt(g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet);
 }
 
@@ -2342,6 +2420,7 @@ void Install(coop::net::Session* session) { g_session.store(session, std::memory
 void Tick() {
     HV::SetStory("buu", g_c.active);   // hero_voice's story priority: his visit owns the voices while it runs
     TickMusic(NowMs());                // before every early return: a fade goes on past the visit's end
+    TickFly(NowMs());                  // the same for his flight wind
     auto* s = Sess();
     if (!s) return;
     const int64_t now = NowMs();
