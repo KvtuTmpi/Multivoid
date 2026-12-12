@@ -8,6 +8,7 @@
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/reflection.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <map>
@@ -151,8 +152,9 @@ bool ApplySkinToBody(void* mainPlayerActor, const std::string& name, void* nativ
         for (void* comp : comps) {
             if (!comp) continue;
             if (E::SetSkeletalMesh(comp, nativeMesh)) ++done;
-            // Clear a previous skin's MID override so kel renders its own material.
-            E::SetComponentMaterial(comp, 0, nullptr);
+            // Clear a previous skin's MID overrides (every slot: the Link skin has two) so kel renders its own material.
+            const int32_t slots = (std::min)(4, (std::max)(1, E::GetComponentNumMaterials(comp)));
+            for (int32_t i = 0; i < slots; ++i) E::SetComponentMaterial(comp, i, nullptr);
         }
         UE_LOGI("client_model: %p -> native dr_kel body (%d/2 slots, material override cleared)",
                 mainPlayerActor, done);
@@ -189,11 +191,16 @@ bool ApplySkinToBody(void* mainPlayerActor, const std::string& name, void* nativ
     void* tex = GetSkinTexture(name);
     for (void* comp : comps) {
         if (!comp) continue;
-        if (tex) {
-            void* mid = E::CreateDynamicMaterialInstance(comp, 0);
-            if (mid && E::SetTextureParameterValue(mid, L"tex", tex)) ++bound;
-        } else {
-            E::SetComponentMaterial(comp, 0, nullptr);
+        // Every slot of a pak skin is inst_kel4_body on the one atlas (ue_mat.py); the Link skin's slot 1 is its
+        // baked sword hilt, which link_sword hides while the sword is drawn (LINK-HILT 12-11). Capped at 4.
+        const int32_t slots = (std::min)(4, (std::max)(1, E::GetComponentNumMaterials(comp)));
+        for (int32_t i = 0; i < slots; ++i) {
+            if (tex) {
+                void* mid = E::CreateDynamicMaterialInstance(comp, i);
+                if (mid && E::SetTextureParameterValue(mid, L"tex", tex) && i == 0) ++bound;
+            } else {
+                E::SetComponentMaterial(comp, i, nullptr);
+            }
         }
     }
     UE_LOGI("client_model: %p -> skin '%s' (mesh %d/2 slots, %s)",

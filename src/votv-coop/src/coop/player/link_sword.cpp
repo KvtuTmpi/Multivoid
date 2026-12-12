@@ -13,6 +13,7 @@
 
 #include "coop/comms/chat_feed.h"
 #include "coop/input/input_owner.h"
+#include "coop/player/client_model.h"
 #include "coop/player/hand_item.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/local_body.h"
@@ -104,6 +105,14 @@ constexpr bool kAttachedSheaths = false;
 // older pak without the montage keeps the round-4 sword in the right fist.
 constexpr const wchar_t* kHoldMontagePath = L"/Game/Mods/VOTVCoop/link_hold_tp.link_hold_tp";
 constexpr const wchar_t* kOotHandPath = L"/Game/Mods/VOTVCoop/link_sword/SM_LinkHandSword.SM_LinkHandSword";
+// LINK-HILT (12-11, "hide the Master Sword hilt baked into the back sheath while drawn"): the Link skin carries the baked
+// hilt (OoT's guard + pommel tris) in its material slot 1 (link_sword\model\build_skin_hilt.py). While the sword is drawn
+// that slot on both body meshes gets this masked, opacity-0 material (draws nothing, no shadow); on sheathe the slot
+// gets the skin's atlas MID back, as client_model::ApplySkinToBody makes it. Peers follow the synced drawn state (the
+// hand lane's mirror prop). An older one-slot skin pak has no slot 1: nothing happens.
+constexpr const wchar_t* kHiltHiddenPath = L"/Game/Mods/VOTVCoop/link_sword/M_LinkHiltHidden.M_LinkHiltHidden";
+constexpr int32_t kHiltSlot = 1;
+constexpr int64_t kHiltCheckMs = 500;     // re-asserted this often (a skin re-apply or a hurt flash rewrites the slot)
 constexpr int64_t kSlashMs = 600;         // the slash take's length (normal_kiru + _end, 13 OoT frames at 20 fps)
 constexpr int64_t kBandCheckMs = 400;     // how often the stance's walk/run take is checked against the puppet's speed
 constexpr int64_t kHoldRetryMs = 10000;   // a missing montage: the load is tried again this often
@@ -454,6 +463,7 @@ void PutAway(void* me, bool sound, bool reselect, const char* why) {
 
 struct CachedMesh { const wchar_t* path; void* obj = nullptr; int32_t idx = -1; bool warned = false; };
 CachedMesh g_full{kSheathFullPath}, g_empty{kSheathEmptyPath}, g_handSword{kHandSwordPath}, g_ootHand{kOotHandPath};
+CachedMesh g_hiltHidden{kHiltHiddenPath};   // a material, loaded the same way
 
 void* MeshOf(CachedMesh& m) {
     if (m.obj && R::IsLiveByIndex(m.obj, m.idx)) return m.obj;
@@ -479,6 +489,8 @@ struct Rig {
     int64_t posAt = 0;
     float speed = 0.f;         // smoothed ground speed, cm/s
     int64_t logAt = 0;         // the once-a-second montage position line
+    int hiltDrawn = -1;        // LINK-HILT: the drawn state the hilt slot was last set for (-1: not yet)
+    int64_t hiltAt = 0;
 };
 Rig g_rigs[coop::players::kMaxPeers + 1];   // by peer slot; [kMaxPeers] is the own body
 void* g_hiddenMirror[coop::players::kMaxPeers] = {};
@@ -825,8 +837,40 @@ void TickHold(Rig& r, void* montage, bool drawn, int64_t now) {
     r.band = 0;
 }
 
+// LINK-HILT: the baked hilt (skin slot 1) hidden on both body meshes while drawn, the skin's atlas back on sheathe.
+// Checked on a drawn edge and every kHiltCheckMs; a write only when the slot is not what the state wants.
+void TickHilt(Rig& r, void* owner, bool drawn, const std::string& skin, int64_t now) {
+    if (r.hiltDrawn == (drawn ? 1 : 0) && now - r.hiltAt < kHiltCheckMs) return;
+    const bool edge = r.hiltDrawn != (drawn ? 1 : 0);
+    r.hiltDrawn = drawn ? 1 : 0;
+    r.hiltAt = now;
+    void* hidden = MeshOf(g_hiltHidden);
+    if (!hidden) return;   // link_sword.pak without it: warned once by MeshOf
+    namespace Pup = ue_wrap::puppet;
+    void* comps[2] = { Pup::GetMeshPlayerVisibleComponent(owner), Pup::GetNativeBodyMeshComponent(owner) };
+    int slots = 0, wrote = 0;
+    for (void* comp : comps) {
+        void* cur = comp ? E::GetComponentMaterial(comp, kHiltSlot) : nullptr;
+        if (!cur) continue;   // no slot 1: an older one-slot Link skin pak
+        ++slots;
+        if (drawn) {
+            if (cur != hidden && E::SetComponentMaterial(comp, kHiltSlot, hidden)) ++wrote;
+        } else if (cur == hidden) {
+            // As ApplySkinToBody makes it: the mesh's own inst_kel4_body, then a MID of it with the skin's atlas.
+            E::SetComponentMaterial(comp, kHiltSlot, nullptr);
+            void* mid = E::CreateDynamicMaterialInstance(comp, kHiltSlot);
+            void* tex = coop::client_model::GetSkinTexture(skin);
+            if (mid && tex && E::SetTextureParameterValue(mid, L"tex", tex)) ++wrote;
+            else UE_LOGW("link_sword: hilt slot on %p restored without the skin atlas (mid %p, tex %p)", comp, mid, tex);
+        }
+    }
+    if (edge || wrote)
+        UE_LOGI("link_sword: back-sheath hilt %s on %p (%d/%d body meshes have the hilt slot, %d written)",
+                drawn ? "hidden" : "shown", owner, slots, 2, wrote);
+}
+
 // One body: nothing unless it is a Link; else the sheath that matches the sword, and (a peer's) the sword in hand.
-void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, int64_t now) {
+void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, const std::string& skin, int64_t now) {
     void* body = link && owner && R::IsLive(owner) ? BodyOf(owner) : nullptr;
     if (!body) { if (r.owner) DropRig(r); return; }
     if (owner != r.owner || body != r.body || !R::IsLiveByIndex(r.body, r.bodyIdx)) {
@@ -834,7 +878,9 @@ void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, int64_t
         r.owner = owner; r.ownerIdx = R::InternalIndexOf(owner);
         r.body = body; r.bodyIdx = R::InternalIndexOf(body);
         r.failAt = 0;
+        r.hiltDrawn = -1;   // a new body: its hilt slot is checked at once
     }
+    TickHilt(r, owner, drawn, skin, now);
     const bool needSheaths = kAttachedSheaths && (!PartLive(r.full) || !PartLive(r.empty));
     void* hold = handSword ? HoldMontage(now) : nullptr;
     const bool oot = hold && MeshOf(g_ootHand);
@@ -881,9 +927,10 @@ void TickRigs(void* me, bool localLink, int64_t now) {
                 g_hiddenMirror[s] = nullptr;
             }
         }
-        TickRig(g_rigs[s], actor, link, drawn, drawn, now);
+        TickRig(g_rigs[s], actor, link, drawn, drawn, link ? coop::player_handshake::SkinForSlot(s) : std::string(), now);
     }
-    TickRig(g_rigs[coop::players::kMaxPeers], me, localLink, g_sword != nullptr || g_pryCrowbar != nullptr, false, now);
+    TickRig(g_rigs[coop::players::kMaxPeers], me, localLink, g_sword != nullptr || g_pryCrowbar != nullptr, false,
+            localLink ? coop::local_body::LocalSkinName() : std::string(), now);
 }
 
 // --- what the hand holds before a draw (Kam 12-11: a carried suitcase was lost) ----------------------------------

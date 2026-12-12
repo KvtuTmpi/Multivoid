@@ -131,6 +131,16 @@ bool ResolveSetMaterialFn() {
     return g_setMaterialFn != nullptr;
 }
 
+void* g_getNumMaterialsFn = nullptr;
+void* g_getMaterialFn = nullptr;
+
+bool ResolveGetMaterialFns() {
+    if (!g_primCompClass) g_primCompClass = R::FindClass(L"PrimitiveComponent");
+    if (g_primCompClass && !g_getNumMaterialsFn) g_getNumMaterialsFn = R::FindFunction(g_primCompClass, L"GetNumMaterials");
+    if (g_primCompClass && !g_getMaterialFn) g_getMaterialFn = R::FindFunction(g_primCompClass, L"GetMaterial");
+    return g_getNumMaterialsFn && g_getMaterialFn;
+}
+
 }  // namespace
 
 bool TryGetComponentLocation(void* component, FVector& out) {
@@ -367,6 +377,22 @@ bool SetComponentMaterial(void* component, int32_t elementIndex, void* material)
     f.Set<int32_t>(L"ElementIndex", elementIndex);
     f.Set<void*>(L"Material", material);
     return Call(component, f);
+}
+
+int32_t GetComponentNumMaterials(void* component) {
+    if (!component || !R::IsLive(component) || !ResolveGetMaterialFns()) return 0;
+    ParamFrame f(g_getNumMaterialsFn);
+    return Call(component, f) ? f.Get<int32_t>(L"ReturnValue") : 0;
+}
+
+void* GetComponentMaterial(void* component, int32_t elementIndex) {
+    if (!component || !R::IsLive(component) || !ResolveGetMaterialFns()) return nullptr;
+    if (elementIndex < 0 || elementIndex >= GetComponentNumMaterials(component)) return nullptr;
+    ParamFrame f(g_getMaterialFn);
+    f.Set<int32_t>(L"ElementIndex", elementIndex);
+    if (!Call(component, f)) return nullptr;
+    void* m = f.Get<void*>(L"ReturnValue");
+    return m && R::IsLive(m) ? m : nullptr;
 }
 
 

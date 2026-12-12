@@ -103,6 +103,11 @@ bool SetComponentMobility(void* sceneComponent, uint8_t mobility);
 // how the skin lanes drop an override. Game thread.
 bool SetComponentMaterial(void* primitiveComponent, int32_t elementIndex, void* material);
 
+// UPrimitiveComponent::GetNumMaterials / GetMaterial (the override when one is set, else the mesh's own): 0 / null
+// when the component or the call does not resolve, or `elementIndex` is past the mesh's slots. Game thread.
+int32_t GetComponentNumMaterials(void* primitiveComponent);
+void* GetComponentMaterial(void* primitiveComponent, int32_t elementIndex);
+
 
 // UActorComponent::K2_DestroyComponent (`contextObject` = the owning actor, for the engine's auth
 // check). Game thread.
