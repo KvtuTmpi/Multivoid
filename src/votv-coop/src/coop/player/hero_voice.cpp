@@ -7,6 +7,7 @@
 #include "coop/net/session.h"
 #include "coop/player/local_body.h"
 #include "coop/player/ki_fx.h"
+#include "coop/player/link_sword.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/puppet_events.h"
 #include "coop/player/puppet_punch.h"
@@ -1441,6 +1442,8 @@ void Tick() {
                         coop::puppet_punch::PlayPunch(rp->GetActor(), heavy);
                     coop::puppet_punch::QueueDust(static_cast<uint8_t>(i), heavy);   // and its dust, where it lands
                 }
+                // Link's swing is seen too: his puppet slashes with OoT's own forward slash (link_sword).
+                if (k - 1 == kSwSwing) coop::link_sword::OnPeerSwing(static_cast<uint8_t>(i));
                 // Goku's change is seen too: the Rage starts the ki windstorm on their puppet, the Burst bursts it.
                 if (k - 1 == kRage || k - 1 == kBurst) {
                     if (coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(static_cast<uint8_t>(i))) {

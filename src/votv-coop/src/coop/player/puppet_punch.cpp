@@ -20,6 +20,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <string>
 
 namespace coop::puppet_punch {
 namespace {
@@ -250,6 +251,62 @@ void PlayPunch(void* puppetActor, bool heavy) {
         UE_LOGI("puppet_punch: %s punch on puppet %p speed %.0f -> %ls, %d body(ies) (anims %p %p)",
                 heavy ? "heavy" : "light", puppetActor, speed, usedMoving ? movingName : (heavy ? L"heavy" : L"light"),
                 played, a1, a2);
+    }
+}
+
+int SpeedBand(void* puppetActor) {
+    if (!puppetActor || !R::IsLive(puppetActor)) return 0;
+    const ue_wrap::FVector v = ue_wrap::engine::GetActorVelocity(puppetActor);
+    const float speed = std::sqrt(v.X * v.X + v.Y * v.Y);
+    return speed >= kRunMin ? 2 : speed >= kWalkMin ? 1 : 0;
+}
+
+bool PlayTake(void* puppetActor, void* montage, const wchar_t* base) {
+    UE_ASSERT_GAME_THREAD("puppet_punch::PlayTake");
+    if (!puppetActor || !R::IsLive(puppetActor) || !montage || !base) return false;
+    if (coop::players::Registry::Get().IsLocal(puppetActor)) return false;
+    if (!ResolveFns()) return false;
+    const int band = SpeedBand(puppetActor);
+    const std::wstring movingName = std::wstring(base) + (band == 2 ? L"_run" : L"_walk");
+    const R::FName section = ue_wrap::fname_utils::StringToFName(base);
+    const R::FName moving = ue_wrap::fname_utils::StringToFName(movingName.c_str());
+    void* visible = ue_wrap::puppet::GetSkeletalMeshComponent(puppetActor);
+    void* slot = ue_wrap::puppet::GetNativeBodyMeshComponent(puppetActor);
+    void* a1 = AnimOf(visible);
+    void* a2 = slot != visible ? AnimOf(slot) : nullptr;
+    bool used = false;
+    int played = 0;
+    if (a1 && PlayOn(a1, montage, band ? &moving : nullptr, section, used)) ++played;
+    if (a2 && a2 != a1 && PlayOn(a2, montage, band ? &moving : nullptr, section, used)) ++played;
+    return played > 0;
+}
+
+bool IsTakePlaying(void* puppetActor, void* montage) {
+    static void* s_isPlaying = nullptr;
+    if (!s_isPlaying) if (void* c = R::FindClass(L"AnimInstance")) s_isPlaying = R::FindFunction(c, L"Montage_IsPlaying");
+    if (!s_isPlaying || !puppetActor || !R::IsLive(puppetActor) || !montage) return false;
+    void* a = AnimOf(ue_wrap::puppet::GetSkeletalMeshComponent(puppetActor));
+    if (!a) return false;
+    ue_wrap::ParamFrame f(s_isPlaying);
+    if (!f.valid()) return false;
+    f.Set<void*>(L"Montage", montage);
+    return ue_wrap::Call(a, f) && f.Get<bool>(L"ReturnValue");
+}
+
+void StopTake(void* puppetActor, void* montage, float blendOut) {
+    static void* s_stop = nullptr;
+    if (!s_stop) if (void* c = R::FindClass(L"AnimInstance")) s_stop = R::FindFunction(c, L"Montage_Stop");
+    if (!s_stop || !puppetActor || !R::IsLive(puppetActor) || !montage) return;
+    void* visible = ue_wrap::puppet::GetSkeletalMeshComponent(puppetActor);
+    void* slot = ue_wrap::puppet::GetNativeBodyMeshComponent(puppetActor);
+    void* anims[2] = {AnimOf(visible), slot != visible ? AnimOf(slot) : nullptr};
+    for (void* a : anims) {
+        if (!a) continue;
+        ue_wrap::ParamFrame f(s_stop);
+        if (!f.valid()) continue;
+        f.Set<float>(L"InBlendOutTime", blendOut);
+        f.Set<void*>(L"Montage", montage);
+        ue_wrap::Call(a, f);
     }
 }
 

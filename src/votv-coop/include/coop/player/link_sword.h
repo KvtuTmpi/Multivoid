@@ -36,4 +36,8 @@ struct Hud {
 };
 Hud GetHud();   // any thread
 
+// (c) A peer's swing cue (hero_voice kSwSwing): their Link puppet plays OoT's forward slash (link_hold_tp "slash") when
+// it holds the drawn sword. Game thread.
+void OnPeerSwing(uint8_t slot);
+
 }  // namespace coop::link_sword

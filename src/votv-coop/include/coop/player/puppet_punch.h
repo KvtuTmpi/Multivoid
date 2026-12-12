@@ -27,4 +27,15 @@ void QueueDust(uint8_t slot, bool heavy);
 // Every frame, game thread: the dust that is due.
 void Tick();
 
+// Any third-person montage on the Kel skeleton played the way the punch is (reused by link_sword for Link's OoT stance
+// and slash): `base` or, for a moving puppet, "<base>_walk" / "<base>_run" (the same speed bands), on both rendered
+// bodies. False when nothing played (no anim instance, the montage refused). Never the local player's body. Game thread.
+bool PlayTake(void* puppetActor, void* montage, const wchar_t* base);
+// The take band PlayTake would pick now: 0 standing, 1 walking, 2 running.
+int SpeedBand(void* puppetActor);
+// Is `montage` playing on the puppet's visible body.
+bool IsTakePlaying(void* puppetActor, void* montage);
+// Stops `montage` on both bodies (blend out `blendOut` s).
+void StopTake(void* puppetActor, void* montage, float blendOut);
+
 }  // namespace coop::puppet_punch
