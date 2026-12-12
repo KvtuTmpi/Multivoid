@@ -13,6 +13,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -27,6 +28,7 @@
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/world/economy.h"
 #include "ue_wrap/world/store_catalog.h"
+#include "ui/input_focus.h"
 
 #include <windows.h>
 
@@ -70,6 +72,8 @@ constexpr ItemDef kItems[] = {
     {N::kJackItemLoader, "Hyperion Loader", "Patrols the base for 20 minutes. No guns.", 60},
 };
 constexpr int kItemCount = static_cast<int>(sizeof(kItems) / sizeof(kItems[0]));
+constexpr int kBossRow = kItemCount;          // "The Boss" (jack_calls): after the stock
+constexpr int kMenuRows = kItemCount + 1;
 constexpr float kClaimSlackCm = 600.f;
 constexpr int64_t kWaitMs = 5000;       // a buy the host never answered: given up
 constexpr float kStatusS = 4.f;
@@ -203,7 +207,7 @@ void PublishHud() {
     Hud h;
     h.open = g_open;
     h.sel = g_sel;
-    h.count = kItemCount;
+    h.count = kMenuRows;
     const int64_t now = NowMs();
     for (int i = 0; i < kItemCount && i < 2; ++i) {
         const ItemDef& d = kItems[i];
@@ -215,6 +219,15 @@ void PublishHud() {
         const int64_t left = g_localCoolUntil[d.id] - now;
         it.cooldownS = left > 0 ? static_cast<float>(left) / 1000.f : 0.f;
         it.out = coop::hyperion_bots::CountOwned(d.id, LocalSlot()) > 0;
+    }
+    {
+        const coop::jack_calls::Boss b = coop::jack_calls::GetBoss();
+        HudItem& it = h.items[kBossRow];
+        it.boss = true;
+        std::snprintf(it.name, sizeof(it.name), "The Boss");
+        it.bossState = b.inCall ? 3 : b.ringing ? (b.canAnswer ? 1 : 2) : 0;
+        it.enabled = b.canAnswer;
+        it.rangeM = b.rangeM;
     }
     int32_t pts = 0;
     h.pointsKnown = g_open && ue_wrap::economy::ReadPoints(&pts);
@@ -233,6 +246,7 @@ void OpenMenu() {
     if (g_open) return;
     g_open = true;
     g_openFlag.store(true, std::memory_order_release);
+    if (coop::jack_calls::GetBoss().ringing) g_sel = kBossRow;   // a call rings: The Boss is picked
     HV::WorldWarm(kUiSfx);
     Ui(kSndOpen);
     UE_LOGI("jack_echo_shop: the ECHO is open");
@@ -358,6 +372,16 @@ void HostBuy(uint8_t slot, const N::JackShopPayload& in) {
 }
 
 void Buy() {
+    if (g_sel == kBossRow) {   // The Boss: answers a ringing call (greyed out otherwise)
+        if (coop::jack_calls::Answer()) {
+            CloseMenu("answered The Boss", false);   // the ECHO's own open blip plays
+        } else {
+            Ui(kSndBack);
+            const coop::jack_calls::Boss b = coop::jack_calls::GetBoss();
+            UE_LOGI("jack_echo_shop: The Boss is greyed out (%s)", b.ringing ? "someone is in voice range" : "no call");
+        }
+        return;
+    }
     if (g_sel < 0 || g_sel >= kItemCount) return;
     const ItemDef& d = kItems[g_sel];
     const int64_t now = NowMs();
@@ -425,6 +449,7 @@ Hud GetHud() {
 void Install(N::Session* s) {
     g_session.store(s, std::memory_order_release);
     coop::hyperion_bots::SetSession(s);
+    coop::jack_calls::SetSession(s);
 }
 
 bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam) {
@@ -478,8 +503,8 @@ void Tick() {
         switch (k) {
         case kActToggle: if (g_open) CloseMenu("Q", true); else OpenMenu(); break;
         case kActClose:  CloseMenu("Esc", true); break;
-        case kActUp:     if (g_open) { g_sel = (g_sel + kItemCount - 1) % kItemCount; Ui(kSndNav); } break;
-        case kActDown:   if (g_open) { g_sel = (g_sel + 1) % kItemCount; Ui(kSndNav); } break;
+        case kActUp:     if (g_open) { g_sel = (g_sel + kMenuRows - 1) % kMenuRows; Ui(kSndNav); } break;
+        case kActDown:   if (g_open) { g_sel = (g_sel + 1) % kMenuRows; Ui(kSndNav); } break;
         case kActBuy:    if (g_open) Buy(); break;
         default: break;
         }
@@ -490,7 +515,14 @@ void Tick() {
         Ui(kSndBack);
         Status("Hyperion didn't answer. Try again.", true);
     }
+    // a left click on Jack's hunter EXP-Loader (any hero; the bots' Tick knows which one is aimed at)
+    const bool lmb = !g_open && ui::input_focus::IsOurWindowForeground() && !ui::input_focus::IsOverlayCapturingText() &&
+                     (::GetAsyncKeyState(VK_LBUTTON) & 0x8000) != 0;
+    static bool s_lmbWas = false;
+    if (lmb && !s_lmbWas) coop::hyperion_bots::OnAttackClick();
+    s_lmbWas = lmb;
     coop::hyperion_bots::Tick();
+    coop::jack_calls::Tick();
     PublishHud();
 }
 
@@ -500,6 +532,7 @@ void OnDisconnect() {
     for (auto& row : g_hostCoolUntil)
         for (int64_t& t : row) t = 0;
     coop::hyperion_bots::OnDisconnect();
+    coop::jack_calls::OnDisconnect();
 }
 
 void OnReliable(const N::JackShopPayload& p, int senderSlot) {
@@ -514,7 +547,14 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
         if (!host) ApplyResult(p);
         break;
     case N::kJackOpCommand:
+    case N::kJackOpHit:   // a hit on the hunter EXP-Loader (jack_calls' missed call)
         if (host) coop::hyperion_bots::OnCommand(p, senderSlot);
+        break;
+    case N::kJackOpCallRing:
+    case N::kJackOpCallReply:
+    case N::kJackOpCallLine:
+    case N::kJackOpCallLoader:
+        coop::jack_calls::OnReliable(p, senderSlot);   // Real Jack calls Tim (it sorts host / client itself)
         break;
     case N::kJackOpDrop:
     case N::kJackOpPose:

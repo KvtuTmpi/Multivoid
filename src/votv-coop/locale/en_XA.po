@@ -741,8 +741,14 @@ msgstr ""
 "[[Hurt, death and jump shouts of hero skins. Local preference\n"
 "(voice.hero_enabled, voice.hero_volume).]]"
 
+msgid "Hyperion HQ, private line"
+msgstr "[[Hyperion HQ, private line]]"
+
 msgid "ID"
 msgstr "[[ID]]"
+
+msgid "INCOMING CALL - [Enter] Answer"
+msgstr "[[INCOMING CALL - [Enter] Answer]]"
 
 msgid "In winter the lake and the river stay liquid instead of freezing over, so swimming and boats work as in the other seasons. The snow, the winter wind and the Krampus stay. Off: the water freezes in winter as the game has it. On by default."
 msgstr "[[In winter the lake and the river stay liquid instead of freezing over, so swimming and boats work as in the other seasons. The snow, the winter wind and the Krampus stay. Off: the water freezes in winter as the game has it. On by default.]]"
@@ -758,6 +764,13 @@ msgstr "[[Interface]]"
 
 msgid "Items"
 msgstr "[[Items]]"
+
+#, c-format
+msgid "Jack is calling - get %d m from everyone to answer"
+msgstr "[[Jack is calling - get %d m from everyone to answer]]"
+
+msgid "Jack's EXP-Loader!   [Left click] hit it"
+msgstr "[[Jack's EXP-Loader!   [Left click] hit it]]"
 
 #, c-format
 msgid "Joined %1$s's game"
@@ -939,6 +952,9 @@ msgstr "[[No answer from the host.]]"
 msgid "No banned players."
 msgstr "[[No banned players.]]"
 
+msgid "No incoming call"
+msgstr "[[No incoming call]]"
+
 msgid "No microphone -- voice is receive-only."
 msgstr "[[No microphone -- voice is receive-only.]]"
 
@@ -991,6 +1007,9 @@ msgstr "[[Off by default; persists across sessions.]]"
 
 msgid "Offline (seen before)"
 msgstr "[[Offline (seen before)]]"
+
+msgid "On the line with Jack"
+msgstr "[[On the line with Jack]]"
 
 msgid "Online"
 msgstr "[[Online]]"
@@ -1498,6 +1517,9 @@ msgstr "[[That text is too long.]]"
 
 msgid "That's your own server -- you're already hosting it."
 msgstr "[[That's your own server -- you're already hosting it.]]"
+
+msgid "The Boss"
+msgstr "[[The Boss]]"
 
 msgid "The ban file has entries this version cannot read, so bans made now last until the server stops. See the log."
 msgstr "[[The ban file has entries this version cannot read, so bans made now last until the server stops. See the log.]]"

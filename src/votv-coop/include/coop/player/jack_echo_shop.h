@@ -45,12 +45,18 @@ struct HudItem {
     int   price = 0;           // points; 0: not priced yet
     float cooldownS = 0.f;     // seconds left, 0: ready
     bool  out = false;         // one is already out
+    // "The Boss" (Kam 12-12, coop/player/jack_calls): the real Jack's ECHO call, greyed out unless he is calling and
+    // nobody is within the voice range. Not a buy: Enter answers.
+    bool  boss = false;
+    bool  enabled = true;      // false: greyed out, Enter does nothing
+    uint8_t bossState = 0;     // 0 no call, 1 ringing (answerable), 2 ringing but someone is in voice range, 3 on the line
+    int   rangeM = 48;         // the voice range, m
 };
 struct Hud {
     bool    open = false;
     int     sel = 0;
     int     count = 0;
-    HudItem items[2];
+    HudItem items[3];          // the two Moonshot items, then The Boss
     int     points = 0;
     bool    pointsKnown = false;
     char    status[128] = {};  // the last answer ("Delivery inbound!", "Not enough points")

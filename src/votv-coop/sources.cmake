@@ -177,6 +177,7 @@ set(VOTVCOOP_SOURCES
     src/coop/player/link_ocarina_host.cpp
     src/coop/player/link_bag.cpp
     src/coop/player/link_sword.cpp
+    src/coop/player/jack_calls.cpp
     src/coop/player/jack_echo_shop.cpp
     src/coop/items/order_queue_sync.cpp
     src/coop/world/firefly_sync.cpp

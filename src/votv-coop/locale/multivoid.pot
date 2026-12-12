@@ -920,8 +920,16 @@ msgid ""
 "(voice.hero_enabled, voice.hero_volume)."
 msgstr ""
 
+#: src/ui/jack_echo_hud.cpp
+msgid "Hyperion HQ, private line"
+msgstr ""
+
 #: src/ui/admin_panel.cpp src/ui/scoreboard.cpp
 msgid "ID"
+msgstr ""
+
+#: src/ui/jack_echo_hud.cpp
+msgid "INCOMING CALL - [Enter] Answer"
 msgstr ""
 
 #: include/coop/config/config_registry_rows.inc
@@ -942,6 +950,15 @@ msgstr ""
 
 #: src/ui/dev_menu.cpp
 msgid "Items"
+msgstr ""
+
+#: src/ui/jack_echo_hud.cpp
+#, c-format
+msgid "Jack is calling - get %d m from everyone to answer"
+msgstr ""
+
+#: src/ui/jack_echo_hud.cpp
+msgid "Jack's EXP-Loader!   [Left click] hit it"
 msgstr ""
 
 #: src/coop/session/player_handshake.cpp
@@ -1180,6 +1197,10 @@ msgstr ""
 msgid "No banned players."
 msgstr ""
 
+#: src/ui/jack_echo_hud.cpp
+msgid "No incoming call"
+msgstr ""
+
 #: src/ui/voice_panel.cpp
 msgid "No microphone -- voice is receive-only."
 msgstr ""
@@ -1245,6 +1266,10 @@ msgstr ""
 
 #: src/ui/admin_panel.cpp
 msgid "Offline (seen before)"
+msgstr ""
+
+#: src/ui/jack_echo_hud.cpp
+msgid "On the line with Jack"
 msgstr ""
 
 #: src/ui/admin_panel.cpp
@@ -1878,6 +1903,10 @@ msgstr ""
 
 #: src/ui/server_browser_actions.cpp
 msgid "That's your own server -- you're already hosting it."
+msgstr ""
+
+#: src/ui/jack_echo_hud.cpp
+msgid "The Boss"
 msgstr ""
 
 #: src/ui/admin_panel.cpp

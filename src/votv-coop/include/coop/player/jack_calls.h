@@ -1,0 +1,51 @@
+// coop/player/jack_calls.h -- "Real Jack calls Tim" (Kam 12-12, Update 7). The player in a Handsome Jack skin is
+// Timothy, Jack's body double; the REAL Jack calls him over the ECHO.
+//
+//   RINGING   BL2's ECHO open blip, then a JT_RING line of Jack's, every ~8 s for up to 30 s: Tim's ears alone (2D, the
+//             hero lines group). A ring starts only while Tim is ALONE: no other player within the voice range (the
+//             voice.distance_cm row, 48 m by default); someone walking up mid-ring does not stop it.
+//   ANSWER    The ECHO menu (Q, jack_echo_shop) has "The Boss": greyed out unless a call rings AND no other player is in
+//             voice range (Kam: "Tim can only answer when out of Voice range from other players 48m"). Answered: the
+//             open blip, the scene (JT_FIRST the first time in a save, else the next of JT_CALL_1..4, cycling per save),
+//             the close blip. Jack's rows: Tim's ears alone. Tim's rows (TIM): from Tim's body, 3D, so anyone near hears
+//             his side (hero_voice ChatPlay; his own machine unplaced). After a hunter Loader, the call leads with a
+//             JT_LOADER_DEAD / JT_LOADER_WIN row.
+//   MISSED    30 s with no answer: JT_MISSED (Jack, Tim's ears), then hyperion_bots' hunter EXP-Loader (host-owned, every
+//             peer sees it) comes for him. It dies first: DEAD. It blows up on him: WIN, and JT_LOADER_WIN about 3 s later.
+//   SCHEDULE  One call per in-game day while Tim is alone, at a random game time; the first ever in a save 2-5 minutes
+//             after a Jack first loads in. Never during a story event (hero_voice StoryActive) or sleep.
+//   TEST      VOTVCOOP_JACKCALL_TEST=1 on the HOST, read only by builds with VOTVCOOP_DEV_SSJ_BUTTON (test builds):
+//             15 s after a Jack skin is picked, every call in order (FIRST, CALL_1..4, again), 20 s after each one ends;
+//             a missed one sends the Loader and the next waits for it to end (then it leads with DEAD / WIN, and the
+//             missed call rings again). No alone rule at the ring; the answer keeps the voice-range rule.
+//
+// The HOST owns the schedule and the progress (story_once, per save) for every Jack player (per slot) and the Loader;
+// Tim's own peer rings, answers and plays (JackShop Call* ops, protocol 2924). Game thread.
+
+#pragma once
+
+#include <cstdint>
+
+namespace coop::net { class Session; struct JackShopPayload; }
+
+namespace coop::jack_calls {
+
+void SetSession(coop::net::Session* s);
+void Tick();            // every frame (jack_echo_shop::Tick)
+void OnDisconnect();    // the session ended: every call and schedule dropped
+// A JackShop Call* op off the wire (jack_echo_shop::OnReliable).
+void OnReliable(const coop::net::JackShopPayload& p, int senderSlot);
+// HOST: slot `target`'s hunter Loader ended (hyperion_bots), `lead` kJackCallLead*.
+void HostLoaderEnded(uint8_t target, uint8_t lead);
+
+// The Boss in the ECHO menu (this peer's own Jack).
+struct Boss {
+    bool ringing = false;   // a call rings now
+    bool canAnswer = false; // ringing and nobody within the voice range
+    bool inCall = false;    // on the line
+    int  rangeM = 48;       // the voice range, m
+};
+Boss GetBoss();
+bool Answer();          // The Boss picked: true when the call was taken
+
+}  // namespace coop::jack_calls

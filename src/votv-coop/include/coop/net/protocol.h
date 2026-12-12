@@ -63,7 +63,7 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // kGokuKitCue*, flight / Kamehameha / aura on the puppet; HitIntent: kHitVerbKi, the Kamehameha's hit).
 // Kam 12-12 Goku SS lines: 2922 -> 2923 (VegetaEvent: kVegOpScareWin, a client Goku's scare kill; HeroCue kGokuKitCueFx:
 // the picks 0x80..0xBF, the Super Saiyan's SS_* lines at his body).
-inline constexpr uint16_t kProtocolVersion = 2923;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines
+inline constexpr uint16_t kProtocolVersion = 2924;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader)
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4742,6 +4742,30 @@ inline constexpr uint8_t kJackCmdTransf  = 7;   // the Omega's fix_transformers:
 inline constexpr uint8_t kJackCmdOff     = 8;   // powered down where it stands (also its mode); Turn On wakes it
 inline constexpr uint8_t kJackCmdOn      = 9;   // only while off: back on, idle (Stay)
 inline constexpr uint8_t kJackCmdPat     = 10;  // the Omega's pat: a happy wiggle, its mode unchanged
+// Since 2924 (Kam 12-12, "Real Jack calls Tim", coop/player/jack_calls): the real Jack's ECHO calls to a Jack-skin
+// player (Timothy) and the EXP-Loader he sends when one is missed (coop/world/hyperion_bots).
+//   CallRing  (host to Tim's slot): call `seq` rings; `cue` the scene (0 JT_FIRST, 1-4 JT_CALL_N), `cueArg` the lead line
+//             (kJackCallLead*), `flags` 1 in test mode.
+//   CallReply (Tim to host): `result` kJackCallReply* for call `seq`.
+//   CallLine  (Tim to host, host to all): Tim's own row `cueArg` of JT scene `cue` (jack_calls' list), spoken at slot
+//             `slot`'s body; Tim's peer plays its own and drops the echo.
+//   CallLoader(host to Tim's slot): his hunter Loader ended, `result` kJackCallLead* (DEAD: it died or gave up, WIN: it
+//             blew up on him).
+//   Hit       (client to host; the host's own goes straight in): the sender hit hunter bot `id`, its body at x, y, z.
+// Pose `flags` / Drop `flags` kJackModeHunt: the bot is the hunter EXP-Loader (no radial, hit to kill).
+inline constexpr uint8_t kJackOpCallRing   = 8;
+inline constexpr uint8_t kJackOpCallReply  = 9;
+inline constexpr uint8_t kJackOpCallLine   = 10;
+inline constexpr uint8_t kJackOpCallLoader = 11;
+inline constexpr uint8_t kJackOpHit        = 12;
+inline constexpr uint8_t kJackModeHunt     = 11;
+inline constexpr uint8_t kJackCallReplyAnswered = 1;
+inline constexpr uint8_t kJackCallReplyMissed   = 2;
+inline constexpr uint8_t kJackCallReplyBusy     = 3;   // could not ring (asleep, a story event, no body, not Jack)
+inline constexpr uint8_t kJackCallReplyDone     = 4;   // the answered call's scene ended
+inline constexpr uint8_t kJackCallLeadNone = 0;
+inline constexpr uint8_t kJackCallLeadDead = 1;
+inline constexpr uint8_t kJackCallLeadWin  = 2;
 // The stock, in the menu's order.
 inline constexpr uint8_t kJackItemClaptrap = 1;   // CL4P-TP: follows its buyer, opens doors, talks
 inline constexpr uint8_t kJackItemLoader   = 2;   // a Hyperion Loader, no guns: patrols the base

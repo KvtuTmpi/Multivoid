@@ -9,6 +9,7 @@
 
 #include "coop/player/jack_echo_shop.h"
 #include "coop/world/hyperion_bots.h"
+#include "l10n/l10n.h"
 #include "ui/fonts.h"
 #include "ui/overlay_backend.h"
 #include "ui/scale.h"
@@ -100,12 +101,14 @@ void DrawBotMenu() {
     ImDrawList* dl = ImGui::GetForegroundDrawList();
     const ImVec2 c(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
     if (!m.open) {
-        char hint[64];
-        if (m.busy) std::snprintf(hint, sizeof(hint), "%s is busy being stupid", m.name);
+        char hint[96];
+        if (m.hunt) l10n::Fmt(hint, sizeof(hint), l10n::T("Jack's EXP-Loader!   [Left click] hit it"));
+        else if (m.busy) std::snprintf(hint, sizeof(hint), "%s is busy being stupid", m.name);
         else std::snprintf(hint, sizeof(hint), "%s   [hold E]", m.name);
         const float fs = S(17.f);
         const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, hint);
-        Text(dl, fs, ImVec2(c.x - ts.x * 0.5f, c.y + S(28.f)), IM_COL32(235, 235, 235, 235), hint);
+        Text(dl, fs, ImVec2(c.x - ts.x * 0.5f, c.y + S(28.f)), m.hunt ? IM_COL32(255, 120, 90, 245) : IM_COL32(235, 235, 235, 235),
+             hint);
         return;
     }
     const int n = std::max(1, std::min(10, m.count));
@@ -198,10 +201,41 @@ void Draw() {
     else std::snprintf(line, sizeof(line), "Points: --");
     Text(dl, S(17.f), ImVec2(px + S(126.f), py + S(108.f)), kCream, line);
     Text(dl, S(15.f), ImVec2(px + S(126.f), py + S(132.f)), kCream, "Delivered by Moonshot");
-    // the stock
-    for (int i = 0; i < h.count && i < 2; ++i) {
+    // the stock, then The Boss (Kam 12-12: the real Jack's ECHO call, greyed out unless he is calling)
+    for (int i = 0; i < h.count && i < 3; ++i) {
         const coop::jack_echo_shop::HudItem& it = h.items[i];
         const bool sel = i == h.sel;
+        if (it.boss) {
+            const float cy = py + S(190.f) + i * S(96.f);
+            const ImVec2 a(px + S(28.f), cy), b(px + pw - S(28.f), cy + S(84.f));
+            const bool on = it.enabled;
+            const ImU32 fill = sel ? (on ? IM_COL32(255, 200, 40, 235) : IM_COL32(110, 100, 80, 220))
+                                   : (on ? IM_COL32(40, 30, 4, 210) : IM_COL32(30, 28, 24, 190));
+            dl->AddRectFilled(a, b, fill, S(6.f));
+            dl->AddRect(a, b, sel ? IM_COL32(255, 230, 120, on ? 255 : 150) : IM_COL32(200, 160, 40, on ? 200 : 90), S(6.f), 0,
+                        std::max(1.f, S(2.f)));
+            if (g_tex.portrait) {
+                const ImU32 tint = on ? IM_COL32(255, 255, 255, 255) : IM_COL32(120, 120, 120, 160);
+                dl->AddImage(ui::overlay_backend::TextureRef(g_tex.portrait), ImVec2(a.x + S(8.f), cy + S(10.f)),
+                             ImVec2(a.x + S(72.f), cy + S(74.f)), ImVec2(0, 0), ImVec2(1, 1), tint);
+            }
+            const ImU32 ink = !on ? IM_COL32(150, 145, 130, 255) : sel ? kInk : kYellow;
+            Text(dl, S(20.f), ImVec2(a.x + S(84.f), cy + S(10.f)), ink, l10n::T("The Boss"), !sel || !on);
+            char st[128];
+            switch (it.bossState) {
+            case 1: l10n::Fmt(st, sizeof(st), l10n::T("INCOMING CALL - [Enter] Answer")); break;
+            case 2: l10n::Fmt(st, sizeof(st), l10n::T("Jack is calling - get %d m from everyone to answer"), it.rangeM); break;
+            case 3: l10n::Fmt(st, sizeof(st), l10n::T("On the line with Jack")); break;
+            default: l10n::Fmt(st, sizeof(st), l10n::T("No incoming call")); break;
+            }
+            const ImU32 stCol = it.bossState == 1 ? (sel ? kInk : IM_COL32(255, 120, 90, 255))
+                              : it.bossState == 2 ? IM_COL32(255, 160, 110, 255)
+                                                  : (sel && on ? kInk : IM_COL32(170, 165, 150, 255));
+            Text(dl, S(15.f), ImVec2(a.x + S(84.f), cy + S(36.f)), stCol, st, !(sel && on));
+            Text(dl, S(13.f), ImVec2(a.x + S(84.f), cy + S(58.f)), IM_COL32(170, 165, 150, 255),
+                 l10n::T("Hyperion HQ, private line"), true);
+            continue;
+        }
         const float cy = py + S(190.f) + i * S(96.f);
         const ImVec2 a(px + S(28.f), cy), b(px + pw - S(28.f), cy + S(84.f));
         dl->AddRectFilled(a, b, sel ? IM_COL32(255, 200, 40, 235) : IM_COL32(40, 30, 4, 210), S(6.f));

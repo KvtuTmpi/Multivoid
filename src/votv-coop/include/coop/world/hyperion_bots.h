@@ -62,8 +62,21 @@ void SetSession(coop::net::Session* s);
 
 // HOST: a bought `item` for peer `owner`: its pod falls at `land` facing `yaw` (every peer told). Returns its id.
 uint32_t HostDrop(uint8_t item, uint8_t owner, const ue_wrap::FVector& land, float yaw);
-// HOST: how many of `item` peer `owner` has out (falling or standing).
+// HOST: how many of `item` peer `owner` has out (falling or standing). The hunter EXP-Loader is not counted.
 int CountOwned(uint8_t item, uint8_t owner);
+
+// THE HUNTER (Kam 12-12, "Real Jack calls Tim", coop/player/jack_calls): a missed call sends a Loader by Moonshot 40-60 m
+// from peer `target`. It walks at him on the NavMesh (opening doors, digistructing closer when stuck) and blows up when it
+// reaches him -- explosion_C spawned in explosion_sync's lane scope (vegeta_drop's blast), so every peer sees the game's
+// own explosion and takes its damage. Any player can kill it first: left click while aiming at it in reach (each peer
+// sends a JackShop Hit; the host counts kHuntHp of them), and it falls (its Death clip) and goes off without damage.
+// Not there in 2.5 minutes: it digistructs away. Its end goes to jack_calls::HostLoaderEnded (kJackCallLead* WIN: it
+// blew up on him; DEAD: killed or gave up). Every peer sees it (Drop / Pose flags kJackModeHunt; a joiner by the replay).
+// HOST: its id, 0 when no place was found. HunterOut: one is out for `target`.
+uint32_t HostSendHunter(uint8_t target);
+bool HunterOut(uint8_t target);
+// Every peer, game thread: the local player's left click (jack_echo_shop polls it): a hit on the hunter it aims at.
+void OnAttackClick();
 
 // Every peer: a JackShop Drop / Pose / Line / End from the host.
 void OnWire(const coop::net::JackShopPayload& p);
@@ -90,6 +103,7 @@ struct MenuHud {
     int  sel = -1;              // the slice picked (-1: none yet)
     int  mode = 0;              // the bot's mode now (kJackCmd*)
     bool busy = false;          // the CL4P unit wanders off (kJackModeWander): no menu
+    bool hunt = false;          // the hunter EXP-Loader is aimed at: no menu, a left click hits it
     float cx = 0.f, cy = 0.f;   // the pick's direction, -1..1
 };
 MenuHud GetMenuHud();

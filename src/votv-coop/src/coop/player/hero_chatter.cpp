@@ -275,6 +275,7 @@ Kind KindOf(const std::string& id) {
     if (u.rfind("TETO_", 0) == 0) return Kind::Event;         // teto_visit's lines (Kam 12-12)
     if (u.rfind("YAM_", 0) == 0 || u.rfind("YD_", 0) == 0) return Kind::Event;   // yamcha_visit's lines (Kam 12-12)
     if (u.rfind("SS_", 0) == 0) return Kind::Event;           // goku_kit's Super Saiyan lines (Kam 12-12)
+    if (u.rfind("JT_", 0) == 0) return Kind::Event;           // jack_calls' ECHO calls, Real Jack calls Tim (Kam 12-12)
     if (u.rfind("NIGHT_", 0) == 0) return Kind::Night;
     if (u.rfind("SIGNAL_", 0) == 0) return Kind::Signal;
     if (u.rfind("RAIN_", 0) == 0) return Kind::Rain;
@@ -339,10 +340,12 @@ void LoadData() {
         const bool evScene = upScene.rfind("EV_", 0) == 0 || upScene.rfind("HJ_LOADER_", 0) == 0 ||
                              upScene.rfind("HJ_CLAP_", 0) == 0 || EndsWith(upScene, "_FIGHT") ||
                              upScene.rfind("TETO_", 0) == 0 || upScene.rfind("YAM_", 0) == 0 ||
-                             upScene.rfind("YD_", 0) == 0 || upScene.rfind("SS_", 0) == 0;
-        // 30 s: Goku's YAM_TALK_1 4 runs 26.9 s (Kam's own line); hero_voice's ChatLoad takes chatter clips that long.
+                             upScene.rfind("YD_", 0) == 0 || upScene.rfind("SS_", 0) == 0 ||
+                             upScene.rfind("JT_", 0) == 0;   // jack_calls' JT_* (its JackShop CallLine carries indexes)
+        // 40 s: Jack's JT_FIRST 9 runs 33.3 s, Goku's YAM_TALK_1 4 26.9 s (Kam's own lines); hero_voice's ChatLoad takes
+        // chatter clips that long (its long-clip limit).
         if (l.scene.empty() || (l.scene.size() >= N::kHeroChatSceneMax && !evScene) || l.scene.size() > 48 || l.order < 1 || l.order > 255 ||
-            l.role.empty() || !SafeFile(l.file) || l.durMs <= 0 || l.durMs > 30000) {
+            l.role.empty() || !SafeFile(l.file) || l.durMs <= 0 || l.durMs > 40000) {
             UE_LOGW("hero_chatter: chatter.tsv row '%s' %s is malformed -- skipped", r[0].c_str(), r[1].c_str());
             continue;
         }

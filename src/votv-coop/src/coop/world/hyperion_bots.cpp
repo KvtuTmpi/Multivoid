@@ -15,6 +15,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hero_chatter.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -22,6 +23,7 @@
 #include "coop/world/moonshot.h"
 #include "coop/world/story_once.h"
 #include "coop/world/story_reactions.h"
+#include "coop/world/explosion_sync.h"
 #include "coop/world/visitor_body.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -36,6 +38,7 @@
 #include "ue_wrap/engine/engine_nav.h"
 #include "ue_wrap/engine/scs_rig.h"
 #include "ue_wrap/world/daynightcycle.h"
+#include "ue_wrap/world/explosion.h"
 #include "ue_wrap/engine/engine_pawn.h"
 
 #include <algorithm>
@@ -206,6 +209,20 @@ constexpr float kRingOutCm = 700.f;
 constexpr float kNearBaseCm = 6000.f;       // a pod further from the base than this: the Loader rings its pod
 constexpr float kPodRingCm = 900.f;
 
+// ---- the hunter EXP-Loader (Kam 12-12, "Real Jack calls Tim": a missed call; jack_calls) ----
+constexpr float kHuntSpeed = 340.f;          // GUESS: cm/s, a jog -- Tim outruns it sprinting
+constexpr float kHuntWalkRate = 2.4f;        // its Walk clip's rate at that speed (Patrol_Walk_F is ~120 cm/s at 1)
+constexpr float kHuntBlastCm = 230.f;        // its feet this near his: it blows
+constexpr int   kHuntHp = 5;                 // left clicks on it in reach (any player)
+constexpr int64_t kHuntMaxMs = 150000;       // not at him in this long: it digistructs away (he lived: DEAD)
+constexpr float kHuntMinCm = 4000.f, kHuntMaxCm = 6000.f;   // its pod lands this far from him (Kam: 40-60 m)
+constexpr float kHuntBlastDamage = 70.f, kHuntBlastRadius = 500.f, kHuntBlastForce = 9000.f;   // GUESS: explosion_C's
+constexpr int64_t kHuntDieMs = 650;          // killed: its Death clip, then a blast without damage
+constexpr int64_t kHitGapMs = 350;           // one hit per swing
+constexpr float kHuntCatchCm = 1500.f;       // stuck: it digistructs this far from him
+constexpr int64_t kHuntStuckMs = 6000, kHuntCatchGapMs = 20000;
+constexpr int64_t kHuntNoTargetMs = 60000;   // its target gone this long: it leaves
+
 // ---- the wire ----
 constexpr int64_t kPoseEveryMs = 100;
 constexpr float kSnapCm = 600.f;            // a client's copy this far off: placed, not eased
@@ -306,6 +323,12 @@ struct Bot {
     // every peer: the steps
     float lastPhase = 0.f;
     FVector lastStepAt{};
+    // the hunter EXP-Loader (every peer: from Drop / Pose flags; the rest HOST)
+    bool hunter = false;
+    uint8_t prey = 0;          // HOST: the slot it hunts
+    int hp = 0;
+    int64_t huntUntil = 0, blowAt = 0, lastHit = 0, targetGoneAt = 0;
+    bool blowWin = false;      // HOST: the blast at blowAt is on its target (damage), else it was killed (the look)
 };
 std::vector<Bot> g_bots;
 uint32_t g_nextId = 1;
@@ -370,7 +393,7 @@ N::JackShopPayload PoseOf(const Bot& b, uint8_t op) {
     p.x = b.pos.X; p.y = b.pos.Y; p.z = b.pos.Z;
     p.yaw = b.yaw;
     p.amount = b.dieAt ? static_cast<float>(std::max<int64_t>(0, b.dieAt - NowMs())) / 1000.f : 0.f;
-    p.flags = b.mode;
+    p.flags = b.hunter ? N::kJackModeHunt : b.mode;
     return p;
 }
 
@@ -383,6 +406,7 @@ N::JackShopPayload DropOf(const Bot& b, const FVector& land, float yaw) {
     p.eventMs = static_cast<uint32_t>(std::max<int64_t>(0, NowMs() - b.t0));
     p.x = land.X; p.y = land.Y; p.z = land.Z;
     p.yaw = yaw;
+    p.flags = b.hunter ? N::kJackModeHunt : 0;
     return p;
 }
 
@@ -409,7 +433,9 @@ void ShowCopy(Bot& b) {
     coop::visitor_body::Set(b.body, true);
     JA::Place(b.copy, b.pos, b.yaw, kYawOffset);
     if (b.copy.shownClip != b.clip) {
-        const float rate = b.item == N::kJackItemClaptrap && b.clip == kCMove && b.walking ? 1.3f : 1.f;
+        const float rate = b.item == N::kJackItemClaptrap && b.clip == kCMove && b.walking ? 1.3f
+                           : b.hunter && b.clip == kLWalk                                 ? kHuntWalkRate
+                                                                                          : 1.f;
         JA::PlayAnim(b.copy, AnimPath(b, b.clip).c_str(), Clip(b, b.clip).loop, rate, b.clip);
     }
 }
@@ -1312,13 +1338,69 @@ void Patrol(Bot& b, float dt, int64_t now) {
     }
 }
 
+// HOST: the hunter EXP-Loader walks at its target (his feet) on the NavMesh, opening doors; stuck for a while, it
+// digistructs closer (Follow's catch-up); at him, its blast is armed (the Tick sets it off). Killed: it stands.
+void Hunt(Bot& b, float dt, int64_t now) {
+    if (b.blowAt) return;
+    void* body = BodyOf(b.prey);
+    FVector him{};
+    if (!body || !E::TryGetActorLocation(body, him)) {   // down or gone: it waits (the Tick sends it off after a minute)
+        if (!b.targetGoneAt) b.targetGoneAt = now;
+        StandGuard(b, now);
+        b.walking = false;
+        return;
+    }
+    b.targetGoneAt = 0;
+    FVector feet{him.X, him.Y, him.Z - 90.f};
+    float gz = 0.f;
+    if (JA::Ground(him, 50.f, 250.f, &gz, nullptr)) feet.Z = gz;
+    if (std::hypot(Dist2D(b.pos, feet), b.pos.Z - feet.Z) <= kHuntBlastCm) {
+        b.blowAt = now;
+        b.blowWin = true;
+        UE_LOGI("hyperion_bots: HOST the hunter %u reached slot %u -- it blows", b.id, static_cast<unsigned>(b.prey));
+        return;
+    }
+    const bool stuck = b.blocked || (b.nav.at != 0 && !b.nav.ok);
+    b.noPathSince = stuck ? (b.noPathSince ? b.noPathSince : now) : 0;
+    const float d = Dist2D(b.pos, feet);
+    if (b.noPathSince && now - b.noPathSince > kHuntStuckMs && d > kHuntCatchCm + 300.f &&
+        (b.lastTeleport == 0 || now - b.lastTeleport > kHuntCatchGapMs)) {
+        FVector to{feet.X + (b.pos.X - feet.X) / d * kHuntCatchCm, feet.Y + (b.pos.Y - feet.Y) / d * kHuntCatchCm, feet.Z};
+        FVector nav = to;
+        if (void* ctx = JA::WorldCtx(); ctx && E::ProjectToNav(ctx, to, FVector{300.f, 300.f, 400.f}, &nav)) to = nav;
+        HostCue(b, kCueDigi);
+        b.pos = to;
+        b.yaw = YawTo(b.pos, feet);
+        b.nav = Nav{};
+        b.blocked = false;
+        b.noPathSince = 0;
+        b.lastTeleport = now;
+        HostCue(b, kCueDigi);
+        UE_LOGI("hyperion_bots: HOST the hunter %u was stuck %.0f m from slot %u -- digistructs %.0f m from him", b.id,
+                d / 100.f, static_cast<unsigned>(b.prey), kHuntCatchCm / 100.f);
+        return;
+    }
+    Walk(b, feet, kHuntSpeed, dt, now, false);
+    b.walking = true;
+    SetClip(b, kLWalk);
+    OpenDoors(b, now);
+    if (now >= b.nextServo) {
+        b.nextServo = now + Roll(kServoMinMs / 2, kServoMaxMs / 2);
+        HostCue(b, (g_rng() & 1) ? kCueServoUp : kCueServoDown);
+    }
+}
+
 void BrainLoader(Bot& b, float dt, int64_t now) {
     if (now < b.busyUntil) return;   // unboxing
     if (b.nextBark == 0) b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
     if (b.nextServo == 0) b.nextServo = now + Roll(kServoMinMs, kServoMaxMs);
     if (now >= b.nextBark) {
-        b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
-        HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
+        b.nextBark = now + (b.hunter ? Roll(kBarkMinMs / 5, kBarkMaxMs / 5) : Roll(kBarkMinMs, kBarkMaxMs));
+        if (!b.blowAt) HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
+    }
+    if (b.hunter) {
+        Hunt(b, dt, now);
+        return;
     }
     if (b.mode != N::kJackCmdPatrol && b.task != kTaskNone) EndTask(b);
     switch (b.mode) {
@@ -1472,7 +1554,13 @@ void Reveal(Bot& b, int64_t now, bool host) {
         float yaw = 0.f;
         if (coop::moonshot::ExitPlace(b.id, &at, &yaw)) { b.pos = at; b.yaw = yaw; }
         b.leader = b.owner;
-        if (b.item == N::kJackItemLoader) {
+        if (b.hunter) {   // Jack's EXP-Loader: out of its box and at him
+            b.mode = N::kJackModeHunt;
+            SetClip(b, kLUnbox);
+            b.busyUntil = now + static_cast<int64_t>(kLoaderClips[kLUnbox].seconds * 1000.f);
+            b.huntUntil = b.busyUntil + kHuntMaxMs;
+            b.hp = kHuntHp;
+        } else if (b.item == N::kJackItemLoader) {
             b.mode = N::kJackCmdPatrol;
             SetClip(b, kLUnbox);
             b.busyUntil = now + static_cast<int64_t>(kLoaderClips[kLUnbox].seconds * 1000.f);
@@ -1492,7 +1580,7 @@ void Reveal(Bot& b, int64_t now, bool host) {
 void Remove(uint32_t id, bool destroyed) {
     for (auto it = g_bots.begin(); it != g_bots.end(); ++it) {
         if (it->id != id) continue;
-        if (it->revealed) coop::moonshot::Digistruct(it->pos);
+        if (it->revealed && !(destroyed && it->hunter)) coop::moonshot::Digistruct(it->pos);   // a blown hunter: no flash
         if (g_wheelBot == id) {
             HV::WorldStop(kWheelChannel);
             g_wheelBot = 0;
@@ -1520,6 +1608,64 @@ void HostEnd(Bot& b) {
     p.result = 0;
     Send(p);
     Remove(b.id, false);
+}
+
+// HOST: the hunter's end. `blast`: it goes off where it stands -- on its target (`hurts`: the damage and the force) or
+// killed (the look and a push); else it digistructs away (Remove's flash). Every peer is told (End); jack_calls hears
+// how it went: WIN when it blew up on him, DEAD otherwise.
+namespace X = ue_wrap::explosion;
+void HunterEnd(Bot& b, bool blast, bool hurts) {
+    const uint8_t target = b.prey;
+    const uint32_t id = b.id;
+    if (blast) {
+        if (X::ResolveNow(X::Cls::Explosion)) {
+            const float loc[3] = {b.pos.X, b.pos.Y, b.pos.Z + 100.f}, rot[3] = {0.f, 0.f, 0.f}, scale[3] = {1.f, 1.f, 1.f};
+            const X::Params p{hurts ? kHuntBlastDamage : 0.f, kHuntBlastRadius, hurts ? kHuntBlastForce : kHuntBlastForce * 0.3f,
+                              0.f, 0.f, false, false};
+            void* e = nullptr;
+            {
+                coop::explosion_sync::LaneSpawnScope scope;
+                e = X::SpawnDeferred(X::Cls::Explosion, loc, rot, scale, p, nullptr);
+            }
+            UE_LOGI("hyperion_bots: HOST the hunter %u goes off at (%.0f, %.0f, %.0f) -- %s, blast %p", id, b.pos.X, b.pos.Y,
+                    b.pos.Z, hurts ? "on its target (damage + force)" : "killed (the look alone)", e);
+        } else {
+            UE_LOGW("hyperion_bots: the explosion class did not resolve -- the hunter %u just ends", id);
+        }
+    } else {
+        UE_LOGI("hyperion_bots: HOST the hunter %u gives up on slot %u and digistructs away", id, static_cast<unsigned>(target));
+    }
+    N::JackShopPayload p = PoseOf(b, N::kJackOpEnd);
+    p.result = blast ? 1 : 0;
+    Send(p);
+    Remove(id, blast);
+    coop::jack_calls::HostLoaderEnded(target, blast && hurts ? N::kJackCallLeadWin : N::kJackCallLeadDead);
+}
+
+// HOST: peer `senderSlot` hit hunter `id` (a left click in reach). kHuntHp hits: it falls and goes off harmlessly.
+void HostHit(uint32_t id, int senderSlot) {
+    Bot* b = Find(id);
+    if (!b || !b->hunter || !b->revealed || b->blowAt) return;
+    void* body = BodyOf(senderSlot);
+    FVector at{};
+    if (!body || !E::TryGetActorLocation(body, at) ||
+        std::hypot(Dist2D(at, b->pos), at.Z - (b->pos.Z + 90.f)) > kCmdReachCm) {
+        UE_LOGI("hyperion_bots: HOST refuses slot %d's hit on the hunter %u (out of reach)", senderSlot, id);
+        return;
+    }
+    const int64_t now = NowMs();
+    if (now - b->lastHit < kHitGapMs) return;
+    b->lastHit = now;
+    --b->hp;
+    HostCue(*b, (g_rng() & 1) ? kCueServoUp : kCueServoDown);
+    b->nextPose = 0;
+    UE_LOGI("hyperion_bots: HOST slot %d hits the hunter %u (%d left)", senderSlot, id, std::max(0, b->hp));
+    if (b->hp > 0) return;
+    b->blowAt = now + kHuntDieMs;
+    b->blowWin = false;
+    b->walking = false;
+    b->busyUntil = 0;
+    SetClip(*b, kLDeath);
 }
 
 // ---- every peer: the CL4P unit's wheel loop and roll sounds ----
@@ -1580,6 +1726,7 @@ int g_menuSel = -1;
 std::mutex g_hudMu;
 MenuHud g_hud;
 uint32_t g_cmdSeq = 0;
+uint32_t g_huntAim = 0;   // the hunter under the crosshair in reach (game thread)
 
 // The radial's slices, clockwise from the top. The CL4P unit has the Omega's (kerfurOmega's getActionOptions: turn off,
 // follow, idle, patrol, fix the servers, fix the transformers, pat) and its own Repair Generators; switched off, only
@@ -1678,6 +1825,26 @@ void SendCommand(const Bot& b, uint8_t cmd) {
     if (s && s->connected()) s->SendReliable(N::ReliableKind::JackShop, &p, sizeof(p));
 }
 
+void SendHit(const Bot& b) {
+    N::JackShopPayload p{};
+    p.op = N::kJackOpHit;
+    p.id = b.id;
+    p.item = b.item;
+    p.seq = ++g_cmdSeq;
+    auto& reg = coop::players::Registry::Get();
+    p.slot = reg.LocalPeerId();
+    if (void* me = reg.Local(); me && R::IsLive(me)) {
+        FVector at{};
+        if (E::TryGetActorLocation(me, at)) { p.x = at.X; p.y = at.Y; p.z = at.Z; }
+    }
+    if (IsHost()) {
+        HostHit(b.id, reg.LocalPeerId());
+        return;
+    }
+    N::Session* s = Sess();
+    if (s && s->connected()) s->SendReliable(N::ReliableKind::JackShop, &p, sizeof(p));
+}
+
 void TickMenu() {
     std::vector<int> keys;
     {
@@ -1685,7 +1852,11 @@ void TickMenu() {
         keys.swap(g_keys);
     }
     const bool alive = coop::players::Registry::Get().Local() != nullptr;
-    const uint32_t aim = alive && !g_menuOpen ? AimedBot() : 0;
+    const uint32_t aimAny = alive && !g_menuOpen ? AimedBot() : 0;
+    const Bot* aimBot = aimAny ? Find(aimAny) : nullptr;
+    const bool aimHunt = aimBot && aimBot->hunter;   // the hunter has no radial: E stays the game's, a left click hits it
+    g_huntAim = aimHunt ? aimAny : 0;
+    const uint32_t aim = aimHunt ? 0 : aimAny;
     g_aimA.store(aim, std::memory_order_release);
     void* ctrl = alive ? E::GetController(coop::players::Registry::Get().Local()) : nullptr;
     for (int k : keys) {
@@ -1732,9 +1903,12 @@ void TickMenu() {
     }
     MenuHud h;
     const Bot* show = mb ? mb : (aim ? Find(aim) : nullptr);
-    h.aim = aim != 0;
+    h.aim = aim != 0 || aimHunt;
     h.open = mb != nullptr;
-    if (show) {
+    if (!show && aimHunt) {
+        std::snprintf(h.name, sizeof(h.name), "EXP-Loader");
+        h.hunt = true;
+    } else if (show) {
         std::snprintf(h.name, sizeof(h.name), "%s%s", ItemName(show->item), show->mode == N::kJackCmdOff ? " (off)" : "");
         n = Options(*show, cmd, nm);
         h.count = n;
@@ -1794,13 +1968,87 @@ uint32_t HostDrop(uint8_t item, uint8_t owner, const FVector& land, float yaw) {
 int CountOwned(uint8_t item, uint8_t owner) {
     int n = 0;
     for (const Bot& b : g_bots)
-        if (b.item == item && b.owner == owner) ++n;
+        if (b.item == item && b.owner == owner && !b.hunter) ++n;
     return n;
+}
+
+uint32_t HostSendHunter(uint8_t target) {
+    if (!IsHost()) return 0;
+    void* body = BodyOf(target);
+    void* ctx = JA::WorldCtx();
+    FVector him{};
+    if (!body || !ctx || !E::TryGetActorLocation(body, him)) {
+        UE_LOGW("hyperion_bots: HOST no body for slot %u -- no hunter sent", static_cast<unsigned>(target));
+        return 0;
+    }
+    FVector feet{him.X, him.Y, him.Z - 90.f};
+    float gz = 0.f;
+    if (JA::Ground(him, 50.f, 250.f, &gz, nullptr)) feet.Z = gz;
+    // a Moonshot landing 40-60 m out: a NavMesh point in a random direction, then moonshot's open-sky spot near it
+    FVector land{}, navOnly{};
+    float yaw = 0.f;
+    bool found = false, haveNav = false;
+    for (int t = 0; t < 20 && !found; ++t) {
+        const float r = static_cast<float>(Roll(static_cast<int64_t>(kHuntMinCm), static_cast<int64_t>(kHuntMaxCm)));
+        const FVector f = Fwd(static_cast<float>(Roll(0, 359)));
+        const FVector c{feet.X + f.X * r, feet.Y + f.Y * r, feet.Z};
+        FVector on{};
+        if (!E::ProjectToNav(ctx, c, FVector{400.f, 400.f, 3000.f}, &on)) continue;
+        if (!haveNav) { haveNav = true; navOnly = on; }
+        FVector spot{};
+        float sy = 0.f;
+        if (coop::moonshot::FindSpot(on, YawTo(on, feet), &spot, &sy)) {
+            const float d = Dist2D(spot, feet);
+            if (d >= kHuntMinCm - 800.f && d <= kHuntMaxCm + 1200.f) { land = spot; yaw = sy; found = true; }
+        }
+    }
+    if (!found && haveNav) {   // no open sky out there: the pod falls on the NavMesh point anyway
+        land = navOnly;
+        yaw = YawTo(navOnly, feet);
+        found = true;
+        UE_LOGW("hyperion_bots: HOST no open-sky spot 40-60 m from slot %u -- the hunter's pod falls on a NavMesh point",
+                static_cast<unsigned>(target));
+    }
+    if (!found) {
+        UE_LOGW("hyperion_bots: HOST no NavMesh 40-60 m from slot %u -- no hunter sent", static_cast<unsigned>(target));
+        return 0;
+    }
+    Bot b;
+    b.id = g_nextId++;
+    b.item = N::kJackItemLoader;
+    b.owner = b.leader = b.prey = target;
+    b.hunter = true;
+    b.t0 = NowMs();
+    b.pos = b.land = land;
+    b.yaw = b.landYaw = yaw;
+    HV::WorldWarm(kSfx);
+    coop::moonshot::Begin(b.id, land, yaw, 0);
+    Send(DropOf(b, land, yaw));
+    g_bots.push_back(b);
+    UE_LOGI("hyperion_bots: HOST the hunter EXP-Loader %u for slot %u by Moonshot to (%.0f, %.0f, %.0f), %.0f m from him",
+            b.id, static_cast<unsigned>(target), land.X, land.Y, land.Z, Dist2D(land, feet) / 100.f);
+    return b.id;
+}
+
+bool HunterOut(uint8_t target) {
+    for (const Bot& b : g_bots)
+        if (b.hunter && b.prey == target) return true;
+    return false;
+}
+
+void OnAttackClick() {
+    if (g_menuOpen || g_huntAim == 0) return;
+    if (const Bot* b = Find(g_huntAim); b && b->hunter && b->revealed && b->copy.Live()) SendHit(*b);
 }
 
 void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     if (!IsHost() || senderSlot < 0 || senderSlot >= coop::players::kMaxPeers) return;
+    if (p.op == N::kJackOpHit) {
+        HostHit(p.id, senderSlot);
+        return;
+    }
     Bot* b = Find(p.id);
+    if (b && b->hunter) return;   // no commands for Jack's hunter
     const char* why = nullptr;
     void* body = BodyOf(senderSlot);
     FVector at{};
@@ -1940,6 +2188,7 @@ void OnWire(const N::JackShopPayload& p) {
         b.item = p.item;
         b.owner = p.slot;
         b.t0 = NowMs() - static_cast<int64_t>(p.eventMs);
+        b.hunter = p.flags == N::kJackModeHunt;
         b.pos = b.target = b.land = at;
         b.yaw = b.targetYaw = b.landYaw = p.yaw;
         HV::WorldWarm(kSfx);
@@ -1958,6 +2207,7 @@ void OnWire(const N::JackShopPayload& p) {
             nb.pos = at;
             nb.yaw = p.yaw;
             nb.cueSeqPlayed = p.cueSeq;   // a joiner does not replay the last sound
+            nb.hunter = p.flags == N::kJackModeHunt;
             HV::WorldWarm(kSfx);
             HV::WorldWarm(kClapSfx);
             g_bots.push_back(nb);
@@ -1971,6 +2221,7 @@ void OnWire(const N::JackShopPayload& p) {
         b->target = at;
         b->targetYaw = p.yaw;
         b->mode = p.flags;
+        if (p.flags == N::kJackModeHunt) b->hunter = true;
         SetClip(*b, p.clip);
         b->cue = p.cue;
         b->cueArg = p.cueArg;
@@ -2005,6 +2256,7 @@ void Tick() {
         return;
     }
     std::vector<uint32_t> ended;
+    std::vector<std::pair<uint32_t, bool>> hunterEnds;   // HOST: (id, blast)
     const bool dark = DarkNow();
     for (Bot& b : g_bots) {
         if (!b.revealed) {
@@ -2038,6 +2290,12 @@ void Tick() {
                 b.nextPose = now + kPoseEveryMs;
             }
             if (b.dieAt != 0 && now >= b.dieAt) ended.push_back(b.id);
+            if (b.hunter) {
+                if (b.blowAt && now >= b.blowAt) hunterEnds.emplace_back(b.id, true);
+                else if (!b.blowAt && ((b.huntUntil && now >= b.huntUntil) ||
+                                       (b.targetGoneAt && now - b.targetGoneAt >= kHuntNoTargetMs)))
+                    hunterEnds.emplace_back(b.id, false);
+            }
             if (b.ownerGoneAt != 0 && now - b.ownerGoneAt >= kOwnerGoneMs) ended.push_back(b.id);
         } else {
             const float d = Dist2D(b.pos, b.target);
@@ -2057,9 +2315,11 @@ void Tick() {
         TickLamp(b, dark && b.mode != N::kJackCmdOff, dt);
         TickSteps(b, now);
     }
+    for (const auto& [id, blast] : hunterEnds)
+        if (Bot* b = Find(id)) HunterEnd(*b, blast, blast && b->blowWin);
     for (uint32_t id : ended) {
         Bot* b = Find(id);
-        if (!b) continue;
+        if (!b || b->hunter) continue;
         QueueScene(*b, b->item == N::kJackItemLoader ? kSLGone : kSCBye, false, now);
         UE_LOGI("hyperion_bots: %s %u leaves (%s)", ItemName(b->item), id,
                 b->item == N::kJackItemLoader ? "its 20 minutes ran out" : "its buyer is gone");
