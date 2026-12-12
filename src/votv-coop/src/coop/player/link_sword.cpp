@@ -43,6 +43,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -106,6 +107,8 @@ constexpr const wchar_t* kOotHandPath = L"/Game/Mods/VOTVCoop/link_sword/SM_Link
 constexpr int64_t kSlashMs = 667;         // the slash take's length (21 frames at 30 fps)
 constexpr int64_t kBandCheckMs = 400;     // how often the stance's walk/run take is checked against the puppet's speed
 constexpr int64_t kHoldRetryMs = 10000;   // a missing montage: the load is tried again this often
+// Round 7: the stance/slash take by the puppet's own ground speed, with hysteresis (cm/s).
+constexpr float kWalkOnCms = 60.f, kWalkOffCms = 25.f, kRunOnCms = 420.f, kRunOffCms = 360.f;
 constexpr int64_t kRigRetryMs = 2000;      // a body whose attachments did not make: tried again this often
 constexpr const wchar_t* kCrowbarClass = L"prop_crowbar_C";
 constexpr const wchar_t* kCrowbarPath = L"/Game/objects/prop_crowbar.prop_crowbar_C";
@@ -471,6 +474,10 @@ struct Rig {
     bool holding = false;      // (c) the stance montage is wanted on this puppet
     int band = -1;             // the stance take playing: 0 standing, 1 walk, 2 run; -1 none (play it again)
     int64_t bandAt = 0, slashUntil = 0;
+    int wantBand = 0;          // the band the movement asks for (the slash takes it too)
+    ue_wrap::FVector lastPos{}; // the puppet's position last tick, for its real speed
+    int64_t posAt = 0;
+    float speed = 0.f;         // smoothed ground speed, cm/s
 };
 Rig g_rigs[coop::players::kMaxPeers + 1];   // by peer slot; [kMaxPeers] is the own body
 void* g_hiddenMirror[coop::players::kMaxPeers] = {};
@@ -676,35 +683,71 @@ void* HoldMontage(int64_t now) {
     return nullptr;
 }
 
-// OoT's hand + sword at the puppet's left hand: the frame of the hand_L, finger_3_1_L (middle) and finger_1_1_L (thumb)
-// bone positions (x to the middle finger, z across the palm to the thumb), as build_hold.py authored the mesh in it.
-bool PlaceOotHand(Rig& r, bool logIt) {
-    static void *s_rot = nullptr, *s_set = nullptr, *s_scale = nullptr, *s_kml = nullptr;
+// The puppet's posed body: of its two skeletal meshes (mesh_playerVisible and the native ACharacter::Mesh slot, both run
+// the montage) the one whose hand_L reads a forearm's length from forearm_L and away from the component's own origin
+// (GetSocketLocation falls back to the component for a bone it cannot read). Kam's 12-11 test: the finger-span check
+// on mesh_playerVisible never passed (round 4 read hand->finger 0.1 cm), so the hand never showed. `why` says what
+// each candidate read, for the log.
+void* PosedBody(void* owner, std::string& why) {
+    void* cands[2] = {ue_wrap::puppet::GetSkeletalMeshComponent(owner), ue_wrap::puppet::GetNativeBodyMeshComponent(owner)};
+    const char* names[2] = {"mesh_playerVisible", "native Mesh"};
+    void* pick = nullptr;
+    char buf[256];
+    for (int i = 0; i < 2; ++i) {
+        void* c = cands[i];
+        if (!c || !R::IsLive(c) || (i == 1 && c == cands[0])) continue;
+        V3 h{}, f{}, o = E::GetComponentLocation(c);
+        const bool ok = E::GetBoneWorldLocationByName(c, L"hand_L", h) && E::GetBoneWorldLocationByName(c, L"forearm_L", f);
+        const V3 d1 = Sub(h, f), d2 = Sub(h, o);
+        const float arm = std::sqrt(Dot(d1, d1)), off = std::sqrt(Dot(d2, d2));
+        std::snprintf(buf, sizeof(buf), "%s %p: hand_L (%.0f %.0f %.0f) forearm->hand %.1f cm, hand->comp %.1f cm; ", names[i], c,
+                      h.X, h.Y, h.Z, arm, off);
+        why += buf;
+        if (!pick && ok && arm > 10.f && arm < 80.f && off > 5.f) pick = c;
+    }
+    return pick;
+}
+
+// SceneComponent::GetSocketRotation for a bone (one dispatch).
+bool BoneRot(void* comp, const wchar_t* bone, ue_wrap::FRotator& out) {
+    static void* s_fn = nullptr;
+    static R::FName s_name{};
+    static bool s_named = false;
+    if (!s_fn) if (void* c = R::FindClass(L"SceneComponent")) s_fn = R::FindFunction(c, L"GetSocketRotation");
+    if (!s_named) { s_name = ue_wrap::fname_utils::StringToFName(bone); s_named = s_name.ComparisonIndex != 0; }
+    if (!s_fn || !s_named || !comp) return false;
+    ue_wrap::ParamFrame f(s_fn);
+    if (!f.valid()) return false;
+    f.SetRaw(L"InSocketName", &s_name, sizeof(s_name));
+    if (!ue_wrap::Call(comp, f)) return false;
+    out = f.Get<ue_wrap::FRotator>(L"ReturnValue");
+    return true;
+}
+
+// OoT's hand + sword in the puppet's left hand: SM_LinkHandSword is authored in hand_L's own bone frame (build_hold.py,
+// round 7), so it takes the bone's world location and rotation as they are, world scale 1. Only hand_L is called
+// (the bone passed to BoneRot is cached by name).
+bool PlaceOotHand(Rig& r, bool logIt, int64_t now) {
+    static void *s_set = nullptr, *s_scale = nullptr;
+    static int64_t s_failLogAt = 0;
     if (!s_set || !s_scale) if (void* c = R::FindClass(L"SceneComponent")) {
         s_set = R::FindFunction(c, L"K2_SetWorldLocationAndRotation");
         s_scale = R::FindFunction(c, L"SetWorldScale3D");
     }
-    if (!s_rot) if (void* c = R::FindClass(L"KismetMathLibrary")) s_rot = R::FindFunction(c, L"MakeRotationFromAxes");
-    if (!s_kml) s_kml = R::FindClassDefaultObject(L"KismetMathLibrary");
-    if (!s_set || !s_rot || !s_kml || !PartLive(r.ootHand)) return false;
-    void* skel = ue_wrap::puppet::GetSkeletalMeshComponent(r.owner);
-    if (!skel || !R::IsLive(skel)) return false;
-    V3 o{}, mid{}, thumb{};
-    if (!E::GetBoneWorldLocationByName(skel, L"hand_L", o) || !E::GetBoneWorldLocationByName(skel, L"finger_3_1_L", mid) ||
-        !E::GetBoneWorldLocationByName(skel, L"finger_1_1_L", thumb))
+    if (!s_set || !PartLive(r.ootHand)) return false;
+    std::string why;
+    void* body = PosedBody(r.owner, why);
+    V3 o{};
+    ue_wrap::FRotator rot{};
+    if (!body || !E::GetBoneWorldLocationByName(body, L"hand_L", o) || !BoneRot(body, L"hand_L", rot)) {
+        if (now - s_failLogAt > 5000) {
+            s_failLogAt = now;
+            UE_LOGW("link_sword: peer OoT hand sword NOT placed (no posed hand_L): %s", why.c_str());
+        }
+        ShowPart(r.ootHand, false);
         return false;
-    V3 x = Sub(mid, o);
-    const float span = std::sqrt(Dot(x, x));
-    if (span < 2.f || span > 40.f || !Norm(x)) return false;   // not posed bones (mesh_playerVisible's read 0.1 cm)
-    V3 z = Cross(x, Sub(thumb, o));
-    if (!Norm(z)) return false;
-    const V3 y = Cross(z, x);
-    ue_wrap::ParamFrame rf(s_rot);
-    rf.Set<V3>(L"Forward", x);
-    rf.Set<V3>(L"Right", y);
-    rf.Set<V3>(L"Up", z);
-    if (!ue_wrap::Call(s_kml, rf)) return false;
-    const ue_wrap::FRotator rot = rf.Get<ue_wrap::FRotator>(L"ReturnValue");
+    }
+    ShowPart(r.ootHand, true);
     if (s_scale) {
         ue_wrap::ParamFrame sf(s_scale);
         sf.Set<V3>(L"NewScale", V3{1.f, 1.f, 1.f});
@@ -717,8 +760,8 @@ bool PlaceOotHand(Rig& r, bool logIt) {
     sf.Set<bool>(L"bTeleport", true);
     if (!ue_wrap::Call(r.ootHand.comp, sf)) return false;
     if (logIt) {
-        UE_LOGI("link_sword: peer OoT hand sword placed: hand_L (%.0f %.0f %.0f), hand->middle %.1f cm, x (%.2f %.2f %.2f) "
-                "z (%.2f %.2f %.2f)", o.X, o.Y, o.Z, span, x.X, x.Y, x.Z, z.X, z.Y, z.Z);
+        UE_LOGI("link_sword: peer OoT hand sword placed at hand_L (%.0f %.0f %.0f) rot (P %.0f Y %.0f R %.0f); %s", o.X, o.Y, o.Z,
+                rot.Pitch, rot.Yaw, rot.Roll, why.c_str());
         LogBounds(r.ootHand.comp, "peer OoT hand sword");
     }
     return true;
@@ -730,20 +773,46 @@ void StopHold(Rig& r) {
     r.holding = false;
     r.band = -1;
     r.slashUntil = 0;
+    r.posAt = 0;
+    r.speed = 0.f;
 }
 
-// The stance while drawn (its walk/run take follows the puppet's speed), nothing during a slash, stopped when put away.
+// The puppet's real ground speed from its own position (Kam 12-11: "walks in place" -- the streamed CMC velocity kept a
+// walk take on a puppet standing still), smoothed; the band has hysteresis so a stop or a start switches once.
+int MovedBand(Rig& r, int64_t now) {
+    V3 p{};
+    if (!E::TryGetActorLocation(r.owner, p)) return r.band < 0 ? 0 : r.band;
+    if (r.posAt > 0 && now > r.posAt) {
+        const V3 d = Sub(p, r.lastPos);
+        const float dt = static_cast<float>(now - r.posAt) / 1000.f;
+        const float v = std::sqrt(d.X * d.X + d.Y * d.Y) / dt;
+        const float a = (std::min)(1.f, dt / 0.15f);   // ~150 ms smoothing
+        r.speed += (v - r.speed) * a;
+    }
+    r.lastPos = p;
+    r.posAt = now;
+    int band = r.band < 0 ? 0 : r.band;
+    if (band == 0 && r.speed > kWalkOnCms) band = 1;
+    else if (band >= 1 && r.speed < kWalkOffCms) band = 0;
+    if (band >= 1) band = r.speed > (band == 2 ? kRunOffCms : kRunOnCms) ? 2 : 1;
+    return band;
+}
+
+// The stance while drawn (its walk/run take follows the puppet's own movement), nothing during a slash, stopped when put away.
 void TickHold(Rig& r, void* montage, bool drawn, int64_t now) {
     if (!drawn || !montage) { StopHold(r); return; }
     r.holding = true;
-    if (now < r.slashUntil) return;
-    if (r.band >= 0 && now - r.bandAt < kBandCheckMs) return;
+    const int band = MovedBand(r, now);
+    if (now < r.slashUntil) { r.wantBand = band; return; }
+    r.wantBand = band;
+    if (band == r.band && (now - r.bandAt < kBandCheckMs || coop::puppet_punch::IsTakePlaying(r.owner, montage))) return;
     r.bandAt = now;
-    const int band = coop::puppet_punch::SpeedBand(r.owner);
-    if (band == r.band && coop::puppet_punch::IsTakePlaying(r.owner, montage)) return;
-    const bool ok = coop::puppet_punch::PlayTake(r.owner, montage, L"ready");
+    const bool ok = coop::puppet_punch::PlayTake(r.owner, montage, L"ready", band);
     static int s_logs = 0;
-    if (s_logs < 4) { ++s_logs; UE_LOGI("link_sword: OoT stance on puppet %p band %d -> %s", r.owner, band, ok ? "playing" : "refused"); }
+    if (s_logs < 8) {
+        ++s_logs;
+        UE_LOGI("link_sword: OoT stance on puppet %p band %d (moving %.0f cm/s) -> %s", r.owner, band, r.speed, ok ? "playing" : "refused");
+    }
     r.band = band;
 }
 
@@ -774,10 +843,10 @@ void TickRig(Rig& r, void* owner, bool link, bool drawn, bool handSword, int64_t
     ShowPart(r.full, !drawn);
     ShowPart(r.empty, drawn);
     ShowPart(r.hand, handSword && !oot);
-    ShowPart(r.ootHand, handSword && oot);
+    if (!(handSword && oot)) ShowPart(r.ootHand, false);   // PlaceOotHand shows it once it has a posed hand
     if (handSword) {
         const bool first = !r.handLogged;
-        if (oot ? PlaceOotHand(r, first) : PlaceHandSword(r, first)) r.handLogged = true;
+        if (oot ? PlaceOotHand(r, first, now) : PlaceHandSword(r, first)) r.handLogged = true;
     } else {
         r.handLogged = false;
     }
@@ -918,7 +987,7 @@ void OnPeerSwing(uint8_t slot) {
     if (slot >= coop::players::kMaxPeers) return;
     Rig& r = g_rigs[slot];
     if (!r.holding || !r.owner || !R::IsLiveByIndex(r.owner, r.ownerIdx) || !g_holdMontage) return;
-    if (!coop::puppet_punch::PlayTake(r.owner, g_holdMontage, L"slash")) return;
+    if (!coop::puppet_punch::PlayTake(r.owner, g_holdMontage, L"slash", r.wantBand)) return;
     r.slashUntil = NowMs() + kSlashMs;
     r.band = -1;   // the stance comes back when the slash is over
     static int s_logs = 0;

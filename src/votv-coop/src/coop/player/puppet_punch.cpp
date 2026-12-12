@@ -261,12 +261,12 @@ int SpeedBand(void* puppetActor) {
     return speed >= kRunMin ? 2 : speed >= kWalkMin ? 1 : 0;
 }
 
-bool PlayTake(void* puppetActor, void* montage, const wchar_t* base) {
+bool PlayTake(void* puppetActor, void* montage, const wchar_t* base, int bandIn) {
     UE_ASSERT_GAME_THREAD("puppet_punch::PlayTake");
     if (!puppetActor || !R::IsLive(puppetActor) || !montage || !base) return false;
     if (coop::players::Registry::Get().IsLocal(puppetActor)) return false;
     if (!ResolveFns()) return false;
-    const int band = SpeedBand(puppetActor);
+    const int band = bandIn >= 0 ? bandIn : SpeedBand(puppetActor);
     const std::wstring movingName = std::wstring(base) + (band == 2 ? L"_run" : L"_walk");
     const R::FName section = ue_wrap::fname_utils::StringToFName(base);
     const R::FName moving = ue_wrap::fname_utils::StringToFName(movingName.c_str());

@@ -30,7 +30,8 @@ void Tick();
 // Any third-person montage on the Kel skeleton played the way the punch is (reused by link_sword for Link's OoT stance
 // and slash): `base` or, for a moving puppet, "<base>_walk" / "<base>_run" (the same speed bands), on both rendered
 // bodies. False when nothing played (no anim instance, the montage refused). Never the local player's body. Game thread.
-bool PlayTake(void* puppetActor, void* montage, const wchar_t* base);
+// `band` (0 stand, 1 walk, 2 run) picks the take; -1 = from the puppet's streamed velocity (SpeedBand).
+bool PlayTake(void* puppetActor, void* montage, const wchar_t* base, int band = -1);
 // The take band PlayTake would pick now: 0 standing, 1 walking, 2 running.
 int SpeedBand(void* puppetActor);
 // Is `montage` playing on the puppet's visible body.
