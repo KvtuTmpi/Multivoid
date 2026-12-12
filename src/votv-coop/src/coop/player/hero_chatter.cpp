@@ -274,6 +274,7 @@ Kind KindOf(const std::string& id) {
     if (EndsWith(u, "_FIGHT")) return Kind::Event;            // scare_fights' GOKU_KRAMPUS_FIGHT etc. (Kam 12-12)
     if (u.rfind("TETO_", 0) == 0) return Kind::Event;         // teto_visit's lines (Kam 12-12)
     if (u.rfind("YAM_", 0) == 0 || u.rfind("YD_", 0) == 0) return Kind::Event;   // yamcha_visit's lines (Kam 12-12)
+    if (u.rfind("SS_", 0) == 0) return Kind::Event;           // goku_kit's Super Saiyan lines (Kam 12-12)
     if (u.rfind("NIGHT_", 0) == 0) return Kind::Night;
     if (u.rfind("SIGNAL_", 0) == 0) return Kind::Signal;
     if (u.rfind("RAIN_", 0) == 0) return Kind::Rain;
@@ -333,11 +334,12 @@ void LoadData() {
         const std::string upScene = Upper(l.scene);
         // Nor do the scare fights' *_FIGHT scenes (story_reactions sends them as "EV#<index>" too), nor teto_visit's
         // TETO_* scenes (its StoryEvent carries a scene id; TETO_HELLO_OTHER is 16 characters), nor yamcha_visit's
-        // YAM_* / YD_* scenes (the same: a scene id on its StoryEvent).
+        // YAM_* / YD_* scenes (the same: a scene id on its StoryEvent), nor goku_kit's SS_* lines (its HeroCue carries
+        // the scene's index and the line's order).
         const bool evScene = upScene.rfind("EV_", 0) == 0 || upScene.rfind("HJ_LOADER_", 0) == 0 ||
                              upScene.rfind("HJ_CLAP_", 0) == 0 || EndsWith(upScene, "_FIGHT") ||
                              upScene.rfind("TETO_", 0) == 0 || upScene.rfind("YAM_", 0) == 0 ||
-                             upScene.rfind("YD_", 0) == 0;
+                             upScene.rfind("YD_", 0) == 0 || upScene.rfind("SS_", 0) == 0;
         // 30 s: Goku's YAM_TALK_1 4 runs 26.9 s (Kam's own line); hero_voice's ChatLoad takes chatter clips that long.
         if (l.scene.empty() || (l.scene.size() >= N::kHeroChatSceneMax && !evScene) || l.scene.size() > 48 || l.order < 1 || l.order > 255 ||
             l.role.empty() || !SafeFile(l.file) || l.durMs <= 0 || l.durMs > 30000) {

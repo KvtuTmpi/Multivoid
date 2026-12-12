@@ -140,6 +140,10 @@ bool ChatPlaySelf(const std::string& name, float gain = 0.8f);
 // own chatter line (ChatPlay) cuts it, so a speaker never says two lines at once. ChatStopStory stops it. False when
 // hero voices are off or the clip, the body's pose, the device or a free voice is not ready. Game thread.
 bool ChatPlayAside(const std::string& name, int slot, bool local, float gain);
+// Something is being said on peer slot `slot`'s body (`local`: this player's own): a chatter line or aside (an event's
+// line, the scare fights' GOKU_*_FIGHT), its own spoken line (hurt, jump) or a Super Saiyan voice (rage, burst, power
+// down). goku_kit's Super Saiyan lines wait for it (Kam 12-12). Game thread.
+bool LinePlaying(int slot, bool local);
 
 // For miku_quirks' test log: the level the own song voice is playing at now (-1 when none plays), and whether the own
 // music box is playing. Game thread.

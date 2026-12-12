@@ -51,6 +51,9 @@ int64_t FormPhaseMs();
 // No fall damage on the local player until the steady-clock time `untilMs` (goku_kit: leaving Super Saiyan in flight
 // lands him safely), whatever his form then.
 void HoldFallGuardUntil(int64_t untilMs);
+// The last end of the form was a natural one (time up, or the F1 test End button: Power Down played), not a death or
+// the skin changed away. goku_kit's SS_END line (Kam 12-12). Game thread.
+bool LastEndNatural();
 
 // The F1 test buttons (Kam 12-12, test builds only: VOTVCOOP_DEV_SSJ_BUTTON). Any thread (the pane is the render
 // thread's). The local player wears goku_kakarot_*; FormPhase() as of the last Tick.

@@ -225,7 +225,8 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
                 ? static_cast<uint8_t>(msg.senderPeerSlot)
                 : static_cast<uint8_t>(0xFF);
         // The scare fights ride this kind (Kam 12-12): their two ops go to scare_fights, never to Vegeta's visit.
-        if (ve.op == net::kVegOpScareHit || ve.op == net::kVegOpScareKill) coop::scare_fights::OnWire(ve, veslot);
+        if (ve.op == net::kVegOpScareHit || ve.op == net::kVegOpScareKill || ve.op == net::kVegOpScareWin)
+            coop::scare_fights::OnWire(ve, veslot);
         else coop::vegeta_drop::OnCue(ve, veslot);
         break;
     }

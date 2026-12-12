@@ -9,10 +9,12 @@
 
 #include "coop/player/goku_kit.h"
 
+#include "coop/comms/chat_feed.h"
 #include "coop/input/input_owner.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/goku_quirks.h"
+#include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/ki_fx.h"
 #include "coop/player/hit_intent.h"
@@ -49,6 +51,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <random>
 #include <string>
 
 namespace coop::goku_kit {
@@ -526,6 +529,42 @@ struct Local {
 };
 Local g_l;
 
+// ---- the Super Saiyan lines (Kam 12-12, Fish "Goku: SS": chatter.tsv SS_* scenes, role GOKU) ----
+// One random line of a moment, said by the local Goku only (an aside on his body at the hero lines level) and sent as a
+// kGokuKitCueFx pick kFxSsLine | scene << 3 | order, so every other peer says it at his body (3D). A line waits for his
+// body to be quiet (no chatter / event line, no GOKU_*_FIGHT line, no kit shout, no story event) or is dropped.
+enum SsScene : uint8_t { kSsTransform, kSsIdle, kSsFly, kSsKameFull, kSsFight, kSsWin, kSsFriend, kSsEnd, kSsScenes };
+constexpr const char* const kSsIds[kSsScenes] = {"SS_TRANSFORM", "SS_IDLE",   "SS_FLY",    "SS_KAME_FULL",
+                                                 "SS_FIGHT",     "SS_WIN",    "SS_FRIEND", "SS_END"};
+constexpr uint8_t kFxSsLine = 0x80;   // | scene << 3 | order (1..7): 0x80..0xBF, past the fire levels' 0x40..0x7F
+constexpr int kSsMaxOrder = 7;
+constexpr int64_t kSsIdleMinMs = 60000, kSsIdleSpanMs = 60000;   // every 60-120 s while Super Saiyan and idle
+constexpr int64_t kSsNotFightingMs = 15000;                      // idle: no blow on a scare for this long
+constexpr int64_t kSsFlyGapMs = 45000;
+constexpr int64_t kSsKameFullHeldMs = 5000, kSsKameAfterMs = 1500;
+constexpr unsigned kSsFightPct = 30;
+constexpr int64_t kSsFightGapMs = 8000, kSsFightDelayMs = 700;   // the delay: a GOKU_*_FIGHT line cued by the host first
+constexpr int64_t kSsWinQuietMs = 1200;                          // the fight queue's gap between two lines is <= 1 s
+constexpr float kSsFriendCm = 500.f;
+constexpr int64_t kSsFriendGapMs = 3 * 60 * 1000;
+struct SsLocal {
+    void* me = nullptr;
+    bool wasSsj = false;
+    int64_t busyUntil = 0, quietSince = 0;
+    int64_t transformDue = 0, transformGiveUp = 0;
+    int64_t idleAt = 0;
+    int64_t flyNext = 0, flyDue = 0;
+    int64_t kameDue = 0, kameGiveUp = 0;
+    int64_t lastHitMs = 0, fightNext = 0, fightDue = 0;
+    int64_t winDue = 0, winGiveUp = 0;
+    bool winAfter = false, winSeen = false;
+    int64_t friendNext = 0, friendDue = 0, friendScanAt = 0;
+    bool nearPeer[coop::players::kMaxPeers] = {};
+    int64_t endDue = 0, endGiveUp = 0;
+};
+SsLocal g_ss;
+std::minstd_rand g_ssRng{std::random_device{}()};
+
 struct Offsets { void* cls = nullptr; int32_t mode = -1, vel = -1, maxFly = -1, brakeFly = -1; };
 Offsets g_o;
 void* Cmc(void* me) {
@@ -607,6 +646,7 @@ void StartFlight() {
     SetMode(me, kModeFlying);
     g_l.flying = true;
     if (g_l.kame == Kame::Idle) LocalOneShot(kFlyStart, kHover);
+    if (NowMs() >= g_ss.flyNext) g_ss.flyDue = NowMs() + 250;   // SS_FLY, at most once per 45 s
     UE_LOGI("goku_kit: flight on (double-tap Space)");
 }
 
@@ -716,7 +756,7 @@ constexpr float kFlyRangeCm = 1500.f;
 size_t g_kitWarm = 0;                        // the next clip KitWarm loads (one a tick)
 // The local Kamehameha's release: the short "Kamehame..." being said before the fire (saying, until fireAt), and the
 // level the fire carries.
-struct KameRelease { bool saying = false; int64_t fireAt = 0; uint8_t level = 0; };
+struct KameRelease { bool saying = false; int64_t fireAt = 0; uint8_t level = 0; int64_t heldMs = 0; };
 KameRelease g_kx;
 uint8_t g_rLevel[coop::players::kMaxPeers] = {};   // the others' last fire level (their beam's width)
 
@@ -897,6 +937,60 @@ void TickRings() {
     }
 }
 
+void* PuppetOf(uint8_t slot);
+
+// A Super Saiyan line on a body (`slot` < 0: the local player's own): the clip as an aside, the subtitle within 30 m.
+// The clip's length in ms, or -1 when this peer's chatter.tsv has no such row with a clip.
+int SsPlay(int scene, int order, int slot) {
+    if (scene < 0 || scene >= kSsScenes) return -1;
+    coop::hero_chatter::EventLine row;
+    if (!coop::hero_chatter::FindEventLine(kSsIds[scene], order, row) || !row.hasClip) {
+        UE_LOGI("goku_kit: %s line %d is not in this chatter.tsv (or has no clip) -- skipped here", kSsIds[scene], order);
+        return -1;
+    }
+    const bool local = slot < 0;
+    const int ms = HV::ChatLoad(row.file, row.path);
+    const bool played = ms >= 0 && HV::ChatPlayAside(row.file, local ? 0 : slot, local, 1.f);
+    bool nearMe = local;
+    if (!nearMe) {
+        ue_wrap::FVector a{}, b{};
+        void* body = PuppetOf(static_cast<uint8_t>(slot));
+        nearMe = g_l.me && R::IsLive(g_l.me) && body && E::TryGetActorLocation(g_l.me, a) && E::TryGetActorLocation(body, b) &&
+                 Len(ue_wrap::FVector{a.X - b.X, a.Y - b.Y, a.Z - b.Z}) <= 3000.f;
+    }
+    if (nearMe && !row.text.empty()) coop::chat_feed::Push("Goku: " + row.text, coop::chat_feed::Keep::Transient);
+    UE_LOGI("goku_kit: %s line %d (slot %d)%s", kSsIds[scene], order, slot,
+            played ? "" : " -- not heard here (hero voices off, or the clip/output not ready)");
+    return ms >= 0 ? ms : row.durMs;
+}
+
+// The local Goku's body is quiet: no line of his own (chatter, an event's, the fight's), no kit shout, no story event.
+bool SsFree() {
+    return NowMs() >= g_ss.busyUntil && !HV::StoryActive() && !HV::LinePlaying(0, true) &&
+           !HV::KitPlaying(kLaneVoice, 0, true);
+}
+
+// One random GOKU line of the scene, said by the local Goku and sent to the others. False: no line with a clip.
+bool SsSay(int scene, const char* why) {
+    int orders[kSsMaxOrder], n = 0;
+    for (int o = 1; o <= kSsMaxOrder; ++o) {
+        coop::hero_chatter::EventLine l;
+        if (coop::hero_chatter::FindEventLine(kSsIds[scene], o, l) && l.hasClip && l.role == "GOKU") orders[n++] = o;
+    }
+    if (n == 0) {
+        UE_LOGI("goku_kit: %s (%s) -- no GOKU line with a clip in chatter.tsv", kSsIds[scene], why);
+        return false;
+    }
+    const int o = orders[g_ssRng() % static_cast<unsigned>(n)];
+    const int ms = SsPlay(scene, o, -1);
+    if (ms < 0) return false;
+    SendCue(N::kGokuKitCueFx, static_cast<uint8_t>(kFxSsLine | (scene << 3) | o));
+    g_ss.busyUntil = NowMs() + ms + 400;
+    g_ss.quietSince = 0;
+    UE_LOGI("goku_kit: Super Saiyan line %s %d (%s)", kSsIds[scene], o, why);
+    return true;
+}
+
 void KameCancel(const char* why) {
     if (g_l.kame == Kame::Idle) return;
     g_l.kame = Kame::Idle;
@@ -968,6 +1062,7 @@ void TickKame(bool input) {
             else if (held < kChantBuildMs) lv = (std::max)(static_cast<int>(kLevelShortMax) + 1, (std::min)(lv, kLevelMax - 1));
             else lv = kLevelMax;
             g_kx.level = static_cast<uint8_t>(lv);
+            g_kx.heldMs = held;
             if (held < kShortMaxMs) {
                 // The short one: the chant is cut, "Kamehame..." is said, and the fire follows it.
                 g_kx.saying = true;
@@ -998,6 +1093,10 @@ void TickKame(bool input) {
             KameFireSounds(-1, g_kx.level);
             KameBlast(-1, me, g_kx.level, g_l.kameAir);
             KameHit();
+            if (g_kx.heldMs >= kSsKameFullHeldMs) {   // SS_KAME_FULL 1.5 s on (after the shout, if it still sounds)
+                g_ss.kameDue = now + kSsKameAfterMs;
+                g_ss.kameGiveUp = now + kSsKameAfterMs + 12000;
+            }
         }
         if (in >= ClipMs(kKFireStart)) {
             g_l.kame = Kame::Fire;
@@ -1144,6 +1243,122 @@ void TickRemotes() {
     }
 }
 
+// The local Goku's Super Saiyan lines, each tick after TickLocal.
+void TickSs() {
+    const int64_t now = NowMs();
+    if (g_ss.me != g_l.me) {
+        g_ss = SsLocal{};
+        g_ss.me = g_l.me;
+    }
+    if (!g_l.me || !g_l.goku) {
+        if (g_ss.wasSsj) {
+            void* me = g_ss.me;
+            g_ss = SsLocal{};
+            g_ss.me = me;
+        }
+        return;
+    }
+    const bool ssj = g_l.ssj;
+    if (SsFree()) { if (g_ss.quietSince == 0) g_ss.quietSince = now; }
+    else g_ss.quietSince = 0;
+    const bool quiet = g_ss.quietSince != 0;
+    const int64_t quietMs = quiet ? now - g_ss.quietSince : 0;
+    // the others within 5 m, a few times a second
+    bool friendCame = false;
+    if (now >= g_ss.friendScanAt) {
+        g_ss.friendScanAt = now + 250;
+        ue_wrap::FVector a{};
+        const bool haveMe = E::TryGetActorLocation(g_l.me, a);
+        for (int i = 0; i < coop::players::kMaxPeers; ++i) {
+            void* body = haveMe ? PuppetOf(static_cast<uint8_t>(i)) : nullptr;
+            ue_wrap::FVector b{};
+            const bool nearNow = body && body != g_l.me && E::TryGetActorLocation(body, b) &&
+                                 Len(ue_wrap::FVector{a.X - b.X, a.Y - b.Y, a.Z - b.Z}) <= kSsFriendCm;
+            if (nearNow && !g_ss.nearPeer[i] && g_ss.wasSsj && ssj) friendCame = true;   // came near while gold
+            g_ss.nearPeer[i] = nearNow;
+        }
+    }
+    if (ssj && !g_ss.wasSsj) {   // the change is done: the transform's line after its voice, the idle clock starts
+        g_ss.transformDue = now;
+        g_ss.transformGiveUp = now + 10000;
+        g_ss.idleAt = now + kSsIdleMinMs + static_cast<int64_t>(g_ssRng() % static_cast<unsigned>(kSsIdleSpanMs + 1));
+    }
+    if (!ssj && g_ss.wasSsj) {   // the form is over: the gold-only lines go; SS_END when it ended naturally
+        g_ss.transformDue = g_ss.kameDue = g_ss.fightDue = g_ss.winDue = g_ss.friendDue = g_ss.flyDue = 0;
+        if (coop::goku_quirks::LastEndNatural()) {
+            g_ss.endDue = now + 500;
+            g_ss.endGiveUp = now + 8000;
+        }
+    }
+    g_ss.wasSsj = ssj;
+    if (friendCame && now >= g_ss.friendNext && g_ss.friendDue == 0) g_ss.friendDue = now + 5000;   // its give-up
+    // SS_END: after Power Down
+    if (g_ss.endDue != 0 && now >= g_ss.endDue) {
+        if (now > g_ss.endGiveUp) g_ss.endDue = 0;
+        else if (quietMs >= 300) {
+            g_ss.endDue = 0;
+            SsSay(kSsEnd, "Super Saiyan ended");
+        }
+    }
+    if (!ssj) return;
+    // SS_TRANSFORM: once the transform's own voice has been said
+    if (g_ss.transformDue != 0 && now >= g_ss.transformDue) {
+        if (now > g_ss.transformGiveUp) g_ss.transformDue = 0;
+        else if (g_voTransformAt[coop::players::kMaxPeers] == 0 && quietMs >= 250) {
+            g_ss.transformDue = 0;
+            SsSay(kSsTransform, "became Super Saiyan");
+        }
+    }
+    // SS_WIN: the host's word of his kill; after the fight's win line when one was queued
+    if (g_ss.winDue != 0 && now >= g_ss.winDue) {
+        if (g_ss.winAfter && !g_ss.winSeen) {
+            if (HV::LinePlaying(0, true)) g_ss.winSeen = true;
+            else if (now > g_ss.winDue + 6000) g_ss.winAfter = false;   // it never started here: go on
+        }
+        if (now > g_ss.winGiveUp) g_ss.winDue = 0;
+        else if ((!g_ss.winAfter || g_ss.winSeen) && quietMs >= kSsWinQuietMs) {
+            g_ss.winDue = 0;
+            g_ss.fightDue = 0;
+            SsSay(kSsWin, "a scare beaten");
+        }
+    }
+    // SS_FIGHT: dropped when a GOKU_*_FIGHT line (or anything) is being said
+    if (g_ss.fightDue != 0 && now >= g_ss.fightDue) {
+        g_ss.fightDue = 0;
+        if (g_ss.winDue == 0 && quiet && SsSay(kSsFight, "a hit on a scare")) g_ss.fightNext = now + kSsFightGapMs;
+    }
+    // SS_KAME_FULL
+    if (g_ss.kameDue != 0 && now >= g_ss.kameDue) {
+        if (now > g_ss.kameGiveUp) g_ss.kameDue = 0;
+        else if (quiet) {
+            g_ss.kameDue = 0;
+            SsSay(kSsKameFull, "a full Kamehameha");
+        }
+    }
+    // SS_FLY
+    if (g_ss.flyDue != 0) {
+        if (now > g_ss.flyDue + 2000) g_ss.flyDue = 0;
+        else if (now >= g_ss.flyDue && quiet) {
+            g_ss.flyDue = 0;
+            if (SsSay(kSsFly, "flight start")) g_ss.flyNext = now + kSsFlyGapMs;
+        }
+    }
+    // SS_FRIEND
+    if (g_ss.friendDue != 0) {
+        if (now > g_ss.friendDue) g_ss.friendDue = 0;
+        else if (quiet) {
+            g_ss.friendDue = 0;
+            if (SsSay(kSsFriend, "a player came within 5 m")) g_ss.friendNext = now + kSsFriendGapMs;
+        }
+    }
+    // SS_IDLE: grounded, not fighting, nothing said
+    if (g_ss.idleAt != 0 && now >= g_ss.idleAt && !g_l.flying && g_l.kame == Kame::Idle &&
+        ModeOf(g_l.me) == kModeWalking && now - g_ss.lastHitMs >= kSsNotFightingMs && quietMs >= 2000) {
+        SsSay(kSsIdle, "idle");
+        g_ss.idleAt = now + kSsIdleMinMs + static_cast<int64_t>(g_ssRng() % static_cast<unsigned>(kSsIdleSpanMs + 1));
+    }
+}
+
 // The kit's sounds and rings each tick: the clips warmed one a tick while a Goku is around, the local and the others'
 // flight wind (the others' from the take their body plays), the shockwave rings.
 void TickKitSounds() {
@@ -1215,6 +1430,7 @@ void SetSession(coop::net::Session* session) { g_session.store(session, std::mem
 
 void Tick() {
     TickLocal();
+    TickSs();
     SyncFlightBob(g_l.me, g_l.flying);
     TickRemotes();
     TickKitSounds();
@@ -1273,6 +1489,11 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
         TransformSounds(slot);
         break;
     default:
+        if ((pick & 0xC0) == kFxSsLine) {   // his Super Saiyan line, at his body
+            const int order = pick & 0x07;
+            if (order >= 1) SsPlay((pick >> 3) & 0x07, order, slot);
+            break;
+        }
         if ((pick & 0xC0) == kFxFireLevel) {   // the beam on at its level: sounds, beam width, shake, ring, host push
             const uint8_t level = static_cast<uint8_t>((std::min)(pick & 0x3F, static_cast<int>(kLevelMax)));
             r.look.beamOn = true;
@@ -1311,6 +1532,26 @@ void OnSessionEnd() {
     for (uint8_t& lv : g_rLevel) lv = 0;
     g_kx = KameRelease{};
     g_kitWarm = 0;
+    g_ss = SsLocal{};
+}
+
+void OnScareHit() {
+    if (!g_l.goku) return;
+    const int64_t now = NowMs();
+    g_ss.lastHitMs = now;
+    if (!g_l.ssj || now < g_ss.fightNext || g_ss.fightDue != 0 || g_ss.winDue != 0) return;
+    if (g_ssRng() % 100 >= kSsFightPct) return;
+    g_ss.fightDue = now + kSsFightDelayMs;
+}
+
+void OnScareWin(bool afterFightLine) {
+    if (!g_l.goku || !g_l.ssj) return;
+    const int64_t now = NowMs();
+    g_ss.winDue = now + 500;
+    g_ss.winGiveUp = now + (afterFightLine ? 25000 : 8000);
+    g_ss.winAfter = afterFightLine;
+    g_ss.winSeen = false;
+    g_ss.fightDue = 0;
 }
 
 bool OnKey(unsigned msg, uintptr_t wParam, intptr_t) {

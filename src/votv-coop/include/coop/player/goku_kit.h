@@ -36,5 +36,11 @@ bool IsKitCue(uint8_t kind);
 void OnSessionEnd();
 // The window procedure's key filter: true swallows Q while the local Goku is Super Saiyan. Any thread.
 bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam);
+// The Super Saiyan lines (Kam 12-12, Fish "Goku: SS", chatter.tsv SS_* scenes), said by the local Goku only and heard
+// by the others at his body (a kGokuKitCueFx line pick). scare_fights tells the kit of the local Goku's blow on a scare
+// (any role) and of his kill (the host's word; `afterFightLine`: a GOKU_*_FIGHT win line was queued, SS_WIN waits for
+// it to end). Game thread.
+void OnScareHit();
+void OnScareWin(bool afterFightLine);
 
 }  // namespace coop::goku_kit

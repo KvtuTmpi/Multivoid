@@ -10,6 +10,7 @@
 #include "coop/creatures/owner_entity_sync.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
+#include "coop/player/goku_kit.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
@@ -175,11 +176,31 @@ Foe& FoeOf(void* actor, int kind) {
     return g_foes.back();
 }
 
-void Line(int kind, int order, int slot, const char* why) {
-    if (order <= 0) return;
-    if (!coop::story_reactions::QueueLine(kKinds[kind].fight, order, slot, why))
-        UE_LOGI("scare_fights: %s line %d by slot %d not queued (no host chatter, no hero, or no clip)",
-                kKinds[kind].fight, order, slot);
+bool Line(int kind, int order, int slot, const char* why) {
+    if (order <= 0) return false;
+    if (coop::story_reactions::QueueLine(kKinds[kind].fight, order, slot, why)) return true;
+    UE_LOGI("scare_fights: %s line %d by slot %d not queued (no host chatter, no hero, or no clip)",
+            kKinds[kind].fight, order, slot);
+    return false;
+}
+
+// HOST: the Goku in `slot` beat a scare -- his own kit says SS_WIN (Kam 12-12), after the fight's win line when one
+// was queued (`afterLine`). The host's own Goku is told here; a client's by kVegOpScareWin.
+void TellWin(int kind, int slot, bool afterLine, const FVector& at) {
+    if (slot == coop::players::Registry::Get().LocalPeerId()) {
+        coop::goku_kit::OnScareWin(afterLine);
+        return;
+    }
+    N::Session* s = g_session.load(std::memory_order_acquire);
+    if (!s || !s->running() || !s->connected() || slot < 0 || slot >= coop::players::kMaxPeers) return;
+    N::VegetaEventPayload p{};
+    p.op = N::kVegOpScareWin;
+    p.scene = static_cast<uint8_t>(kind);
+    p.order = afterLine ? 1 : 0;
+    p.x = at.X;
+    p.y = at.Y;
+    p.z = at.Z;
+    s->SendReliableToSlot(slot, N::ReliableKind::VegetaEvent, &p, sizeof(p));
 }
 
 // A Handsome Jack in the world within kClapCm of `at`: his slot, or -1.
@@ -215,7 +236,8 @@ void Kill(Foe f, int slot, const FVector& at) {
         UE_LOGI("scare_fights: %s beaten by slot %d -- K2_DestroyActor %s%s", k.name, slot, ok ? "ok" : "FAILED",
                 f.kind == N::kScareKrampus ? " (its ReceiveDestroyed ends its event: setEvent false)" : "");
     }
-    Line(f.kind, Roll(k.winLo, k.winHi), slot, "the scare beaten");
+    const bool winLine = Line(f.kind, Roll(k.winLo, k.winHi), slot, "the scare beaten");
+    TellWin(f.kind, slot, winLine, at);
     if (k.clap > 0) {
         const int jack = JackNear(at);
         if (jack >= 0) Line(f.kind, k.clap, jack, "Jack's slow clap");
@@ -276,6 +298,7 @@ void HostHit(int slot, bool local, int kind, const FVector& claimed, float damag
 
 // Any peer: its own Goku's blow on the scare `actor` of `kind`, at `at`.
 void LocalBlow(int kind, const FVector& at, float damage, const char* why) {
+    coop::goku_kit::OnScareHit();   // SS_FIGHT now and then (Kam 12-12)
     const int self = coop::players::Registry::Get().LocalPeerId();
     if (IsAuthority()) {
         HostHit(self < coop::players::kMaxPeers ? self : 0, true, kind, at, damage, why);
@@ -354,6 +377,10 @@ void OnWire(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
     if (p.op == N::kVegOpScareHit) {
         if (!IsAuthority() || senderSlot >= coop::players::kMaxPeers) return;   // a client's request, on the host alone
         HostHit(senderSlot, false, p.scene, at, p.yaw, "a client's punch");
+        return;
+    }
+    if (p.op == N::kVegOpScareWin) {   // the host's word: our Goku beat it
+        if (!IsAuthority() && senderSlot == 0) coop::goku_kit::OnScareWin(p.order != 0);
         return;
     }
     if (p.op == N::kVegOpScareKill) {

@@ -1687,6 +1687,18 @@ bool ChatPlayAside(const std::string& name, int slot, bool local, float gain) {
     return false;
 }
 
+bool LinePlaying(int slot, bool local) {
+    if (!local && (slot < 0 || slot >= coop::players::kMaxPeers)) return false;
+    const int idx = local ? kLocalIdx : slot;
+    for (const Voice& v : g_voices) {
+        if (!v.active.load(std::memory_order_acquire) || v.stop.load(std::memory_order_relaxed)) continue;
+        if (v.owner == (kChatOwner | idx) || v.owner == (kChatAsideOwner | idx) || v.owner == idx ||
+            v.owner == OwnerOf(kRage, idx) || v.owner == OwnerOf(kBurst, idx) || v.owner == OwnerOf(kPowerDown, idx))
+            return true;
+    }
+    return false;
+}
+
 bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain, float rangeCm) {
     UE_ASSERT_GAME_THREAD("hero_voice::ChatPlayAt");
     EnsureLoaded();

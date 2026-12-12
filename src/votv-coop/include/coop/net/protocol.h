@@ -61,7 +61,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-12 local build: 2920 -> 2921 (StoryEvent: kStoryEventTeto, Kasane Teto's visit to Miku).
 // Kam 12-12 Update 7: 2921 -> 2922 (StoryEvent: kStoryEventYamcha, Yamcha's visit; HeroCue: the Goku SSJ kit's kinds
 // kGokuKitCue*, flight / Kamehameha / aura on the puppet; HitIntent: kHitVerbKi, the Kamehameha's hit).
-inline constexpr uint16_t kProtocolVersion = 2922;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit
+// Kam 12-12 Goku SS lines: 2922 -> 2923 (VegetaEvent: kVegOpScareWin, a client Goku's scare kill; HeroCue kGokuKitCueFx:
+// the picks 0x80..0xBF, the Super Saiyan's SS_* lines at his body).
+inline constexpr uint16_t kProtocolVersion = 2923;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4664,6 +4666,9 @@ inline constexpr uint8_t kVegOpCrater = 8;
 // client's own Shadow Figura ran out -- `scene` kScareFigura, x, y, z where the host saw it; the owner removes it.
 inline constexpr uint8_t kVegOpScareHit  = 9;
 inline constexpr uint8_t kVegOpScareKill = 10;
+// kVegOpScareWin (HOST to one client, Kam 12-12): that client's Goku beat `scene` -- its kit says an SS_WIN line;
+// `order` 1 when a GOKU_*_FIGHT win line was queued for him (SS_WIN waits for it to end), x, y, z where the host saw it.
+inline constexpr uint8_t kVegOpScareWin  = 11;
 inline constexpr uint8_t kScareKrampus   = 0;
 inline constexpr uint8_t kScareFigura    = 1;
 inline constexpr uint8_t kScareInsomniac = 2;

@@ -188,6 +188,7 @@ bool HoldingSomething(void* me) {
 enum class Phase { None, Charging, Grace, Ssj };
 Phase g_phase = Phase::None;
 int64_t g_phaseAt = 0;
+bool g_endNatural = false;   // the last EndSsj played Power Down (time up, the test End button)
 bool g_burstDone = false, g_loopDone = false;
 int g_usedDay = -1000;
 std::atomic<int> g_formPhaseSnap{0};   // FormPhase() as of the last Tick, for the F1 pane (render thread)
@@ -1669,6 +1670,7 @@ void EndSsj(void* me, bool silent) {
     BoostOff(me);
     if (coop::local_body::LocalSkinName() == kSsjSkin) coop::local_body::RequestSkin(kBaseSkin, false);
     g_phase = Phase::None;
+    g_endNatural = !silent;
     UE_LOGI("goku_quirks: Super Saiyan wore off");
 }
 
@@ -1685,6 +1687,7 @@ int FormPhase() {
 }
 int64_t FormPhaseMs() { return g_phase == Phase::None ? 0 : NowMs() - g_phaseAt; }
 void HoldFallGuardUntil(int64_t untilMs) { g_fallGuardUntil = std::max(g_fallGuardUntil, untilMs); }
+bool LastEndNatural() { return g_endNatural; }
 
 bool LocalIsGokuCopy() { return coop::local_body::LocalSkinNameCopy().rfind("goku_kakarot_", 0) == 0; }
 int FormPhaseCopy() { return g_formPhaseSnap.load(std::memory_order_relaxed); }
