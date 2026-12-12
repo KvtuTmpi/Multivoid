@@ -53,6 +53,10 @@ void Kill(Actor& a);
 // The local player (the world context for traces and NavMesh queries); null when no world is in.
 void* WorldCtx();
 
+// Actors Ground and Clear never hit: the bots' own copies, whose hitbox capsule (visitor_body) is a WorldDynamic object
+// an object-type trace strikes from inside (Kam 12-11: the bots climbed their own capsule into the sky). Game thread.
+void TraceIgnore(void* actor, bool on);
+
 // The ground under `p` (a {WorldStatic, WorldDynamic} trace from `upCm` over it to `downCm` under it): its height and
 // how flat it is (the hit normal's Z). False on no hit.
 bool Ground(const ue_wrap::FVector& p, float upCm, float downCm, float* z, float* normalZ);

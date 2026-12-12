@@ -4712,6 +4712,7 @@ inline constexpr uint8_t kJackResultNoSky    = 4;   // no open sky near the buye
 inline constexpr uint8_t kJackResultDeployed = 5;   // one of these is already out
 inline constexpr uint8_t kJackResultNoPrice  = 6;   // the host could not price or charge it
 inline constexpr uint8_t kJackResultTooFar   = 7;   // the claimed place is not where the host sees the body
+inline constexpr uint8_t kJackResultIndoors  = 8;   // the buyer is indoors (no clear sky over his head, or in the base)
 struct JackShopPayload {
     uint8_t  op;        // 1 -- kJackOp*
     uint8_t  item;      // 1 -- kJackItem*

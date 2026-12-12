@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace coop::jack_actors {
 namespace {
@@ -200,6 +201,7 @@ bool Emit(const wchar_t* path, const FVector& at, float scale) {
 }
 
 void Kill(Actor& a) {
+    TraceIgnore(a.actor, false);
     if (a.Live()) E::DestroyActor(a.actor);
     a = Actor{};
 }
@@ -209,12 +211,29 @@ void* WorldCtx() {
     return me && R::IsLive(me) ? me : nullptr;
 }
 
+std::vector<void*> g_traceIgnore;
+constexpr uint8_t kStatDyn[] = {0, 1};   // WorldStatic, WorldDynamic (trace.h's LineHitStatDyn set)
+
+bool Line(void* ctx, const FVector& a, const FVector& b, ue_wrap::trace::Hit* h) {
+    return ue_wrap::trace::LineHitForObjects(ctx, a, b, kStatDyn, 2, g_traceIgnore.empty() ? nullptr : g_traceIgnore.data(),
+                                             static_cast<int32_t>(g_traceIgnore.size()), h);
+}
+
+void TraceIgnore(void* actor, bool on) {
+    if (!actor) return;
+    for (auto it = g_traceIgnore.begin(); it != g_traceIgnore.end(); ++it)
+        if (*it == actor) {
+            if (!on) g_traceIgnore.erase(it);
+            return;
+        }
+    if (on) g_traceIgnore.push_back(actor);
+}
+
 bool Ground(const FVector& p, float upCm, float downCm, float* z, float* normalZ) {
     void* ctx = WorldCtx();
     if (!ctx) return false;
     ue_wrap::trace::Hit h;
-    if (!ue_wrap::trace::LineHitStatDyn(ctx, FVector{p.X, p.Y, p.Z + upCm}, FVector{p.X, p.Y, p.Z - downCm}, &h) ||
-        !h.blocked)
+    if (!Line(ctx, FVector{p.X, p.Y, p.Z + upCm}, FVector{p.X, p.Y, p.Z - downCm}, &h) || !h.blocked)
         return false;
     if (z) *z = h.point.Z;
     if (normalZ) *normalZ = h.normal.Z;
@@ -225,7 +244,7 @@ bool Clear(const FVector& a, const FVector& b) {
     void* ctx = WorldCtx();
     if (!ctx) return false;
     ue_wrap::trace::Hit h;
-    return ue_wrap::trace::LineHitStatDyn(ctx, a, b, &h) && !h.blocked;
+    return Line(ctx, a, b, &h) && !h.blocked;
 }
 
 }  // namespace coop::jack_actors
