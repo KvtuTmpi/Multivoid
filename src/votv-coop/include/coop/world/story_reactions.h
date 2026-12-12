@@ -4,9 +4,16 @@
 // The host watches the eventer's runEvent (the script-gate watch event_cue_sync and event_fire_sync already ride) and
 // maps the row to its EV_<row> scene of chatter.tsv (Fish project UPDATE6: one standalone line per hero, roles GOKU,
 // MIKU, JACK, LINK; LINK's an OoT grunt via link_oot/link_map.tsv). looker_0-1..looker_4-1 share EV_LOOKER,
-// fallbody_0/1 EV_FALLBODY, fallcar_0 EV_FALLCAR. Who speaks: every live hero player within kBaseRangeCm of the base
-// (a sky-wide event: every live hero anywhere), each their own role's line. Each scene plays once per save
-// (story_once, key "ev_<row of the scene>"). A scene with no rows in chatter.tsv yet is logged once and skipped.
+// fallbody_0/1 EV_FALLBODY, fallcar_0 EV_FALLCAR. A scene with no rows in chatter.tsv yet is logged once and skipped.
+//
+// THE IVO RULE (Kam 12-12: "make sure the hero that says the line is IVO that event... dont want them spoling the
+// events with lines when they arent there and not at the right time"). The fire only starts a WATCH; a hero speaks
+// only when the event is perceivable for that hero, judged once a second by the scene's rule (kRules in the .cpp:
+// the event's own actor classes, its radius, line of sight from the eye, open sky / facing for the sky ships, inside
+// the base for the outages and the vents, at the signal desk when a signal is caught; the table is also in
+// hero_chatter/VOTV_STORY_EVENTS.md with its guesses). Heroes who perceive it later in the window (up to 90 s after the
+// first) react then; nobody speaks twice. Nobody perceives it in its window: the reaction is NOT spent. The first
+// witness spends it for the save (story_once, key "ev_<row of the scene>").
 //
 // THE JIGSAW RULE (Kam 12-12: "like Jigsaw puzzles where the hero lines dont interrupt eachother and dont play wrongly
 // but can also be solo played or without other heroes"). Every later event-reaction scene follows it:
@@ -24,8 +31,9 @@
 // While the queue holds anything, hero_chatter starts no scene of its own (it asks Busy). The lines play through
 // hero_voice's aside path (ChatPlayAside, kGain, like majin_buu's BUU_REACT): quieter, and they never take the story
 // priority. The [player] hero_chatter row turns them off like the rest of the chatter.
-// Test: the F1 dev menu's event fire reaches the same watch; VOTVCOOP_EV_TEST=<row or EV_ scene> on the host fires
-// that reaction 20 s after a world is in, without reading or spending the save's once-memory. Game thread.
+// Test: the F1 dev menu's event fire reaches the same watch and rules; VOTVCOOP_EV_TEST=<row or EV_ scene> on the host
+// plays that scene for every live hero 20 s after a world is in -- the voice path only: no where/when judging and the
+// save's once-memory untouched. Game thread.
 #pragma once
 
 #include <cstdint>
