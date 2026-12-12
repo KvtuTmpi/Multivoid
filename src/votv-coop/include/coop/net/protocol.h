@@ -57,7 +57,8 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-11 local build: 2917 -> 2918 (JackShop: kJackCmdRepair, the CL4P unit's Repair Generators).
 // Kam 12-12 local build: 2918 -> 2919 (JackShop: the CL4P unit's Omega actions -- Fix Servers, Fix Transformers, Turn Off/On, Pat;
 // kJackModeOff).
-inline constexpr uint16_t kProtocolVersion = 2919;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions
+// Kam 12-12 local build: 2919 -> 2920 (VegetaEvent: kVegOpScareHit / kVegOpScareKill, the Goku vs scares fights).
+inline constexpr uint16_t kProtocolVersion = 2920;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1517,6 +1518,9 @@ enum class ReliableKind : uint8_t {
     // it). A joiner is sent the start and the current pose at its connect replay. A client sends one op, kVegOpHit (its
     // player swung at him), as a request to the host alone; the host drops any other op. Client-allowed (as a
     // request); not relayed. VegetaEventPayload.
+    // Kam 12-12: the kind also carries the scare fights (coop/world/scare_fights; no kind byte is free): a client's Goku
+    // punch on the Krampus / Shadow Figura / Insomniac (kVegOpScareHit, client to host) and the host's order to a
+    // figura's owner to remove it (kVegOpScareKill, host to that one client).
     VegetaEvent = 254,
 
     // Host to all: a story event's cue (Kam 12-11), the event named by the payload's `event` byte -- the enum's last
@@ -4638,6 +4642,16 @@ inline constexpr uint8_t kVegOpSecret = 7;
 // (0..180); `order` 1 = a crater, 0 = none (it is removed). Host to all at the impact, at a world load and at a joiner's
 // connect replay, at any time (not only in a visit).
 inline constexpr uint8_t kVegOpCrater = 8;
+// The scare fights (Kam 12-12, coop/world/scare_fights), no Vegeta visit involved. kVegOpScareHit (CLIENT to host): its own
+// Goku's punch struck a scare: `scene` the creature (kScare*), x, y, z where the client sees it, `yaw` the damage (1 a
+// punch, 2 a Super Saiyan punch; the host clamps it). kVegOpScareKill (HOST to one client): the host's HP for that
+// client's own Shadow Figura ran out -- `scene` kScareFigura, x, y, z where the host saw it; the owner removes it.
+inline constexpr uint8_t kVegOpScareHit  = 9;
+inline constexpr uint8_t kVegOpScareKill = 10;
+inline constexpr uint8_t kScareKrampus   = 0;
+inline constexpr uint8_t kScareFigura    = 1;
+inline constexpr uint8_t kScareInsomniac = 2;
+inline constexpr uint8_t kScareCount     = 3;
 inline constexpr uint8_t kVegSceneFirst = 0;
 inline constexpr uint8_t kVegSceneDrop  = 1;
 inline constexpr uint8_t kVegSceneWait  = 2;   // chatter.tsv's VEG_WAIT: his waiting lines (1-18), the throw (19), the blast (20)

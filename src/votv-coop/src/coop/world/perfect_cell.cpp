@@ -30,6 +30,7 @@
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
 #include "coop/world/explosion_sync.h"
+#include "coop/world/scare_fights.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/visitor_body.h"
 #include "coop/world/visitor_light.h"
@@ -1957,6 +1958,8 @@ void PollTest(int64_t now) {
 void OnAttackPost(const SG::Call& call) {
     // The same swing may strike Vegeta (his visit has no watch of its own: this one is shared).
     if (call.object && coop::players::Registry::Get().IsLocal(call.object)) coop::vegeta_drop::OnLocalSwing(call.object);
+    // And a scare (Kam 12-12: Goku beats the Krampus, the Shadow Figura, the Insomniac).
+    if (call.object && coop::players::Registry::Get().IsLocal(call.object)) coop::scare_fights::OnLocalSwing(call.object);
     if (!g_c.active || !call.object || !coop::players::Registry::Get().IsLocal(call.object)) return;
     const Pt me = PlaceOf(call.object);
     const Pt chest{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet};

@@ -240,7 +240,7 @@ void ApplyFromHost(void* cycle, const coop::net::WeatherStatePayload& payload,
     outcome.scalarsChanged = rainStateChanged;
 }
 
-bool DebugForceRain(bool isRaining, float rainStrength) {
+bool DebugForceRain(bool isRaining, float rainStrength, float lightningChance, float deactivateChance) {
     if (!GT::IsGameThread()) {
         UE_LOGW("weather: DebugForceRain off-game-thread -- caller must wrap in GT::Post");
         return false;
@@ -287,8 +287,8 @@ bool DebugForceRain(bool isRaining, float rainStrength) {
         ue_wrap::ParamFrame f(g_setRainPropertiesFn);
         f.Set<bool>(L"isRaining",            isRaining);
         f.Set<float>(L"rainStrength",        rainStrength);
-        f.Set<float>(L"rainLightningChance", 0.f);
-        f.Set<float>(L"rainDeactivateChance",0.f);
+        f.Set<float>(L"rainLightningChance", lightningChance);
+        f.Set<float>(L"rainDeactivateChance",deactivateChance);
         f.Set<float>(L"rainWindSpeed",       0.f);
         ue_wrap::Call(cycle, f);
     }

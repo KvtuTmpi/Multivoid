@@ -2,7 +2,7 @@
 // player's skin on the host's table is a Link, the claimed place is where the host sees the body, the song's cooldown
 // is over) and runs its effect through the writers that already replicate:
 //   Sun's Song       night -> 07:00, day -> 20:00, always forward (dev set_clock; time_sync carries it)
-//   Song of Storms   rain on / off (weather_rain's host force; the weather lane carries it)
+//   Song of Storms   starts rain or a thunderstorm (force_weather::StartStorm; the weather lane carries it), 10 min world-wide cooldown
 //   Epona's Song     the nearest ATV nobody rides is set down beside the player (the game's teleportVehicle; atv_sync)
 //   Zelda's Lullaby  the closed door the player looks at opens, its locks bypassed (doorOpen; the door lane)
 //   Saria's Song     nothing here: its Lost Woods burst is the Link's cue

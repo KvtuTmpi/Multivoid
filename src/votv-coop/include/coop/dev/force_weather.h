@@ -28,4 +28,11 @@ void SetSnow(bool on);
 // Current snow toggle state (for the menu checkbox). Lock-free.
 bool IsSnowOn();
 
+// Link's Song of Storms (link_ocarina_host): start rain through the cycle's own causeRain + setRainProperties
+// (weather_rain::DebugForceRain), so the host's POST observers broadcast the WeatherState to every peer. `thunder`
+// = a thunderstorm: heavy rain and a high rainLightningChance, so the host's own timerLightning strikes (and
+// weather_lightning carries each strike). The rain keeps a natural auto-stop chance, so it ends the game's way.
+// HOST only (false on a client), GAME THREAD only (the ocarina's request already runs there).
+bool StartStorm(bool thunder);
+
 }  // namespace coop::dev::force_weather

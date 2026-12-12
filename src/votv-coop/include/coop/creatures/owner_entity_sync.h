@@ -53,6 +53,10 @@ void OnDestroyMsg(const coop::net::OwnerEntityDestroyPayload& p, int senderPeerS
 // A peer left: destroy every mirror keyed to its slot (DisconnectSlot fanout).
 void OnPeerLeftSlot(int slot);
 
+// The peer slot that owns `actor` when it is one of our display mirrors here, else -1 (this peer's own entity, or not a
+// member at all). scare_fights asks it for a Shadow Figura a Goku beat. Game thread.
+int MirrorOwnerSlot(void* actor);
+
 // Session end: destroy ALL mirrors (they are OUR spawned actors -- they must
 // not linger into SP) + clear owned tracking. Full-teardown fanout.
 void OnDisconnect();

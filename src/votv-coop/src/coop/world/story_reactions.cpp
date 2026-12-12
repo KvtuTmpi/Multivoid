@@ -107,8 +107,15 @@ const Scene kScenes[] = {
     {"EV_FALLBODY", "ev_fallbody"},       {"EV_FALLCAR", "ev_fallcar"},
     {"EV_GRAYSFOREST", "ev_graysforest"}, {"EV_BOARWAR", "ev_boarwar"},
     {"EV_CALL0", "ev_call0"},
+    // The scares (Kam 12-12; no runEvent row: ScareSightings and scare_fights queue them, never spent per save). Their
+    // wire index follows the list, so they stay at its end.
+    {"EV_KRAMPUS", "ev_krampus"},         {"EV_FIGURA", "ev_figura"},
+    {"EV_INSOMNIAC", "ev_insomniac"},     {"GOKU_KRAMPUS_FIGHT", "fight_krampus"},
+    {"GOKU_FIGURA_FIGHT", "fight_figura"}, {"GOKU_INSOMNIAC_FIGHT", "fight_insomniac"},
 };
 constexpr int kSceneCount = static_cast<int>(sizeof(kScenes) / sizeof(kScenes[0]));
+constexpr int kFirstScareScene = 31;   // EV_KRAMPUS; EV_FIGURA, EV_INSOMNIAC follow in kScare* order
+static_assert(kSceneCount == kFirstScareScene + 6, "the scare scenes sit at the end of kScenes");
 
 struct Row {
     const wchar_t* name;   // the list_events row runEvent takes
@@ -208,7 +215,26 @@ const Rule kRules[kSceneCount] = {
     /* boarwar     */ {Kind::Seen, {L"boarInvasion_C", L"firetank_C"}, kSpawned, 8000.f, 0, 1200,
                        "the invasion actor and its spawns"},
     /* call0       */ {Kind::Anywhere, {}, 0, 0.f, 0, 30, "the roar is taken as heard everywhere"},
+    // The scares: never watched from a runEvent (kScareRules below judges the sightings; the fights are scare_fights').
+    /* krampus     */ {Kind::Anywhere, {}, 0, 0.f, 0, 0, "not a runEvent row"},
+    /* figura      */ {Kind::Anywhere, {}, 0, 0.f, 0, 0, "not a runEvent row"},
+    /* insomniac   */ {Kind::Anywhere, {}, 0, 0.f, 0, 0, "not a runEvent row"},
+    /* fight K     */ {Kind::Anywhere, {}, 0, 0.f, 0, 0, "not a runEvent row"},
+    /* fight F     */ {Kind::Anywhere, {}, 0, 0.f, 0, 0, "not a runEvent row"},
+    /* fight I     */ {Kind::Anywhere, {}, 0, 0.f, 0, 0, "not a runEvent row"},
 };
+
+// ---- the scares seen (Kam 12-12: the heroes react to the Krampus, the Shadow Figura and the Insomniac) ----
+// A hero who SEES one (the Seen rule: within the radius, in line of sight, not hidden) says one of their role's EV_
+// lines, once per sighting: once per creature for that hero, and not again for that kind within kScareAgainMs (a
+// figura comes back night after night). The Krampus is the host's; a figura is each peer's own (the host sees the
+// others' as display copies); the Insomniac is the host's (mirrored). kScareRules is in kScare* order.
+const Rule kScareRules[] = {
+    {Kind::Seen, {L"npc_krampus_C"}, kVisible, 6000.f, 0, 0, nullptr},
+    {Kind::Seen, {L"figura_C"}, kVisible, 5000.f, 0, 0, nullptr},
+    {Kind::Seen, {L"insomniac_C"}, kVisible, 3000.f, 0, 0, "the radius is a guess"},
+};
+constexpr int64_t kScareAgainMs = 5 * 60 * 1000;
 
 // The base's inside (perfect_cell's two ground-floor boxes, up to the top floor): feet in one, and a roof.
 struct Box { float x0, x1, y0, y1, z0, z1; };
@@ -863,6 +889,91 @@ void EvalWatches(int64_t now) {
     }
 }
 
+// ---- the scares: one line of one hero, and the sightings (Kam 12-12) ----
+constexpr int kMaxScareOrder = 16;   // EV_KRAMPUS and GOKU_KRAMPUS_FIGHT have 9 rows (kMaxOrder looks at 8)
+
+int SceneIndex(const char* id) {
+    for (int i = 0; i < kSceneCount; ++i)
+        if (std::strcmp(kScenes[i].id, id) == 0) return i;
+    return -1;
+}
+
+// A random line of `role` in `scene` that has a clip. False: none.
+bool RandomLineFor(int scene, const std::string& role, int& order, int& durMs) {
+    int orders[kMaxScareOrder], durs[kMaxScareOrder], n = 0;
+    for (int o = 1; o <= kMaxScareOrder; ++o) {
+        HC::EventLine l;
+        if (!HC::FindEventLine(kScenes[scene].id, o, l) || !l.hasClip || l.role != role) continue;
+        orders[n] = o;
+        durs[n] = l.durMs;
+        ++n;
+    }
+    if (n == 0) return false;
+    const int pick = static_cast<int>(g_rng() % static_cast<unsigned>(n));
+    order = orders[pick];
+    durMs = durs[pick];
+    return true;
+}
+
+// HOST: one hero's line queued as a reaction of its own (the Jigsaw queue: never over another line).
+void QueueOne(int scene, int slot, const std::string& role, int order, int durMs, int64_t now, const char* why) {
+    Reaction r;
+    r.scene = scene;
+    r.dueAt = now;
+    r.items.push_back({order, slot, role, durMs});
+    UE_LOGI("story_reactions: %s line %d by %s (slot %d) queued (%s); %d reaction(s) ahead", kScenes[scene].id, order,
+            role.c_str(), slot, why, static_cast<int>(g_queue.size()));
+    g_queue.push_back(std::move(r));
+}
+
+struct ScareSeen { void* actor; int32_t idx; int slot; };
+std::vector<ScareSeen> g_scareSeen;                    // (creature, hero) pairs already judged seen
+int64_t g_scareLastMs[kMaxPeers][N::kScareCount] = {};  // a hero's last line about that kind
+
+bool IsDefaultObject(void* obj) {
+    return R::ToString(R::NameOf(obj)).rfind(L"Default__", 0) == 0;
+}
+
+// HOST, once a second: every live hero who sees a scare they have not reacted to says one of their EV_ lines.
+void ScareSightings(int64_t now) {
+    g_scareSeen.erase(std::remove_if(g_scareSeen.begin(), g_scareSeen.end(),
+                                     [](const ScareSeen& s) { return !R::IsLiveByIndex(s.actor, s.idx); }),
+                      g_scareSeen.end());
+    std::vector<Hero> heroes;
+    bool heroesRead = false;
+    for (int k = 0; k < N::kScareCount; ++k) {
+        const Rule& r = kScareRules[k];
+        void* cls = OI::ClassByName(r.cls[0]);
+        if (!cls) continue;
+        Targets t;
+        OI::ForEachInstance(cls, &CollectActor, &t);
+        if (t.actors.empty()) continue;
+        if (!heroesRead) { heroes = LiveHeroes(); heroesRead = true; }
+        const int scene = kFirstScareScene + k;
+        for (void* a : t.actors) {
+            if (IsDefaultObject(a) || ((r.flags & kVisible) && Hidden(a))) continue;
+            FVector p{};
+            if (!ue_wrap::engine::TryGetActorLocation(a, p)) continue;
+            const int32_t idx = R::InternalIndexOf(a);
+            for (const Hero& h : heroes) {
+                bool done = false;
+                for (const ScareSeen& s : g_scareSeen) done = done || (s.actor == a && s.idx == idx && s.slot == h.slot);
+                if (done || !Sees(h, a, p, r)) continue;
+                g_scareSeen.push_back({a, idx, h.slot});   // this sighting is spent, whatever is said
+                if (g_scareLastMs[h.slot][k] != 0 && now - g_scareLastMs[h.slot][k] < kScareAgainMs) {
+                    UE_LOGI("story_reactions: %s seen by slot %d again within %llds -- quiet", kScenes[scene].id,
+                            h.slot, static_cast<long long>(kScareAgainMs / 1000));
+                    continue;
+                }
+                int order = 0, durMs = 0;
+                if (!RandomLineFor(scene, h.role, order, durMs)) continue;
+                g_scareLastMs[h.slot][k] = now;
+                QueueOne(scene, h.slot, h.role, order, durMs, now, "a scare seen");
+            }
+        }
+    }
+}
+
 void Send(int scene, int order, int slot) {
     auto* s = g_session.load(std::memory_order_acquire);
     if (!s || !s->running() || !s->connected()) return;
@@ -922,6 +1033,9 @@ void ResetAll() {
     g_testDone = false;
     g_nextEval = 0;
     for (bool& b : g_noRowsSaid) b = false;
+    g_scareSeen.clear();
+    for (auto& row : g_scareLastMs)
+        for (int64_t& t : row) t = 0;
 }
 
 }  // namespace
@@ -975,6 +1089,7 @@ void Tick() {
     if (now >= g_nextEval) {
         g_nextEval = now + kEvalMs;
         EvalWatches(now);
+        if (RowOn()) ScareSightings(now);
     }
     RunQueue(now);
 }
@@ -1000,6 +1115,33 @@ void OnCue(const coop::net::HeroChatPayload& p) {
 bool Busy() {
     if (!IsHost()) return false;
     return !g_queue.empty() || NowMs() < g_freeAt;
+}
+
+bool QueueLine(const char* scene, int order, int slot, const char* why) {
+    UE_ASSERT_GAME_THREAD("story_reactions::QueueLine");
+    if (!IsHost() || !RowOn() || !scene || slot < 0 || slot >= kMaxPeers) return false;
+    if (coop::players::Registry::Get().Local() == nullptr) return false;   // no world: the queue is not run
+    const int si = SceneIndex(scene);
+    if (si < 0) {
+        UE_LOGW("story_reactions: QueueLine -- '%s' is not one of the scenes", scene);
+        return false;
+    }
+    std::string role;
+    float x = 0, y = 0, z = 0;
+    if (!HC::HostHero(slot, role, x, y, z)) return false;
+    int o = order, durMs = 0;
+    if (o <= 0) {
+        if (!RandomLineFor(si, role, o, durMs)) return false;
+    } else {
+        HC::EventLine l;
+        if (!HC::FindEventLine(kScenes[si].id, o, l) || !l.hasClip || l.role != role) {
+            UE_LOGI("story_reactions: %s line %d is not %s's (or has no clip) -- not queued", scene, o, role.c_str());
+            return false;
+        }
+        durMs = l.durMs;
+    }
+    QueueOne(si, slot, role, o, durMs, NowMs(), why ? why : "asked");
+    return true;
 }
 
 }  // namespace coop::story_reactions

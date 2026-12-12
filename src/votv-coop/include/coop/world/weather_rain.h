@@ -56,7 +56,10 @@ void ApplyFromHost(void* cycle, const coop::net::WeatherStatePayload& payload,
 // strength, and setWindParameters. The host's own POST observers, registered by weather_sync on
 // its own resolves of the same UFunctions, catch the calls and broadcast. False if the cycle is
 // not live or the mutators are unresolved. Game thread only.
-bool DebugForceRain(bool isRaining, float rainStrength);
+// `lightningChance` is the cycle's rainLightningChance (timerLightning's per-tick roll; the game's own causeRain
+// rolls about 0..0.35), `deactivateChance` its rainDeactivateChance (the scheduler's auto-stop roll; 0 = the rain
+// never ends on its own). Both default 0, the test's pinned state.
+bool DebugForceRain(bool isRaining, float rainStrength, float lightningChance = 0.f, float deactivateChance = 0.f);
 
 // Test entrypoint (host only): intComs_triggerSnow(isSnow), the visually unambiguous signal, which
 // is why it is the one a person can check by looking. Game thread only.

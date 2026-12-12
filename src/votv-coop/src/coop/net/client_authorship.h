@@ -172,7 +172,7 @@ constexpr ClientAuthorship AuthorshipOf(ReliableKind k) {
     case ReliableKind::HookRetrieve:
     case ReliableKind::RadioLink:
     case ReliableKind::CellEvent:          // a client's kCellOpHit request alone; the host drops any other op
-    case ReliableKind::VegetaEvent:        // a client's kVegOpHit request alone; the host drops any other op
+    case ReliableKind::VegetaEvent:        // a client's kVegOpHit / kVegOpScareHit request alone; the host drops any other op
     case ReliableKind::LinkOcarina:        // a client's kLinkOpSongRequest alone; the host drops any other op
     case ReliableKind::JackShop:           // a client's kJackOpBuy alone; the host drops any other op
         return ClientAuthorship::Client;

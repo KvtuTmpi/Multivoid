@@ -5,6 +5,7 @@
 
 #include "coop/player/link_ocarina_host.h"
 
+#include "coop/dev/force_weather.h"
 #include "coop/dev/set_clock.h"
 #include "coop/interactables/interactable_sync.h"
 #include "coop/net/protocol.h"
@@ -29,6 +30,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <string>
 
 namespace coop::link_ocarina_host {
@@ -51,11 +53,15 @@ constexpr float kAtvProjectCm = 300.f;    // atv_spawn_near's NavMesh search box
 constexpr float kAtvLiftCm    = 50.f;     // and its lift, so the wheels settle rather than sink
 constexpr float kRewindRangeCm = 1500.f;  // Song of Time: 15 m
 // Kam 12-11: a short cooldown per song against spam; Sun's Song and the Song of Storms 60 s.
-constexpr int kCooldownS[N::kLinkSongCount] = {60, 60, 20, 20, 20, 20, 20};
+// Kam 12-12: the Song of Storms about 10 min, and world-wide (g_lastStorm) so two Links can't chain storms.
+constexpr int kCooldownS[N::kLinkSongCount] = {60, 600, 20, 20, 20, 20, 20};
+constexpr int kStormWorldCooldownS = 600;
 
 using Clock = std::chrono::steady_clock;
 Clock::time_point g_lastUse[coop::players::kMaxPeers][N::kLinkSongCount];
 bool g_used[coop::players::kMaxPeers][N::kLinkSongCount] = {};
+Clock::time_point g_lastStorm;   // the world-wide Song of Storms cooldown
+bool g_stormUsed = false;
 
 float Dist(const ue_wrap::FVector& a, const ue_wrap::FVector& b) {
     const float dx = a.X - b.X, dy = a.Y - b.Y, dz = a.Z - b.Z;
@@ -96,12 +102,17 @@ uint8_t Suns() {
     return N::kLinkResultOk;
 }
 
+// Kam 12-12: the Song of Storms STARTS a rain or a thunderstorm (no longer a toggle), through force_weather (the
+// cycle's own causeRain; the weather lane carries it to every peer). Dry -> rain or a storm, a coin flip; already
+// raining -> the rain grows into a thunderstorm. One storm per kStormWorldCooldownS for the whole world, whoever plays.
 uint8_t Storms() {
     bool found = false;
     const bool raining = coop::weather_rain::ReadLocalIsRaining(&found);
     if (!found) return N::kLinkResultNothing;
-    const bool ok = coop::weather_rain::DebugForceRain(!raining, raining ? 0.f : 0.8f);
-    UE_LOGI("link_ocarina_host: Song of Storms -> rain %s (%s)", raining ? "off" : "on", ok ? "ok" : "refused");
+    const bool thunder = raining || (std::rand() & 1);
+    const bool ok = coop::dev::force_weather::StartStorm(thunder);
+    UE_LOGI("link_ocarina_host: Song of Storms (was %s) -> %s (%s)", raining ? "raining" : "dry",
+            thunder ? "thunderstorm" : "rain", ok ? "ok" : "refused");
     return ok ? N::kLinkResultOk : N::kLinkResultNothing;
 }
 
@@ -214,6 +225,13 @@ void OnSongRequest(uint8_t slot, const N::LinkOcarinaPayload& in) {
             out.amount = static_cast<float>(kCooldownS[song]) - since;
         }
     }
+    if (r == N::kLinkResultOk && song == N::kLinkSongStorms && g_stormUsed) {
+        const float since = std::chrono::duration<float>(now - g_lastStorm).count();
+        if (since < static_cast<float>(kStormWorldCooldownS)) {
+            r = N::kLinkResultCooldown;
+            out.amount = static_cast<float>(kStormWorldCooldownS) - since;
+        }
+    }
     if (r == N::kLinkResultOk) {
         switch (song) {
         case N::kLinkSongSuns:    r = Suns(); break;
@@ -228,6 +246,7 @@ void OnSongRequest(uint8_t slot, const N::LinkOcarinaPayload& in) {
         default: break;
         }
         if (r == N::kLinkResultOk) { g_lastUse[slot][song] = now; g_used[slot][song] = true; }
+        if (r == N::kLinkResultOk && song == N::kLinkSongStorms) { g_lastStorm = now; g_stormUsed = true; }
     }
     out.result = r;
     UE_LOGI("link_ocarina_host: slot %u played %s -> %u", (unsigned)slot, coop::link_ocarina::SongName(song), (unsigned)r);
@@ -239,6 +258,7 @@ void OnSongRequest(uint8_t slot, const N::LinkOcarinaPayload& in) {
 void OnDisconnect() {
     for (auto& row : g_used)
         for (bool& u : row) u = false;
+    g_stormUsed = false;
 }
 
 }  // namespace coop::link_ocarina_host

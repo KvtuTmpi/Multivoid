@@ -558,6 +558,13 @@ void OnPeerLeftSlot(int slot) {
     }
 }
 
+int MirrorOwnerSlot(void* actor) {
+    if (!actor) return -1;
+    for (const auto& kv : g_mirrors)
+        if (kv.second.actor == actor && R::IsLiveByIndex(kv.second.actor, kv.second.idx)) return SlotOfKey(kv.first);
+    return -1;
+}
+
 void OnDisconnect() {
     // Mirrors are OUR spawned actors -- they must not linger into SP. The
     // fanout runs on the game thread (net_pump teardown).

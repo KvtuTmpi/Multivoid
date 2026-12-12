@@ -28,6 +28,7 @@
 #include "coop/interactables/radio_link_sync.h"  // RadioLink
 #include "coop/world/perfect_cell.h"  // CellEvent
 #include "coop/player/hero_chatter.h"  // HeroChat
+#include "coop/world/scare_fights.h"    // VegetaEvent's scare ops
 #include "coop/world/vegeta_drop.h"     // VegetaEvent
 #include "coop/world/majin_buu.h"       // StoryEvent (kStoryEventBuu)
 #include "coop/player/link_ocarina.h"   // LinkOcarina
@@ -218,7 +219,9 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
             (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
                 ? static_cast<uint8_t>(msg.senderPeerSlot)
                 : static_cast<uint8_t>(0xFF);
-        coop::vegeta_drop::OnCue(ve, veslot);
+        // The scare fights ride this kind (Kam 12-12): their two ops go to scare_fights, never to Vegeta's visit.
+        if (ve.op == net::kVegOpScareHit || ve.op == net::kVegOpScareKill) coop::scare_fights::OnWire(ve, veslot);
+        else coop::vegeta_drop::OnCue(ve, veslot);
         break;
     }
     case net::ReliableKind::StoryEvent: {

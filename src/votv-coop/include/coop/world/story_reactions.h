@@ -52,4 +52,12 @@ bool IsCue(const coop::net::HeroChatPayload& p);  // a HeroChat cue of ours ("EV
 void OnCue(const coop::net::HeroChatPayload& p);  // a client: the host's EV_ line from the wire
 bool Busy();                                      // HOST: a reaction is queued or its last line still sounds
 
+// The scares (Kam 12-12). The host also watches the Krampus (npc_krampus_C), the Shadow Figura (figura_C) and the
+// Insomniac (insomniac_C): a live hero who SEES one (in range, line of sight, not hidden) says one of their role's
+// EV_KRAMPUS / EV_FIGURA / EV_INSOMNIAC lines, once per creature, and not again for that kind within 5 min.
+// QueueLine (HOST, game thread): line `order` of `scene` (one of the scenes here: the scare fights' GOKU_*_FIGHT among
+// them) spoken by peer `slot`, queued on the same Jigsaw queue as its own reaction; `order` 0 = a random line of that
+// slot's role. False: not the host, chatter off, no world, the slot is no hero, or no such line of its role with a clip.
+bool QueueLine(const char* scene, int order, int slot, const char* why);
+
 }  // namespace coop::story_reactions
