@@ -6,6 +6,9 @@
 // HeroCue for the wire; hit_intent's client addDamage watch (a ki verb added) for the beam's hit; scare_fights'
 // OnLocalKiHit path for the scares; goku_quirks' SpawnFxAt / HardGroundImpactFx for the impact; skin_effects'
 // GameplayStatics.SpawnSoundAttached for the aura's loop; freecam's GetAsyncKeyState read behind the foreground gate.
+// The Kamehameha's impact blast (Kam 12-12): perfect_cell's / hyperion_bots' host explosion_C through the explosion
+// lane (LaneSpawnScope + SpawnDeferred, captured and sent to every peer), the game's own explosionEcho_Cue and
+// shake_explosion_C for the map-wide boom and the camera.
 
 #include "coop/player/goku_kit.h"
 
@@ -22,6 +25,7 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/session/player_handshake.h"
+#include "coop/world/explosion_sync.h"
 #include "coop/world/scare_fights.h"
 
 #include "ue_wrap/actors/int_objects.h"
@@ -43,6 +47,8 @@
 #include "ue_wrap/engine/engine_bones.h"
 #include "ue_wrap/engine/engine_component.h"
 #include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/world/explosion.h"
+#include "ue_wrap/world/world_singleton.h"
 
 #include <windows.h>
 
@@ -867,9 +873,13 @@ int32_t g_rfCompOff = -2, g_rfRadiusOff = -1, g_rfStrengthOff = -1, g_rfFalloffO
 
 float LevelFrac(uint8_t level) { return static_cast<float>((std::min)(level, kLevelMax)) / kLevelMax; }
 
-void HostPush(const ue_wrap::FVector& at, uint8_t level) {
+bool IsHost() {
     N::Session* s = g_session.load(std::memory_order_acquire);
-    if (!s || !s->connected() || s->role() != N::Role::Host) return;
+    return s && s->connected() && s->role() == N::Role::Host;
+}
+
+void HostPush(const ue_wrap::FVector& at, float radius, float strength, uint8_t level) {
+    if (!IsHost()) return;
     if (g_rfCompOff == -2) {
         g_rfClass = R::FindClass(L"RadialForceActor");
         void* comp = R::FindClass(L"RadialForceComponent");
@@ -889,9 +899,6 @@ void HostPush(const ue_wrap::FVector& at, uint8_t level) {
     if (!a) return;
     void* comp = *reinterpret_cast<void**>(static_cast<uint8_t*>(a) + g_rfCompOff);
     if (comp && R::IsLive(comp)) {
-        const float f = LevelFrac(level);
-        const float radius = kRingMinCm + (kRingFullCm - kRingMinCm) * f;
-        const float strength = kPushMin + (kPushFull - kPushMin) * f;
         *FloatAt(comp, g_rfRadiusOff) = radius;
         *FloatAt(comp, g_rfStrengthOff) = strength;
         if (g_rfFalloffOff >= 0) static_cast<uint8_t*>(comp)[g_rfFalloffOff] = 1;   // RIF_Linear
@@ -920,11 +927,144 @@ float KameWorldShakeCm() {
     return kKiShakeInnerCm + (kMapFarCm - kKiShakeInnerCm) / p;                    // ~11.4 km
 }
 
-// `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet).
-void KameBlast(int slot, void* body, uint8_t level, bool air) {
+// ---- the impact (Kam 12-12: "More explosive force for Kame, should REALLY shake the earth and explode") ----
+// HOST: the game's own explosion_C where the beam ends (its first blocking hit, pulled back off the surface, else the
+// 60 m end), through the explosion lane like perfect_cell's blast: the host's capture sends it to every peer, so all see
+// its FX and hear its boom (with the game's distance delay and echo). Its scale (the FX size, and the radius and force
+// the Blueprint multiplies by it), force and damage grow with the charge; Goku's own body is its ignored actor. A
+// second, bigger RadialForceActor impulse (no pawns) at the point throws the loose props and ragdolls.
+constexpr float kImpactScaleMin = 1.f, kImpactScaleFull = 3.f;          // the actor's scale
+constexpr float kImpactRadiusMin = 600.f, kImpactRadiusFull = 900.f;    // explosion_C.radius (x the scale: 6 .. 27 m)
+constexpr float kImpactForceMin = 8000.f, kImpactForceFull = 30000.f;   // explosion_C.force (x the scale)
+constexpr float kImpactDamageMin = 40.f, kImpactDamageFull = 250.f;     // explosion_C.damage (a grenade's is 50)
+constexpr float kImpactPushRadiusMin = 800.f, kImpactPushRadiusFull = 3000.f;
+constexpr float kImpactPushMin = 6000.f, kImpactPushFull = 60000.f;     // the extra impulse (kg cm/s)
+constexpr float kImpactLiftCm = 60.f;   // the blast's centre this far back along the beam from the surface it hit
+
+void HostImpact(const ue_wrap::FVector& at, uint8_t level, void* body) {
+    if (!IsHost()) return;
+    namespace X = ue_wrap::explosion;
+    const float f = LevelFrac(level);
+    if (X::ResolveNow(X::Cls::Explosion)) {
+        const float s = kImpactScaleMin + (kImpactScaleFull - kImpactScaleMin) * f;
+        const float loc[3] = {at.X, at.Y, at.Z};
+        const float rot[3] = {0.f, 0.f, 0.f}, scale[3] = {s, s, s};
+        const X::Params p{kImpactDamageMin + (kImpactDamageFull - kImpactDamageMin) * f,
+                          kImpactRadiusMin + (kImpactRadiusFull - kImpactRadiusMin) * f,
+                          kImpactForceMin + (kImpactForceFull - kImpactForceMin) * f, 0.f, 0.f, false, false};
+        void* blast = nullptr;
+        {
+            coop::explosion_sync::LaneSpawnScope scope;
+            blast = X::SpawnDeferred(X::Cls::Explosion, loc, rot, scale, p, body && R::IsLive(body) ? body : nullptr);
+        }
+        UE_LOGI("goku_kit: the Kamehameha's impact blast (level %u) %p at (%.0f, %.0f, %.0f): scale %.2f, radius %.0f, "
+                "force %.0f, damage %.0f", level, blast, at.X, at.Y, at.Z, s, p.radius, p.force, p.damage);
+    } else {
+        static bool s_said = false;
+        if (!s_said) { s_said = true; UE_LOGW("goku_kit: explosion_C does not resolve -- no Kamehameha impact blast"); }
+    }
+    HostPush(at, kImpactPushRadiusMin + (kImpactPushRadiusFull - kImpactPushRadiusMin) * f,
+             kImpactPushMin + (kImpactPushFull - kImpactPushMin) * f, level);
+}
+
+// The full one's boom heard over the whole map, on every peer: the game's own explosionEcho_Cue in 2D, quieter and
+// deeper with this camera's distance from the impact (on top of explosion_C's own, which fades out with distance).
+Asset g_boomEcho;
+constexpr float kBoomFarGain = 0.45f, kBoomPitch = 0.8f;
+void WorldBoom(void* ctx, const ue_wrap::FVector& at) {
+    void* snd = LoadAsset(g_boomEcho, L"/Game/audio/effects/explosionEcho_Cue.explosionEcho_Cue");
+    if (!snd || !ctx || !R::IsLive(ctx)) return;
+    const ue_wrap::FVector cam = E::GetCameraLocation();
+    const float t = (std::min)(1.f, Len(ue_wrap::FVector{cam.X - at.X, cam.Y - at.Y, cam.Z - at.Z}) / kMapFarCm);
+    E::PlaySound2D(ctx, snd, 1.f - (1.f - kBoomFarGain) * t, kBoomPitch, 0.f, false);
+}
+
+// The quake: the game's shake_explosion_C started on this peer's own camera (PlayerCameraManager.StartCameraShake,
+// older engines PlayCameraShake), its Scale by the camera's distance to the nearer of Goku and the impact, again every
+// kQuakeEveryMs over the quake's length and fading over it, so the shakes overlap into one long, violent one (a full
+// charge ~2.6 s). A full one never drops under kQuakeWorldScale anywhere on the map. Without the camera's call, the
+// world shake (ki_fx::KiQuake) at the impact stands in for each pulse.
+struct Quake { int64_t at = 0, nextAt = 0, len = 0; ue_wrap::FVector a{}, b{}; float f = 0.f; bool full = false; };
+Quake g_quakes[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+constexpr int64_t kQuakeEveryMs = 350;
+constexpr int64_t kQuakeMinMs = 900, kQuakeFullMs = 2600;
+constexpr float kQuakeNearCm = 1500.f;                          // full strength inside this of Goku or the impact
+constexpr float kQuakeNearMin = 0.8f, kQuakeNearFull = 2.5f;    // the Scale there: short .. full
+constexpr float kQuakeWorldScale = 0.9f;                        // a full one's floor at Goku's side of the map
+constexpr float kQuakeWorldFar = 0.55f;                         // ... and at kMapFarCm
+constexpr float kQuakeTail = 0.35f;                             // the last pulse's share of the first
+Asset g_shakeCls;
+void* g_camShakeFn = nullptr;
+bool g_camShakeTried = false;
+
+bool CamShake(float scale) {
+    void* pcm = ue_wrap::world_singleton::Find(P::name::PlayerCameraManagerClass);
+    if (!pcm || !R::IsLive(pcm)) return false;
+    if (!g_camShakeTried) {
+        g_camShakeTried = true;
+        if (void* cls = R::ClassOf(pcm)) {
+            g_camShakeFn = R::FindFunction(cls, L"StartCameraShake");
+            if (!g_camShakeFn) g_camShakeFn = R::FindFunction(cls, L"PlayCameraShake");
+        }
+        UE_LOGI("goku_kit: the quake's camera shake call %p", g_camShakeFn);
+    }
+    if (!g_camShakeFn) return false;
+    void* sc = LoadAsset(g_shakeCls, L"/Game/audio/misc/shake_explosion.shake_explosion_C");
+    if (!sc) return false;
+    ue_wrap::ParamFrame fr(g_camShakeFn);
+    if (!fr.valid() || !fr.Set<void*>(L"ShakeClass", sc) || !fr.Set<float>(L"Scale", scale)) return false;
+    ue_wrap::Call(pcm, fr);
+    return true;
+}
+
+float QuakeScale(const Quake& q, const ue_wrap::FVector& cam, float t01) {
+    const float da = Len(ue_wrap::FVector{cam.X - q.a.X, cam.Y - q.a.Y, cam.Z - q.a.Z});
+    const float db = Len(ue_wrap::FVector{cam.X - q.b.X, cam.Y - q.b.Y, cam.Z - q.b.Z});
+    const float d = (std::min)(da, db);
+    const float nearS = kQuakeNearMin + (kQuakeNearFull - kQuakeNearMin) * q.f;
+    const float reach = kShakeMinCm + (kShakeFullCm - kShakeMinCm) * q.f;   // past the near zone it eases out over this
+    float s = nearS;
+    if (d > kQuakeNearCm) s = nearS * (std::max)(0.f, 1.f - (d - kQuakeNearCm) / reach);
+    if (q.full) {
+        const float mapT = (std::min)(1.f, d / kMapFarCm);   // ("far" is a windows.h macro)
+        s = (std::max)(s, kQuakeWorldScale + (kQuakeWorldFar - kQuakeWorldScale) * mapT);
+    }
+    return s * (1.f - (1.f - kQuakeTail) * t01);
+}
+
+void TickQuakes() {
+    const int64_t now = NowMs();
+    for (Quake& q : g_quakes) {
+        if (q.at == 0) continue;
+        if (now - q.at >= q.len) { q = Quake{}; continue; }
+        if (now < q.nextAt) continue;
+        q.nextAt = now + kQuakeEveryMs;
+        const float t = static_cast<float>(now - q.at) / static_cast<float>(q.len);
+        const float s = QuakeScale(q, E::GetCameraLocation(), t);
+        if (s < 0.05f) continue;
+        if (CamShake(s)) continue;
+        void* ctx = coop::players::Registry::Get().Local();
+        if (ctx && R::IsLive(ctx))
+            coop::ki_fx::KiQuake(ctx, q.b.X, q.b.Y, q.b.Z,
+                                 q.full ? KameWorldShakeCm() : kQuakeNearCm + kShakeMinCm + (kShakeFullCm - kShakeMinCm) * q.f, 0.f);
+    }
+}
+
+// Where the beam from `eye` along `dir` blows up: its end, pulled back off the surface it hit. `hit`: it hit one.
+ue_wrap::FVector ImpactOf(const ue_wrap::FVector& eye, const ue_wrap::FVector& dir, void* body, bool* hit) {
+    ue_wrap::trace::Hit h;
+    const ue_wrap::FVector end = BeamEnd(eye, dir, body, &h);
+    if (hit) *hit = h.blocked;
+    return h.blocked ? Add(end, Mul(dir, -kImpactLiftCm)) : end;
+}
+
+// `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet). `impact`: where
+// the beam ends (ImpactOf), `hit`: on a surface (its dust).
+void KameBlast(int slot, void* body, uint8_t level, bool air, const ue_wrap::FVector& impact, bool hit) {
     ue_wrap::FVector at{};
     if (!body || !E::TryGetActorLocation(body, at)) return;
     const float f = LevelFrac(level);
+    const bool full = level >= kLevelMax;
     const float reach = kShakeMinCm + (kShakeFullCm - kShakeMinCm) * f;
     float half = E::GetActorCharacterHalfHeight(body);
     if (!(half > 10.f)) half = 90.f;
@@ -932,13 +1072,25 @@ void KameBlast(int slot, void* body, uint8_t level, bool air) {
     const bool ground = !air;
     coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, reach, ground ? 0.5f + f : 0.f);
     // The full one, twice: the second over the whole map (Kam 12-12), so every player shakes, Goku's side the most.
-    if (level >= kLevelMax) coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, KameWorldShakeCm(), 0.f);
+    if (full) coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, KameWorldShakeCm(), 0.f);
+    // The impact's own shake source (and its dust on a surface).
+    coop::ki_fx::KiQuake(body, impact.X, impact.Y, impact.Z, reach, hit ? 0.5f + 1.5f * f : 0.f);
+    Quake& q = g_quakes[slot < 0 ? coop::players::kMaxPeers : slot];
+    q = Quake{};
+    q.at = q.nextAt = NowMs();
+    q.len = kQuakeMinMs + static_cast<int64_t>(static_cast<float>(kQuakeFullMs - kQuakeMinMs) * f);
+    q.a = feet;
+    q.b = impact;
+    q.f = f;
+    q.full = full;
+    if (full) WorldBoom(body, impact);
     Ring& r = g_rings[slot < 0 ? coop::players::kMaxPeers : slot];
     FxKill(r.fx);
     r.at = NowMs();
     r.radius = kRingMinCm + (kRingFullCm - kRingMinCm) * f;
     r.c = ground ? ue_wrap::FVector{feet.X, feet.Y, feet.Z + 20.f} : at;
-    HostPush(at, level);
+    HostPush(at, r.radius, kPushMin + (kPushFull - kPushMin) * f, level);
+    HostImpact(impact, level, body);
 }
 // The rings grow from a tenth to their radius over kRingMs, flat (the mesh's X, its axis, turned up), then go.
 void TickRings() {
@@ -1122,9 +1274,14 @@ void TickKame(bool input) {
             SendCue(N::kGokuKitCueFx, kFxBallOff);
             SendCue(N::kGokuKitCueFx, static_cast<uint8_t>(kFxFireLevel | g_kx.level));   // the beam on, at its level
             KameFireSounds(-1, g_kx.level);
-            KameBlast(-1, me, g_kx.level, g_l.kameAir);
+            {
+                bool hit = false;
+                const ue_wrap::FVector impact = ImpactOf(E::GetCameraLocation(), dir, me, &hit);
+                KameBlast(-1, me, g_kx.level, g_l.kameAir, impact, hit);
+            }
             KameHit();
-            if (g_kx.heldMs >= kSsKameFullHeldMs) {   // SS_KAME_FULL 1.5 s on (after the shout, if it still sounds)
+            // SS_KAME_FULL 1.5 s on (after the shout, if it still sounds), half the time (Kam 12-12: "rarer ... 50/50")
+            if (g_kx.heldMs >= kSsKameFullHeldMs && (g_ssRng() & 1u) != 0) {
                 g_ss.kameDue = now + kSsKameAfterMs;
                 g_ss.kameGiveUp = now + kSsKameAfterMs + 12000;
             }
@@ -1412,6 +1569,7 @@ void TickKitSounds() {
     if (anyGoku) KitWarm();
     TickChantReach(now);
     TickRings();
+    TickQuakes();
 }
 
 // ---- no walk head-bob in flight (Kam 12-12) ----
@@ -1535,7 +1693,15 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
             r.beamUntil = NowMs() + KameHoldMs(level) + 2000;
             g_rLevel[slot] = level;
             KameFireSounds(slot, level);
-            KameBlast(slot, body, level, FlyingClip(r.look.clip));
+            coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(slot);
+            ue_wrap::FVector dir = rp ? rp->GetLatestAimDirection() : ue_wrap::FVector{};
+            if (Len(dir) < 0.5f) dir = E::GetActorForwardVector(body);
+            dir = Unit(dir);
+            ue_wrap::FVector eye{};
+            if (!rp || !rp->TryGetEyePosition(eye)) eye = BeamStart(body, dir);
+            bool hit = false;
+            const ue_wrap::FVector impact = ImpactOf(eye, dir, body, &hit);
+            KameBlast(slot, body, level, FlyingClip(r.look.clip), impact, hit);
         }
         break;
     }
@@ -1566,6 +1732,7 @@ void OnSessionEnd() {
     for (int64_t& t : g_voTransformAt) t = 0;
     for (Ring& rg : g_rings) { FxKill(rg.fx); rg = Ring{}; }
     for (uint8_t& lv : g_rLevel) lv = 0;
+    for (Quake& q : g_quakes) q = Quake{};
     g_kx = KameRelease{};
     g_kitWarm = 0;
     g_ss = SsLocal{};
