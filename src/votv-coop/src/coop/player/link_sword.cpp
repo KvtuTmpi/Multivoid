@@ -178,9 +178,17 @@ bool CallPlayer(void* me, const wchar_t* name) {
     return f.valid() && ue_wrap::Call(me, f);
 }
 
+// A load that missed is tried again only this often (Kam 12-12 fps pass): LoadObjectByPath walks the object array
+// for its helper's default object, and a missing pak made SwordMesh / MeshOf repeat it every frame per body.
+constexpr int64_t kMeshRetryMs = 2000;
+
 void* SwordMesh() {
     if (g_mesh && R::IsLive(g_mesh)) return g_mesh;
+    static int64_t s_missAt = 0;
+    const int64_t now = NowMs();
+    if (s_missAt != 0 && now - s_missAt < kMeshRetryMs) return nullptr;
     g_mesh = ue_wrap::asset_load::LoadObjectByPath(kSwordMeshPath);
+    s_missAt = g_mesh ? 0 : now;
     if (!g_mesh && !g_meshWarned) {
         g_meshWarned = true;
         UE_LOGW("link_sword: %ls did not load (link_sword.pak missing?) -- the sword keeps the crowbar's look",
@@ -461,13 +469,16 @@ void PutAway(void* me, bool sound, bool reselect, const char* why) {
 
 // --- the back sheath and a peer's drawn sword: static meshes attached to each Link body -------------------------
 
-struct CachedMesh { const wchar_t* path; void* obj = nullptr; int32_t idx = -1; bool warned = false; };
+struct CachedMesh { const wchar_t* path; void* obj = nullptr; int32_t idx = -1; bool warned = false; int64_t missAt = 0; };
 CachedMesh g_full{kSheathFullPath}, g_empty{kSheathEmptyPath}, g_handSword{kHandSwordPath}, g_ootHand{kOotHandPath};
 CachedMesh g_hiltHidden{kHiltHiddenPath};   // a material, loaded the same way
 
 void* MeshOf(CachedMesh& m) {
     if (m.obj && R::IsLiveByIndex(m.obj, m.idx)) return m.obj;
+    const int64_t now = NowMs();
+    if (m.missAt != 0 && now - m.missAt < kMeshRetryMs) return nullptr;   // a miss: tried again later (SwordMesh)
     m.obj = ue_wrap::asset_load::LoadObjectByPath(m.path);
+    m.missAt = m.obj ? 0 : now;
     m.idx = m.obj ? R::InternalIndexOf(m.obj) : -1;
     if (!m.obj && !m.warned) { m.warned = true; UE_LOGW("link_sword: %ls did not load (link_sword.pak missing?)", m.path); }
     return m.obj;

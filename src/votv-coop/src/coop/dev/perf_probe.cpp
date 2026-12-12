@@ -13,6 +13,7 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/walk_census.h"
+#include "ue_wrap/core/walk_timer.h"  // walk_stats: the buckets also feed [perf-top] (perf_top=1)
 
 #include <windows.h>
 #include <psapi.h>  // PROCESS_MEMORY_COUNTERS_EX + K32GetProcessMemoryInfo (kernel32 export; no psapi.lib link)
@@ -154,11 +155,23 @@ void AddTicks(Bucket b, unsigned long long ticks) {
     if (i < g_buckets.size()) g_buckets[i].fetch_add(ticks, std::memory_order_relaxed);
 }
 
-Scope::Scope(Bucket b) : b_(b), on_(Armed()), t0_(0) {
+// The same buckets under walk_stats' [perf-top] (perf_top=1), prefixed so they read as buckets.
+const char* const kTopNames[static_cast<size_t>(Bucket::Count)] = {
+    "pp:netPumpTick", "pp:reaper", "pp:localSend", "pp:installObs", "pp:interactable", "pp:weatherConn",
+    "pp:itemConn", "pp:trashWatch", "pp:balance", "pp:snapshotDrain", "pp:remoteProp", "pp:puppets",
+    "pp:eventFeed", "pp:inputOwner", "pp:nameplate", "pp:roster", "pp:overlayPresent",
+};
+
+Scope::Scope(Bucket b) : b_(b), on_(Armed() || ue_wrap::walk_stats::Enabled()), t0_(0) {
     if (on_) t0_ = NowTicks();
 }
 Scope::~Scope() {
-    if (on_) AddTicks(b_, NowTicks() - t0_);
+    if (!on_) return;
+    const unsigned long long ticks = NowTicks() - t0_;
+    if (Armed()) AddTicks(b_, ticks);
+    if (ue_wrap::walk_stats::Enabled())
+        ue_wrap::walk_stats::Add(kTopNames[static_cast<size_t>(b_)],
+                                 static_cast<uint64_t>(TicksToMs(ticks) * 1e6));
 }
 
 void Init() {

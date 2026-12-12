@@ -65,6 +65,8 @@ CFG_FLAG(pile_dup_probe, "pile_dup_probe", "dev", false, nullptr,
     "Diagnostic probe: pile duplicate/identity mismatches.")
 CFG_FLAG(perf_probe, "perf_probe", "dev", false, "VOTVCOOP_PERF_PROBE",
     "Performance probe: per-frame subsystem timing lines, the reflected-call rate and the ParamFrame allocation rate. The env twin exists so a launcher can arm BOTH peers for one run: an ini-only dev row has to be edited per install, which is how a perf number ends up measured on one peer and assumed on the other.")
+CFG_FLAG(perf_top, "perf_top", "dev", false, "VOTVCOOP_PERF_TOP",
+    "Performance: every 30 s, log the top 15 mod game-thread costs by name ([perf-top] lines: ms per pump tick, ms/s, calls/s, max) from the [WALK-TIME] timers, the perf_probe buckets and the posted-task drain. OFF by default; off, each timer pays one relaxed atomic load.")
 CFG_FLAG(perf_probe_selftime, "perf_probe_selftime", "dev", false, nullptr,
     "Performance probe: self-time breakdown variant.")
 CFG_FLAG(perf_probe_dispatch, "perf_probe_dispatch", "dev", false, "VOTVCOOP_PERF_PROBE_DISPATCH",

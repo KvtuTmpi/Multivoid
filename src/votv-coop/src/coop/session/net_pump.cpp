@@ -47,6 +47,8 @@
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
+#include "coop/config/config.h"  // ResolveFlag: the perf_top row
+#include "ue_wrap/core/walk_timer.h"  // walk_stats: [perf-top] (perf_top=1)
 #include "coop/player/death_revive.h"
 #include "coop/player/goku_kit.h"         // the Goku kit let go at a session's end (it ticks only inside one)
 #include "coop/player/revive_protection.h"
@@ -347,6 +349,18 @@ void Tick(coop::net::Session& session) {
     namespace PP = coop::dev::perf_probe;
     PP::Init();
     PP::Sample();
+    // [perf-top] (dev row perf_top, off by default): the mod's game-thread cost by name, top 15 every
+    // 30 s. Armed once from the row; Tick counts this pump tick and reports when the window is full.
+    {
+        static const bool sPerfTop = coop::config::ResolveFlag(::coop::config_registry::rows::perf_top);
+        static bool sPerfTopArmed = false;
+        if (sPerfTop && !sPerfTopArmed) {
+            sPerfTopArmed = true;
+            ue_wrap::walk_stats::SetEnabled(true);
+            UE_LOGI("[perf-top] armed (perf_top=1): top 15 mod game-thread costs every 30 s");
+        }
+        ue_wrap::walk_stats::Tick();
+    }
     PP::Scope _tickScope{PP::Bucket::NetPumpTick};
 
     // The leak-attribution probe (ini leak_probe=1, dev): a self-throttled ~4 s GUObjectArray

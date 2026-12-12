@@ -15,6 +15,7 @@
 #include "ue_wrap/core/trace.h"   // LineBlockedStatDyn -- the occlusion (gray plate) check
 #include "ue_wrap/core/types.h"
 
+#include <chrono>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -139,8 +140,23 @@ void Update() {
         // never self-block. Unresolved (-1) counts as not occluded, since a missing primitive must
         // never gray every plate. Traced only while the plate is actually drawable: nought to three
         // one-line traces per tick.
-        pl.occluded = pl.onScreen &&
-                      ue_wrap::trace::LineBlockedStatDyn(lp, camera, head) == 1;
+        // The trace runs at most every kTraceMs per slot (Kam 12-12 fps pass): a gray-out a tenth of a second late
+        // is not seen, a line trace per plate per frame is.
+        {
+            constexpr int64_t kTraceMs = 100;
+            static int64_t s_traceAt[coop::players::kMaxPeers] = {};
+            static bool s_occluded[coop::players::kMaxPeers] = {};
+            const int64_t nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            if (!pl.onScreen) {
+                s_occluded[slot] = false;
+                s_traceAt[slot] = 0;   // back on screen: traced at once
+            } else if (nowMs >= s_traceAt[slot]) {
+                s_traceAt[slot] = nowMs + kTraceMs;
+                s_occluded[slot] = ue_wrap::trace::LineBlockedStatDyn(lp, camera, head) == 1;
+            }
+            pl.occluded = s_occluded[slot];
+        }
         pl.x = screen.X;
         pl.y = screen.Y;
         pl.flash = p->IsHurtFlashing();

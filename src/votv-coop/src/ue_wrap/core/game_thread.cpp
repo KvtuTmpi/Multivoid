@@ -11,6 +11,7 @@
 #include "game_thread_detail.h"
 
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/walk_timer.h"  // walk_stats: the drain's total under [perf-top]
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/engine/spawn_gate.h"
@@ -377,8 +378,10 @@ bool DrainPostedTasksAtTopLevel() {
     const auto drainT0 = std::chrono::steady_clock::now();
     ++g_drainSerial;
     Pump();
-    const long long drainMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - drainT0).count();
+    const auto drainDur = std::chrono::steady_clock::now() - drainT0;
+    walk_stats::Add("gt:posted_drain", static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(drainDur).count()));
+    const long long drainMs = std::chrono::duration_cast<std::chrono::milliseconds>(drainDur).count();
     if (drainMs >= 10)
         UE_LOGI("[HITCH-SRC] posted-task drain = %lld ms (OUR code caused this frame's cost; the "
                 "OUTER bracket -- any net_pump::Tick line for the same frame is inside this one)",

@@ -11,6 +11,7 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/reflection_props.h"
 
+#include <chrono>
 #include <cstdint>
 
 namespace coop::link_bag {
@@ -60,6 +61,12 @@ void Tick(bool isLink) {
         g_ours = false;
     }
     if (isLink && !g_ours) {
+        // At most every 250 ms (Kam 12-12 fps pass): a bag the game already made bottomless, or a call that does
+        // not dispatch, otherwise repeated an uncached property-name walk (and a dispatch lookup) every frame.
+        static std::chrono::steady_clock::time_point s_nextTry{};
+        const auto nowTp = std::chrono::steady_clock::now();
+        if (nowTp < s_nextTry) return;
+        s_nextTry = nowTp + std::chrono::milliseconds(250);
         bool cur = false;
         if (ReadInfinite(comp, cur) && cur) return;   // already bottomless (the game's own switch): nothing to undo later
         if (!CallOn(comp, L"setInfiniteVolume", L"infiniteVolume", true)) {

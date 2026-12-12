@@ -30,6 +30,7 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/types.h"  // NormalizeAxis
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <string>
@@ -120,6 +121,14 @@ void TickPoseStream() {
     auto* s = GetSession();
     if (!s || s->role() != coop::net::Role::Host) return;
     const bool connected = s->connected();
+    // The batch is built at most every kBuildMs (Kam 12-12 fps pass). The net thread sends the newest batch at
+    // sendHz (33 ms) and resends the same one when no newer came, so building it every frame (120 Hz) read every
+    // NPC's pose 3-4 times per send. The liveness check below still runs every frame.
+    constexpr auto kBuildMs = std::chrono::milliseconds(30);
+    static std::chrono::steady_clock::time_point s_nextBuild{};
+    const auto nowTp = std::chrono::steady_clock::now();
+    const bool buildDue = connected && nowTp >= s_nextBuild;
+    if (buildDue) s_nextBuild = nowTp + kBuildMs;
 
     // Wisp lane: enroll EX_CallMath-caught spawns queued since the last tick (the
     // Func-thunk fires PRE-Finish; by this tick FinishSpawningActor ran -> real transform).
@@ -143,7 +152,7 @@ void TickPoseStream() {
     // (~31/N of ticks each -- the MTA far-sync rotation shape). No wire change.
     static size_t s_rotateCursor = 0;
     const size_t total = elems.size();
-    const size_t start = (total > static_cast<size_t>(coop::net::kMaxNpcBatchEntries))
+    const size_t start = (buildDue && total > static_cast<size_t>(coop::net::kMaxNpcBatchEntries))
                              ? (s_rotateCursor++ % total) : 0;
 
     int truncated = 0;
@@ -162,7 +171,7 @@ void TickPoseStream() {
             coop::npc_sync::SyncDestroyedNpcByEid(el->GetId(), actor);
             continue;
         }
-        if (!connected) continue;  // no peers: lifecycle-only pass, no batch to build
+        if (!buildDue) continue;  // no peers, or not due: lifecycle-only pass, no batch to build
         if (static_cast<int>(batch.size()) >= coop::net::kMaxNpcBatchEntries) { ++truncated; continue; }
         coop::net::EntityPoseSnapshot snap{};
         snap.elementId = static_cast<uint32_t>(el->GetId());
@@ -215,7 +224,7 @@ void TickPoseStream() {
         }
         batch.push_back(snap);
     }
-    if (!connected) return;  // publish is peer-dependent
+    if (!buildDue) return;  // publish is peer-dependent; between builds the session keeps the last batch
     if (truncated > 0) {
         static bool s_warnedTrunc = false;
         if (!s_warnedTrunc) { s_warnedTrunc = true;

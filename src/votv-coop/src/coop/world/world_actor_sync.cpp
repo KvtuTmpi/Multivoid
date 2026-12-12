@@ -456,6 +456,14 @@ void TickPoseStream() {
     auto* s = LoadSession();
     if (!s || s->role() != coop::net::Role::Host) return;
     const bool connected = s->connected();
+    // The batch is built at most every kBuildMs (Kam 12-12 fps pass): the net thread sends the newest batch at
+    // sendHz (33 ms), so a per-frame build (120 Hz) read every WA's pose 3-4 times per send. The dead-retire
+    // below still runs every frame.
+    constexpr auto kBuildMs = std::chrono::milliseconds(30);
+    static std::chrono::steady_clock::time_point s_nextBuild{};
+    const auto nowTp = std::chrono::steady_clock::now();
+    const bool buildDue = connected && nowTp >= s_nextBuild;
+    if (buildDue) s_nextBuild = nowTp + kBuildMs;
 
     static std::vector<coop::element::WorldActor*> elems;
     WaMirrors().Snapshot(elems);
@@ -479,7 +487,7 @@ void TickPoseStream() {
             dead.push_back({actor, el->GetId()});
             continue;
         }
-        if (!connected) continue;  // no peers: lifecycle-only pass, no batch to build
+        if (!buildDue) continue;  // no peers, or not due: lifecycle-only pass, no batch to build
         // The cap check comes first: the location and rotation reads are each a full ProcessEvent
         // dispatch with a heap allocation, so hoisting them above the check makes the walk cost two
         // dispatches per live WA per tick, unbounded in exactly the population this feature
@@ -548,7 +556,7 @@ void TickPoseStream() {
                         snap.elementId, snap.x, snap.y, snap.z, snap.yaw, snap.auxYaw, batch.size(), connected ? 1 : 0);
         }
     }
-    if (!connected) return;  // publish is peer-dependent
+    if (!buildDue) return;  // publish is peer-dependent; between builds the session keeps the last batch
     if (truncated > 0) {
         static bool s_warned = false;
         if (!s_warned) { s_warned = true;
