@@ -293,6 +293,26 @@ bool IsTakePlaying(void* puppetActor, void* montage) {
     return ue_wrap::Call(a, f) && f.Get<bool>(L"ReturnValue");
 }
 
+int TakeAt(void* puppetActor, void* montage, const wchar_t* const* sections, int count, float& position) {
+    static void* s_pos = nullptr;
+    if (!s_pos) if (void* c = R::FindClass(L"AnimInstance")) s_pos = R::FindFunction(c, L"Montage_GetPosition");
+    position = -1.f;
+    if (!puppetActor || !R::IsLive(puppetActor) || !montage) return -1;
+    ResolveFns();
+    void* a = AnimOf(ue_wrap::puppet::GetSkeletalMeshComponent(puppetActor));
+    if (!a) return -1;
+    if (s_pos) {
+        ue_wrap::ParamFrame f(s_pos);
+        if (f.valid()) {
+            f.Set<void*>(L"Montage", montage);
+            if (ue_wrap::Call(a, f)) position = f.Get<float>(L"ReturnValue");
+        }
+    }
+    for (int i = 0; i < count; ++i)
+        if (IsAtSection(a, montage, ue_wrap::fname_utils::StringToFName(sections[i]))) return i;
+    return -1;
+}
+
 void StopTake(void* puppetActor, void* montage, float blendOut) {
     static void* s_stop = nullptr;
     if (!s_stop) if (void* c = R::FindClass(L"AnimInstance")) s_stop = R::FindFunction(c, L"Montage_Stop");

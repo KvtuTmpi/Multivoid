@@ -98,13 +98,13 @@ constexpr bool kAttachedSheaths = false;
 // (c) Kam 12-11 ("just do waht you did with Goku and pull links arm hold from the game"): on a peer's Link puppet the drawn
 // sword is OoT's own hold. link_hold_tp (link_sword.pak, link_sword\hold\scripts) plays gPlayerAnim_link_anchor_waitR
 // (the Z-target stance, sword in his LEFT hand as in OoT) looped while drawn, and link_fighter_normal_kiru + _kiru_endR
-// (the one-handed forward slash) on each swing cue, upper body only with the legs walking/running (puppet_punch::PlayTake,
-// goku_punch's method). OoT's left hand + sword DL (SM_LinkHandSword) is placed each tick in the frame of the puppet's
+// (the one-handed forward slash) on each swing cue (puppet_punch::PlayTake, goku_punch's method; round 8: the stance is
+// link_normal_wait and both takes are additive upper-body deltas, so the game's locomotion keeps the legs). OoT's left hand + sword DL (SM_LinkHandSword) is placed each tick in the frame of the puppet's
 // hand_L / finger_3_1_L / finger_1_1_L bone positions (hold\scripts\build_hold.py writes the mesh in that frame). An
 // older pak without the montage keeps the round-4 sword in the right fist.
 constexpr const wchar_t* kHoldMontagePath = L"/Game/Mods/VOTVCoop/link_hold_tp.link_hold_tp";
 constexpr const wchar_t* kOotHandPath = L"/Game/Mods/VOTVCoop/link_sword/SM_LinkHandSword.SM_LinkHandSword";
-constexpr int64_t kSlashMs = 667;         // the slash take's length (21 frames at 30 fps)
+constexpr int64_t kSlashMs = 600;         // the slash take's length (normal_kiru + _end, 13 OoT frames at 20 fps)
 constexpr int64_t kBandCheckMs = 400;     // how often the stance's walk/run take is checked against the puppet's speed
 constexpr int64_t kHoldRetryMs = 10000;   // a missing montage: the load is tried again this often
 // Round 7: the stance/slash take by the puppet's own ground speed, with hysteresis (cm/s).
@@ -478,6 +478,7 @@ struct Rig {
     ue_wrap::FVector lastPos{}; // the puppet's position last tick, for its real speed
     int64_t posAt = 0;
     float speed = 0.f;         // smoothed ground speed, cm/s
+    int64_t logAt = 0;         // the once-a-second montage position line
 };
 Rig g_rigs[coop::players::kMaxPeers + 1];   // by peer slot; [kMaxPeers] is the own body
 void* g_hiddenMirror[coop::players::kMaxPeers] = {};
@@ -798,22 +799,30 @@ int MovedBand(Rig& r, int64_t now) {
     return band;
 }
 
-// The stance while drawn (its walk/run take follows the puppet's own movement), nothing during a slash, stopped when put away.
+// Round 8 (Kam: "walks in place", "glides when walking (Animation frozen)"): ready and slash are local-space ADDITIVE
+// takes (OoT's upper body as a delta on Kel's idle frame, zero on the legs), so the game's own AnimBP locomotion drives
+// the legs under them -- no walk/run takes, no speed bands. The stance loops ("ready" -> "ready"); after a slash (no
+// next section) it is played again. Once a second while drawn the log says where the montage is (it must advance).
 void TickHold(Rig& r, void* montage, bool drawn, int64_t now) {
     if (!drawn || !montage) { StopHold(r); return; }
     r.holding = true;
-    const int band = MovedBand(r, now);
-    if (now < r.slashUntil) { r.wantBand = band; return; }
-    r.wantBand = band;
-    if (band == r.band && (now - r.bandAt < kBandCheckMs || coop::puppet_punch::IsTakePlaying(r.owner, montage))) return;
-    r.bandAt = now;
-    const bool ok = coop::puppet_punch::PlayTake(r.owner, montage, L"ready", band);
-    static int s_logs = 0;
-    if (s_logs < 8) {
-        ++s_logs;
-        UE_LOGI("link_sword: OoT stance on puppet %p band %d (moving %.0f cm/s) -> %s", r.owner, band, r.speed, ok ? "playing" : "refused");
+    MovedBand(r, now);   // the puppet's real speed, for the log
+    static const wchar_t* const kTakes[2] = {L"ready", L"slash"};
+    float pos = -1.f;
+    const int at = coop::puppet_punch::TakeAt(r.owner, montage, kTakes, 2, pos);
+    if (now - r.logAt >= 1000) {
+        r.logAt = now;
+        UE_LOGI("link_sword: OoT hold on puppet %p: %ls at %.2f s, moving %.0f cm/s", r.owner,
+                at == 0 ? L"ready" : at == 1 ? L"slash" : L"(not playing)", pos, r.speed);
     }
-    r.band = band;
+    if (now < r.slashUntil && at == 1) return;
+    if (at == 0) return;
+    if (r.band >= 0 && now - r.bandAt < kBandCheckMs) return;   // a play that did not take: not every tick
+    r.bandAt = now;
+    const bool ok = coop::puppet_punch::PlayTake(r.owner, montage, L"ready", 0);
+    static int s_logs = 0;
+    if (s_logs < 8) { ++s_logs; UE_LOGI("link_sword: OoT stance on puppet %p -> %s", r.owner, ok ? "playing" : "refused"); }
+    r.band = 0;
 }
 
 // One body: nothing unless it is a Link; else the sheath that matches the sword, and (a peer's) the sword in hand.
@@ -987,7 +996,7 @@ void OnPeerSwing(uint8_t slot) {
     if (slot >= coop::players::kMaxPeers) return;
     Rig& r = g_rigs[slot];
     if (!r.holding || !r.owner || !R::IsLiveByIndex(r.owner, r.ownerIdx) || !g_holdMontage) return;
-    if (!coop::puppet_punch::PlayTake(r.owner, g_holdMontage, L"slash", r.wantBand)) return;
+    if (!coop::puppet_punch::PlayTake(r.owner, g_holdMontage, L"slash", 0)) return;
     r.slashUntil = NowMs() + kSlashMs;
     r.band = -1;   // the stance comes back when the slash is over
     static int s_logs = 0;

@@ -36,6 +36,9 @@ bool PlayTake(void* puppetActor, void* montage, const wchar_t* base, int band = 
 int SpeedBand(void* puppetActor);
 // Is `montage` playing on the puppet's visible body.
 bool IsTakePlaying(void* puppetActor, void* montage);
+// Where `montage` is on the puppet's visible body: its position (s) and which of `sections` it is in (index, -1 = none of
+// them or not playing). For logs and for keeping a looping take where it belongs.
+int TakeAt(void* puppetActor, void* montage, const wchar_t* const* sections, int count, float& position);
 // Stops `montage` on both bodies (blend out `blendOut` s).
 void StopTake(void* puppetActor, void* montage, float blendOut);
 
