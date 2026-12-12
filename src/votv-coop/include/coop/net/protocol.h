@@ -54,7 +54,8 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // its Moonshot deliveries and the Hyperion bots they bring).
 // Kam 12-11 local build: 2916 -> 2917 (JackShop: kJackOpCommand, the bots' Omega-style Patrol / Follow / Stay menu; Pose
 // `flags` carries the bot's mode; Line carries its speaker's slot and place).
-inline constexpr uint16_t kProtocolVersion = 2917;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands
+// Kam 12-11 local build: 2917 -> 2918 (JackShop: kJackCmdRepair, the CL4P unit's Repair Generators).
+inline constexpr uint16_t kProtocolVersion = 2918;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4691,10 +4692,13 @@ inline constexpr uint8_t kJackOpPose   = 4;
 inline constexpr uint8_t kJackOpLine   = 5;
 inline constexpr uint8_t kJackOpEnd    = 6;
 inline constexpr uint8_t kJackOpCommand = 7;
-// Command's `cue` and Pose's `flags`: the Loader takes all three, the CL4P unit Follow and Stay.
+// Command's `cue` and Pose's `flags`: the Loader takes Patrol (which keeps the base: switches, breakers), Follow and
+// Stay; the CL4P unit Follow, Stay and Repair.
 inline constexpr uint8_t kJackCmdPatrol = 1;
 inline constexpr uint8_t kJackCmdFollow = 2;
 inline constexpr uint8_t kJackCmdStay   = 3;
+inline constexpr uint8_t kJackCmdRepair = 4;   // the CL4P unit: mend every broken generator, then follow again
+inline constexpr uint8_t kJackModeWander = 5;  // Pose `flags` only: the CL4P unit got an order wrong and wanders off (no commands)
 // The stock, in the menu's order.
 inline constexpr uint8_t kJackItemClaptrap = 1;   // CL4P-TP: follows its buyer, opens doors, talks
 inline constexpr uint8_t kJackItemLoader   = 2;   // a Hyperion Loader, no guns: patrols the base

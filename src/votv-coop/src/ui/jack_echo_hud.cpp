@@ -19,6 +19,7 @@
 #include <cfloat>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 namespace ui::jack_echo_hud {
@@ -100,7 +101,8 @@ void DrawBotMenu() {
     const ImVec2 c(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
     if (!m.open) {
         char hint[64];
-        std::snprintf(hint, sizeof(hint), "%s   [hold E]", m.name);
+        if (m.busy) std::snprintf(hint, sizeof(hint), "%s is busy being stupid", m.name);
+        else std::snprintf(hint, sizeof(hint), "%s   [hold E]", m.name);
         const float fs = S(17.f);
         const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, hint);
         Text(dl, fs, ImVec2(c.x - ts.x * 0.5f, c.y + S(28.f)), IM_COL32(235, 235, 235, 235), hint);
@@ -124,7 +126,7 @@ void DrawBotMenu() {
         dl->PathStroke(IM_COL32(235, 235, 235, sel ? 255 : 120), std::max(1.f, S(1.5f)), ImDrawFlags_Closed);
         const float rm = (r0 + r1) * 0.5f;
         const ImVec2 at(c.x + std::cos(mid) * rm, c.y + std::sin(mid) * rm);
-        const float fs = S(19.f);
+        const float fs = S(std::strlen(m.opts[i]) > 10 ? 14.f : 19.f);   // "Repair Generators" fits its slice
         const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, m.opts[i]);
         Text(dl, fs, ImVec2(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f), sel ? IM_COL32(15, 15, 15, 255) : IM_COL32(235, 235, 235, 255),
              m.opts[i], !sel);

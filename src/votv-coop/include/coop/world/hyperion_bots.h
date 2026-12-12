@@ -19,6 +19,20 @@
 // Any player may command a bot, as with the Omega; Follow follows whoever gave it. The host judges (in reach, a
 // command the bot has) and the mode rides the pose.
 //
+// KEEPING (Kam 12-11): on Patrol the Loader also keeps the base -- at night it walks (slowly, on the NavMesh, opening
+// doors) to each base light switch whose group is off and presses it (lightswitch use(), the switch lane's own edge),
+// and when two or more of the power panel's breakers drop at once (a blackout, a solar) it walks to the panel and
+// presses each tripped lever (power_control PressLever, the panel lane's host seam). A target it cannot reach in 20 s
+// is skipped for a while; a switch a player turns back off is left alone for 10 minutes. The CL4P unit's Repair
+// rolls to each broken generator and mends it as the host mends a player's repair (generator::Repair, the grid
+// lane's host seam), then follows again. Every bot carries a Hyperion yellow-white lamp, faded on in the dark (the
+// game's night hours, or the base lights unpowered), drawn on every peer.
+//
+// CONFUSION (Kam 12-11): each order to the CL4P unit rolls 50/50 on the host. GOOD: HJ_CLAP_ORDER_GOOD, then the order.
+// BAD: HJ_CLAP_ORDER_BAD, then it wanders off for 3 minutes (random NavMesh spots 15-40 m out, wobbling, spinning,
+// stopping to stare), deaf to the radial; then it rolls back to its buyer, HJ_CLAP_WANDER_BACK (its line, Jack's angry
+// one), and goes back to what it did before. The order is dropped.
+//
 // HITBOXES: each copy carries a visitor_body capsule sized to its mesh (players bump it everywhere, props on the host).
 //
 // LINES (Fish project "Hero: Jack", chatter.tsv): HJ_LOADER_* and HJ_CLAP_* scenes, kept out of hero_chatter's own picks
@@ -71,10 +85,11 @@ struct MenuHud {
     bool open = false;          // the radial shows
     char name[32] = {};         // the bot aimed at
     int  count = 0;             // its commands
-    char opts[3][12] = {};
+    char opts[3][20] = {};
     int  cmd[3] = {};           // kJackCmd* of each slice
     int  sel = -1;              // the slice picked (-1: none yet)
     int  mode = 0;              // the bot's mode now (kJackCmd*)
+    bool busy = false;          // the CL4P unit wanders off (kJackModeWander): no menu
     float cx = 0.f, cy = 0.f;   // the pick's direction, -1..1
 };
 MenuHud GetMenuHud();

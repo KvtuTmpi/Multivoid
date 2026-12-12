@@ -26,8 +26,15 @@
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/devices/door.h"
+#include "ue_wrap/devices/generator.h"
+#include "ue_wrap/devices/lightswitch.h"
+#include "ue_wrap/devices/power_control.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/engine_nav.h"
+#include "ue_wrap/engine/scs_rig.h"
+#include "ue_wrap/world/daynightcycle.h"
 #include "ue_wrap/engine/engine_pawn.h"
 
 #include <algorithm>
@@ -76,7 +83,17 @@ constexpr int kClapChannel = 10, kStepChannel = 11, kVoiceChannel = 12, kWheelCh
 // burst1 its stop. The loop plays on the nearest rolling unit only (one channel), low and placed.
 constexpr const char* kClapSfx = "bl2_clap";
 constexpr float kWheelGain = 0.22f, kWheelRangeCm = 1500.f, kWheelHearCm = 2000.f, kClapRollGain = 0.3f;
-enum : uint8_t { kCueNone = 0, kCueServoUp, kCueServoDown, kCueBark, kCueSignal, kCueDigi };
+enum : uint8_t { kCueNone = 0, kCueServoUp, kCueServoDown, kCueBark, kCueSignal, kCueDigi, kCueReply, kCueAck, kCueWarn,
+                 kCueWork };
+// Kam 12-11: "light response from the Loader if Jack talks to it nearby" and "ALWAYS makes a sound when its 10 secs from
+// leaving" (jack_shop/scripts/make_loader_extra.py): bl2_loader.wake<N> replies (BL2's idle Loader chatter, no threat
+// lines), glowon<N> command acknowledges (eye power-up beeps: Patrol 1, Follow 2, Stay 3), hum<N> the leave warning
+// (a siege charge-up), loud and far.
+constexpr float kReplyGain = 0.9f, kAckGain = 0.8f, kWarnGain = 1.0f, kWarnRangeCm = 6000.f;
+constexpr float kReplyNearCm = 1500.f;       // Jack within this of his Loader: it answers
+constexpr int64_t kReplyMinMs = 800, kReplyMaxMs = 1500, kReplyLenMs = 1600;
+constexpr int64_t kWarnBeforeMs = 10000;     // the warning, this long before the Loader's time runs out
+constexpr int64_t kWarnHoldMs = 3000;        // no other Loader sound may cut it
 constexpr float kStepGain = 0.45f, kServoGain = 0.5f, kBarkGain = 0.9f, kClapServoGain = 0.3f;
 constexpr float kSfxRangeCm = 2500.f;
 constexpr float kStepContact[] = {0.12f, 0.62f};   // GUESS: Patrol_Walk_F's two foot falls, as a fraction of the clip
@@ -99,10 +116,12 @@ constexpr int64_t kOwnerGoneMs = 60000;     // its buyer gone (left or down) thi
 const char* const kScenes[] = {"HJ_LOADER_FIRST",   "HJ_LOADER_CALL",       "HJ_LOADER_LAND",     "HJ_LOADER_GONE",
                                "HJ_LOADER_CMD_PATROL", "HJ_LOADER_CMD_FOLLOW", "HJ_LOADER_CMD_STAY", "HJ_CLAP_FIRST",
                                "HJ_CLAP_CALL",      "HJ_CLAP_LAND",         "HJ_CLAP_IDLE",       "HJ_CLAP_CMD_FOLLOW",
-                               "HJ_CLAP_CMD_STAY",  "HJ_CLAP_DOOR",         "HJ_CLAP_BYE"};
+                               "HJ_CLAP_CMD_STAY",  "HJ_CLAP_DOOR",         "HJ_CLAP_BYE",        "HJ_CLAP_REPAIR_START",
+                               "HJ_CLAP_REPAIR_DONE", "HJ_CLAP_ORDER_GOOD",   "HJ_CLAP_ORDER_BAD",  "HJ_CLAP_WANDER_BACK"};
 enum : uint8_t {
     kSLFirst = 0, kSLCall, kSLLand, kSLGone, kSLPatrol, kSLFollow, kSLStay,
-    kSCFirst, kSCCall, kSCLand, kSCIdle, kSCFollow, kSCStay, kSCDoor, kSCBye, kSceneCount
+    kSCFirst, kSCCall, kSCLand, kSCIdle, kSCFollow, kSCStay, kSCDoor, kSCBye, kSCRepairStart, kSCRepairDone,
+    kSCOrderGood, kSCOrderBad, kSCWanderBack, kSceneCount
 };
 constexpr float kHearCm = 3000.f;           // hero_chatter's: a subtitle within 30 m of the speaker
 constexpr int64_t kLineGapMinMs = 600, kLineGapMaxMs = 1000;   // story_reactions' gap after a line
@@ -113,6 +132,37 @@ constexpr int kLineMinMs = 1200;            // a row with no length
 constexpr float kUseReachCm = 350.f;        // the camera to the bot, along the crosshair
 constexpr float kCmdReachCm = 600.f;        // HOST: the commander's body to the bot
 constexpr float kPickDeadDeg = 2.5f, kPickMaxDeg = 10.f;   // the radial's pick: mouse-look degrees from the centre
+
+// ---- the lamps (visitor_light's night rule + scs_rig's glow light), Hyperion yellow-white, faded ----
+constexpr uint32_t kLampColor = 0xFFFFECB0u;   // A, R, G, B bytes high to low (scs_rig's B,G,R,A in memory)
+constexpr float kLoaderLamp = 3200.f, kLoaderLampRadius = 900.f, kLoaderLampZ = 185.f, kLoaderLampAhead = 55.f;
+constexpr float kClapLamp = 2000.f, kClapLampRadius = 550.f, kClapLampZ = 115.f, kClapLampAhead = 35.f;
+constexpr int32_t kNightFromHour = 19, kNightUntilHour = 7;   // visitor_light's
+constexpr float kLampFadeS = 1.5f;
+
+// ---- the base keeping (the Loader on Patrol) and the repairs (the CL4P unit) ----
+constexpr float kTaskSpeed = 90.f, kTaskCarefulSpeed = 60.f;   // cm/s: slow, slower near doors and steps
+constexpr float kCarefulDoorCm = 300.f, kCarefulStepCm = 25.f;
+constexpr float kTaskReachCm = 160.f;        // its middle this near the switch / lever / button: it presses
+constexpr int64_t kTaskGiveUpMs = 20000;     // not there in this long: skipped
+constexpr int64_t kSkipMs = 300000;          // a skipped target, left this long
+constexpr int64_t kPlayerOffMs = 600000;     // a switch a player turned off after the Loader lit it, left this long
+constexpr int64_t kKeepLookMs = 2000;
+constexpr int64_t kPressMs = 1600;           // the Loader's signal while it presses
+constexpr int64_t kRepairWorkMs = 4500;      // the CL4P unit's work at a generator
+constexpr int64_t kRepairClankMs = 700;
+constexpr float kBaseSlackCm = 300.f;        // a switch inside the base's boxes, with this slack
+enum : uint8_t { kTaskNone = 0, kTaskSwitch, kTaskBreaker, kTaskGen };
+
+// ---- the CL4P unit's confusion (Kam 12-11: "50% chance to get confused ... drives off for 3 mins to lolly gag") ----
+constexpr int kConfusePct = 50;
+constexpr int64_t kWanderMs = 180000;
+constexpr float kWanderMinCm = 1500.f, kWanderMaxCm = 4000.f;
+constexpr int64_t kWanderLegMs = 15000;      // a spot not reached in this long: another one
+constexpr float kWanderSpeed = 380.f;
+constexpr float kWobbleDeg = 18.f;           // its weave while it rolls
+constexpr float kSpinDegS = 540.f;
+constexpr float kBackCm = 400.f;             // home: this near its buyer
 
 // ---- the hitboxes (visitor_body), from the meshes' bounds (SK_Loader 209 cm tall, SK_Claptrap 156 cm) ----
 constexpr float kLoaderRadiusCm = 55.f, kLoaderHalfCm = 105.f;   // GUESS radius: BL2's Loader body is ~1.1 m across
@@ -202,6 +252,27 @@ struct Bot {
     bool walking = false;
     int64_t nextPose = 0, nextDoorLook = 0, nextLine = 0, lastDoorLine = 0, lastFollowLine = 0;
     int64_t pauseUntil = 0, nextBark = 0, nextServo = 0, busyUntil = 0;
+    bool warned = false;       // HOST: the leave warning played
+    // HOST: the task in hand (the Loader's keeping, the CL4P unit's repairs)
+    uint8_t task = kTaskNone;
+    void* taskObj = nullptr;
+    int32_t taskIdx = -1;
+    int taskBit = -1;
+    FVector taskAt{};          // the switch / lever / button
+    FVector taskStand{};       // where it stands to press it (on the NavMesh)
+    int64_t taskSince = 0, workUntil = 0, nextClank = 0, nextKeepLook = 0;
+    int repaired = 0;
+    // HOST: the confusion
+    uint8_t prevMode = 0;
+    int64_t wanderUntil = 0, legUntil = 0, stareUntil = 0, spinUntil = 0;
+    FVector wanderGoal{};
+    bool wanderLeg = false;
+    // every peer: the lamp
+    void* lamp = nullptr;
+    int32_t lampIdx = -1;
+    bool lampTried = false;
+    float lampLevel = 0.f;
+    int64_t warnUntil = 0;     // HOST: other cues held off it
     std::vector<FVector> ring;
     size_t wp = 0;
     bool turning = false;
@@ -330,6 +401,16 @@ void PlayCue(Bot& b) {
     case kCueBark:      played = HV::WorldPlay(ch, kSfx, HV::Event::Punch, b.cueArg, false, at.X, at.Y, at.Z, kBarkGain, 0); break;
     case kCueSignal:    played = HV::WorldPlay(ch, kSfx, HV::Event::Rumble, -1, false, at.X, at.Y, at.Z, servo, 0); break;
     case kCueDigi:      coop::moonshot::Digistruct(b.pos); break;
+    case kCueReply:     played = HV::WorldPlay(ch, kSfx, HV::Event::Wake, b.cueArg, false, at.X, at.Y, at.Z, kReplyGain, 0); break;
+    case kCueWork:      played = HV::WorldPlay(kClapChannel, kClapSfx, HV::Event::Step, b.cueArg, false, at.X, at.Y, at.Z, kClapRollGain, 0);
+                        if (played >= 0) HV::WorldRange(kClapChannel, kSfxRangeCm);
+                        return;
+    case kCueAck:       played = HV::WorldPlay(ch, kSfx, HV::Event::GlowOn, b.cueArg, false, at.X, at.Y, at.Z, kAckGain, 0); break;
+    case kCueWarn:
+        if (HV::WorldPlay(ch, kSfx, HV::Event::Hum, b.cueArg, false, at.X, at.Y, at.Z, kWarnGain, 0) >= 0)
+            HV::WorldRange(ch, kWarnRangeCm);
+        UE_LOGI("hyperion_bots: %s %u leave warning", ItemName(b.item), b.id);
+        return;
     default: break;
     }
     if (played >= 0) HV::WorldRange(ch, kSfxRangeCm);
@@ -348,6 +429,8 @@ void TickSteps(Bot& b, int64_t now) {
     }
     b.lastPhase = phase;
 }
+
+void HostCue(Bot& b, uint8_t cue, uint8_t arg = 0);
 
 int SceneRows(uint8_t scene) {
     if (scene >= kSceneCount) return 0;
@@ -381,7 +464,7 @@ const char* SpeakerName(const std::string& role, uint8_t scene) {
 
 // Every peer: row `order` of `scene`, a JACK row from buyer `owner`'s body, any other at `at` (the bot). Returns the
 // row's length in ms (0: no row).
-int PlayLine(uint8_t scene, int order, uint8_t owner, const FVector& at) {
+int PlayLine(uint8_t scene, int order, uint8_t owner, const FVector& at, bool* jackOut = nullptr, FVector* fromOut = nullptr) {
     if (scene >= kSceneCount) return 0;
     coop::hero_chatter::EventLine row;
     if (!coop::hero_chatter::FindEventLine(kScenes[scene], order, row)) {
@@ -399,6 +482,8 @@ int PlayLine(uint8_t scene, int order, uint8_t owner, const FVector& at) {
         void* body = BodyOf(owner);
         if (!body || !E::TryGetActorLocation(body, from)) from = at;
     }
+    if (jackOut) *jackOut = jack;
+    if (fromOut) *fromOut = from;
     bool voiced = false;
     if (row.hasClip && HV::ChatLoad(row.file, row.path) > 0)
         voiced = jack ? HV::ChatPlay(row.file, owner, local) : HV::ChatPlayAt(row.file, from.X, from.Y, from.Z);
@@ -424,6 +509,7 @@ struct Say {
     FVector at{};
     int64_t due = 0;
     uint32_t group = 0;   // an exchange's lines share it
+    bool reply = false;   // the Loader's answer (a sound, not a row)
 };
 std::deque<Say> g_says;
 int64_t g_freeAt = 0;
@@ -474,9 +560,29 @@ void TickSays(int64_t now) {
     if (now < g_freeAt || coop::hero_chatter::Busy() || coop::story_reactions::Busy() || HV::StoryActive()) return;
     Say say = y;
     g_says.pop_front();
-    if (const Bot* b = Find(say.bot)) say.at = b->pos;
-    const int ms = PlayLine(say.scene, say.order, say.owner, say.at);
+    Bot* sb = Find(say.bot);
+    if (say.reply) {   // the Loader answers Jack: one of its barks, from its body, for every peer (the pose's cue)
+        if (sb && sb->revealed) {
+            HostCue(*sb, kCueReply, static_cast<uint8_t>(Roll(0, 3)));
+            sb->nextPose = 0;
+            g_freeAt = now + kReplyLenMs + Roll(kLineGapMinMs, kLineGapMaxMs);
+        }
+        return;
+    }
+    if (sb) say.at = sb->pos;
+    bool jack = false;
+    FVector from = say.at;
+    const int ms = PlayLine(say.scene, say.order, say.owner, say.at, &jack, &from);
     g_freeAt = now + ms + Roll(kLineGapMinMs, kLineGapMaxMs);
+    // a Jack HJ_LOADER_* line near his standing Loader: it answers after his line
+    if (ms > 0 && jack && say.scene < kSCFirst && sb && sb->revealed && sb->item == N::kJackItemLoader &&
+        std::hypot(Dist2D(from, sb->pos), from.Z - sb->pos.Z) <= kReplyNearCm) {
+        Say r = say;
+        r.reply = true;
+        r.due = now + ms + Roll(kReplyMinMs, kReplyMaxMs);
+        g_says.push_front(r);
+        g_freeAt = r.due;
+    }
     N::JackShopPayload p{};
     p.op = N::kJackOpLine;
     p.id = say.bot;
@@ -487,7 +593,8 @@ void TickSays(int64_t now) {
     Send(p);
 }
 
-void HostCue(Bot& b, uint8_t cue, uint8_t arg = 0) {
+void HostCue(Bot& b, uint8_t cue, uint8_t arg) {
+    if (cue != kCueWarn && cue != kCueDigi && NowMs() < b.warnUntil) return;   // the warning is never cut
     b.cue = cue;
     b.cueArg = arg;
     ++b.cueSeq;
@@ -697,7 +804,298 @@ void BuildRing(Bot& b) {
                                                                                                    : "a ring round its pod");
 }
 
+// ---- every peer: the lamp ----
+
+bool NightNow() {   // visitor_light's rule: the game's hour; on when the clock does not read
+    int32_t h = 0, m = 0, d = 0;
+    if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, d)) return true;
+    return h >= kNightFromHour || h < kNightUntilHour;
+}
+bool DarkNow() {
+    if (NightNow()) return true;
+    ue_wrap::power_control::UnitPower u;   // the base lights unpowered (a blackout): dark indoors by day too
+    return ue_wrap::power_control::ReadUnitPower(u) && !u.light;
+}
+
+void TickLamp(Bot& b, bool dark, float dt) {
+    if (!b.copy.Live()) return;
+    const bool loader = b.item == N::kJackItemLoader;
+    if (!b.lampTried || (b.lamp && !R::IsLiveByIndex(b.lamp, b.lampIdx))) {
+        if (b.lampTried) return;   // the lamp died with a copy that lives: not made twice
+        b.lampTried = true;
+        b.lamp = ue_wrap::scs_rig::AddGlowLightAt(b.copy.actor, b.copy.comp, kLampColor, loader ? kLoaderLamp : kClapLamp,
+                                                  loader ? kLoaderLampRadius : kClapLampRadius,
+                                                  loader ? kLoaderLampAhead : kClapLampAhead, 0.f,
+                                                  (loader ? kLoaderLampZ : kClapLampZ) - b.copy.feetOffset);
+        b.lampIdx = b.lamp ? R::InternalIndexOf(b.lamp) : -1;
+        b.lampLevel = 0.f;
+        if (b.lamp) E::SetSceneComponentVisibility(b.lamp, false, false);
+        UE_LOGI("hyperion_bots: %s %u lamp %s", ItemName(b.item), b.id, b.lamp ? "made" : "NOT made");
+        return;
+    }
+    if (!b.lamp) return;
+    const float want = dark ? 1.f : 0.f;
+    if (b.lampLevel == want) return;
+    const float step = dt / kLampFadeS;
+    const float was = b.lampLevel;
+    b.lampLevel = want > was ? std::min(want, was + step) : std::max(want, was - step);
+    E::SetLightIntensity(b.lamp, (loader ? kLoaderLamp : kClapLamp) * b.lampLevel);
+    if ((was <= 0.f) != (b.lampLevel <= 0.f)) E::SetSceneComponentVisibility(b.lamp, b.lampLevel > 0.f, false);
+}
+
+// ---- HOST: the tasks ----
+
+struct Skip { void* obj; int64_t until; };
+std::vector<Skip> g_skips;
+std::vector<std::pair<void*, int32_t>> g_switches;
+int64_t g_switchesAt = 0;
+std::vector<std::pair<void*, int64_t>> g_lit;   // light groups the Loader turned on, and when
+uint8_t g_lastMask = 0, g_tripped = 0;
+bool g_maskKnown = false;
+
+bool Skipped(void* obj, int64_t now) {
+    for (const Skip& k : g_skips)
+        if (k.obj == obj && now < k.until) return true;
+    return false;
+}
+void SkipFor(void* obj, int64_t now, int64_t ms) {
+    for (Skip& k : g_skips)
+        if (k.obj == obj) { k.until = now + ms; return; }
+    g_skips.push_back({obj, now + ms});
+}
+bool InBase(const FVector& p) {
+    return p.X > kBaseX0 - kBaseSlackCm && p.X < kBaseX1 + kBaseSlackCm && p.Y > kBaseY0 - kBaseSlackCm &&
+           p.Y < kBaseY1 + kBaseSlackCm;
+}
+
+void EndTask(Bot& b) {
+    b.task = kTaskNone;
+    b.taskObj = nullptr;
+    b.taskIdx = -1;
+    b.taskBit = -1;
+    b.workUntil = 0;
+    b.nav = Nav{};
+}
+
+bool StartTask(Bot& b, uint8_t task, void* obj, int bit, const FVector& at, int64_t now) {
+    FVector stand = at;
+    void* ctx = JA::WorldCtx();
+    if (!ctx || !E::ProjectToNav(ctx, at, FVector{120.f, 120.f, 250.f}, &stand)) {
+        SkipFor(obj, now, kSkipMs);
+        UE_LOGI("hyperion_bots: %s skips a target with no NavMesh beside it", ItemName(b.item));
+        return false;
+    }
+    b.task = task;
+    b.taskObj = obj;
+    b.taskIdx = R::InternalIndexOf(obj);
+    b.taskBit = bit;
+    b.taskAt = at;
+    b.taskStand = stand;
+    b.taskSince = now;
+    b.workUntil = 0;
+    b.nav = Nav{};
+    b.pauseUntil = 0;
+    UE_LOGI("hyperion_bots: %s %u heads for a %s at (%.0f, %.0f, %.0f)", ItemName(b.item), b.id,
+            task == kTaskSwitch ? "light switch" : task == kTaskBreaker ? "tripped breaker" : "broken generator", at.X,
+            at.Y, at.Z);
+    return true;
+}
+
+// HOST, the Loader on Patrol: watches the panel for a trip and the base's switches for a dark group.
+bool FindKeepTask(Bot& b, int64_t now) {
+    namespace PC = ue_wrap::power_control;
+    if (void* panel = PC::EnsureResolved() ? PC::Panel() : nullptr) {
+        uint8_t mask = 0;
+        bool disabled = false;
+        if (PC::ReadPress(panel, mask)) {
+            if (g_maskKnown) {
+                const uint8_t dropped = static_cast<uint8_t>(g_lastMask & ~mask & 0x1F);
+                int n = 0;
+                for (int i = 0; i < 5; ++i) n += (dropped >> i) & 1;
+                if (n >= 2) {   // two or more at once: a trip (a blackout, a solar), not a player's choice
+                    g_tripped |= dropped;
+                    UE_LOGI("hyperion_bots: the panel tripped (0x%02X -> 0x%02X)", g_lastMask, mask);
+                }
+            }
+            g_tripped &= static_cast<uint8_t>(~mask);   // back on, by anyone
+            g_lastMask = mask;
+            g_maskKnown = true;
+            PC::ReadDisabled(panel, disabled);
+            if (g_tripped && !disabled && !Skipped(panel, now)) {
+                for (int bit = 0; bit < 5; ++bit) {
+                    if (!(g_tripped & (1u << bit))) continue;
+                    FVector at{};
+                    void* lever = PC::Lever(panel, bit);
+                    if (lever && E::TryGetComponentLocation(lever, at)) return StartTask(b, kTaskBreaker, panel, bit, at, now);
+                }
+            }
+        }
+    }
+    if (!NightNow()) return false;
+    namespace LS = ue_wrap::lightswitch;
+    if (!LS::EnsureSwitchResolved() || !LS::EnsureResolved()) return false;
+    if (g_switchesAt == 0 || now - g_switchesAt > 30000) {
+        g_switchesAt = now;
+        g_switches.clear();
+        for (void* sw : R::FindObjectsByClass(L"lightswitch_C"))
+            if (sw && R::IsLive(sw) && !R::NameStartsWith(R::NameOf(sw), L"Default__"))
+                g_switches.emplace_back(sw, R::InternalIndexOf(sw));
+    }
+    // a group the Loader lit that is dark again: a player's choice, left alone a while
+    for (size_t i = 0; i < g_lit.size();) {
+        bool on = true;
+        if (now - g_lit[i].second > 5000 && LS::TryReadActive(g_lit[i].first, on) && !on) {
+            SkipFor(g_lit[i].first, now, kPlayerOffMs);
+            g_lit[i] = g_lit.back();
+            g_lit.pop_back();
+            continue;
+        }
+        ++i;
+    }
+    void* best = nullptr;
+    FVector bestAt{};
+    float bestD = 1e30f;
+    for (auto& [sw, idx] : g_switches) {
+        if (!R::IsLiveByIndex(sw, idx) || Skipped(sw, now)) continue;
+        void* root = LS::SwitchRoot(sw);
+        bool on = true, gate = false;
+        if (!root || Skipped(root, now) || !LS::TryReadActive(root, on) || on) continue;
+        if (!LS::TryReadBreaker(root, gate) || !gate) continue;   // its breaker is off: a press moves nothing
+        FVector at{};
+        if (!E::TryGetActorLocation(sw, at) || !InBase(at)) continue;
+        const float d = Dist2D(at, b.pos);
+        if (d < bestD) { bestD = d; best = sw; bestAt = at; }
+    }
+    return best && StartTask(b, kTaskSwitch, best, -1, bestAt, now);
+}
+
+// Walks to the task's stand point with care. True when it is at the target.
+bool WalkToTask(Bot& b, float dt, int64_t now) {
+    float speed = b.item == N::kJackItemLoader ? kTaskSpeed : kClapSpeed;
+    for (auto& [door, idx] : g_doors) {
+        FVector at{};
+        if (R::IsLiveByIndex(door, idx) && E::TryGetActorLocation(door, at) && Dist2D(at, b.pos) < kCarefulDoorCm) {
+            speed = std::min(speed, kTaskCarefulSpeed);
+            break;
+        }
+    }
+    if (b.nav.ok && b.nav.idx < b.nav.pts.size() && std::fabs(b.nav.pts[b.nav.idx].Z - b.pos.Z) > kCarefulStepCm)
+        speed = std::min(speed, kTaskCarefulSpeed);   // steps or a ramp ahead
+    const float d = std::hypot(Dist2D(b.pos, b.taskAt), (b.pos.Z + 90.f) - b.taskAt.Z);
+    if (Dist2D(b.pos, b.taskAt) < kTaskReachCm && std::fabs(b.taskAt.Z - b.pos.Z) < 250.f) return true;
+    if (Walk(b, b.taskStand, speed, dt, now, b.item == N::kJackItemLoader)) {
+        if (d < kTaskReachCm + 120.f) return true;   // as near as the NavMesh lets it stand
+    }
+    b.walking = true;
+    if (b.item == N::kJackItemLoader) { if (!b.turning) SetClip(b, kLWalk); }
+    else SetClip(b, kCMove);
+    OpenDoors(b, now);
+    return false;
+}
+
+void FaceTask(Bot& b) { b.yaw = YawTo(b.pos, b.taskAt); }
+
+// HOST: the task in hand, one step. True while it has one.
+bool RunTask(Bot& b, float dt, int64_t now) {
+    if (b.task == kTaskNone) return false;
+    if (!R::IsLiveByIndex(b.taskObj, b.taskIdx)) { EndTask(b); return false; }
+    if (b.workUntil == 0) {
+        if (now - b.taskSince > (b.item == N::kJackItemLoader ? kTaskGiveUpMs : kTaskGiveUpMs * 3)) {   // a generator can be far
+            UE_LOGI("hyperion_bots: %s %u gives up on a target it could not reach in time", ItemName(b.item), b.id);
+            SkipFor(b.taskObj, now, kSkipMs);
+            EndTask(b);
+            return false;
+        }
+        if (!WalkToTask(b, dt, now)) return true;
+        b.walking = false;
+        if (b.turning) { b.turning = false; HostCue(b, kCueServoDown); }
+        FaceTask(b);
+        if (b.task == kTaskGen) {
+            b.workUntil = now + kRepairWorkMs;
+            SetClip(b, kCStumped);   // GUESS: BL2's "stumped" fiddle reads as tinkering
+            b.nextClank = now;
+        } else {
+            b.workUntil = now + kPressMs;
+            SetClip(b, kLSignal);
+            HostCue(b, kCueSignal);
+        }
+        return true;
+    }
+    if (b.task == kTaskGen && now >= b.nextClank) {   // the work's clanks: BL2's CL4P foley, on every peer
+        b.nextClank = now + kRepairClankMs;
+        HostCue(b, kCueWork, static_cast<uint8_t>(Roll(0, 3)));
+        b.nextPose = 0;
+    }
+    if (now < b.workUntil) return true;
+    // the press, through the game's own verb (the lanes' host seams send it on)
+    bool ok = false;
+    void* player = coop::players::Registry::Get().Local();
+    switch (b.task) {
+    case kTaskSwitch: {
+        void* root = ue_wrap::lightswitch::SwitchRoot(b.taskObj);
+        ok = ue_wrap::lightswitch::CallUse(b.taskObj);
+        bool on = false;
+        if (root && ue_wrap::lightswitch::TryReadActive(root, on) && on) g_lit.emplace_back(root, now);
+        else if (root) SkipFor(root, now, kSkipMs);   // pressed and still dark (a gate, a lamp out): not again soon
+        break;
+    }
+    case kTaskBreaker:
+        ok = player && ue_wrap::power_control::PressLever(b.taskObj, player, b.taskBit);
+        if (!ok) SkipFor(b.taskObj, now, 30000);
+        break;
+    case kTaskGen: {
+        ue_wrap::generator::Row r{};
+        if (ue_wrap::generator::ReadRow(b.taskObj, r) && r.broken) ok = ue_wrap::generator::Repair(b.taskObj);
+        if (ok) ++b.repaired;
+        else SkipFor(b.taskObj, now, kSkipMs);
+        break;
+    }
+    default: break;
+    }
+    UE_LOGI("hyperion_bots: %s %u %s (%s)", ItemName(b.item), b.id,
+            b.task == kTaskSwitch ? "presses a light switch" : b.task == kTaskBreaker ? "flips a breaker back on"
+                                                                                       : "repairs a generator",
+            ok ? "ok" : "refused");
+    if (ok && b.item == N::kJackItemLoader) HostCue(b, kCueAck, 0);
+    EndTask(b);
+    SetClip(b, b.item == N::kJackItemLoader ? kLIdle : kCIdle);
+    b.pauseUntil = now + 800;
+    return true;
+}
+
+// HOST, the CL4P unit on Repair: the next broken generator, or done and back to following.
+void BrainRepair(Bot& b, float dt, int64_t now) {
+    if (RunTask(b, dt, now)) return;
+    if (now < b.pauseUntil) return;
+    namespace G = ue_wrap::generator;
+    std::vector<void*> gens;
+    if (G::EnsureResolved()) G::ReadGenerators(gens);
+    void* best = nullptr;
+    FVector bestAt{};
+    float bestD = 1e30f;
+    for (void* g : gens) {
+        G::Row r{};
+        if (!g || Skipped(g, now) || !G::ReadRow(g, r) || !r.broken) continue;
+        FVector at{};
+        void* btn = G::ActivateButton(g);
+        if (!(btn && E::TryGetComponentLocation(btn, at)) && !E::TryGetActorLocation(g, at)) continue;
+        const float d = Dist2D(at, b.pos);
+        if (d < bestD) { bestD = d; best = g; bestAt = at; }
+    }
+    if (best && StartTask(b, kTaskGen, best, -1, bestAt, now)) return;
+    UE_LOGI("hyperion_bots: %s %u repairs done (%d mended) -- following again", ItemName(b.item), b.id, b.repaired);
+    if (b.repaired > 0) QueueScene(b, kSCRepairDone, false, now);
+    b.repaired = 0;
+    b.mode = N::kJackCmdFollow;
+    b.nextPose = 0;
+}
+
 void Patrol(Bot& b, float dt, int64_t now) {
+    if (RunTask(b, dt, now)) return;   // keeping the base first
+    if (now >= b.nextKeepLook && now >= b.pauseUntil) {
+        b.nextKeepLook = now + kKeepLookMs;
+        if (FindKeepTask(b, now)) return;
+    }
     if (b.ring.size() < 2) {   // nowhere to walk
         StandGuard(b, now);
         return;
@@ -730,11 +1128,91 @@ void BrainLoader(Bot& b, float dt, int64_t now) {
         b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
         HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
     }
+    if (b.mode != N::kJackCmdPatrol && b.task != kTaskNone) EndTask(b);
     switch (b.mode) {
     case N::kJackCmdFollow: Follow(b, dt, now); break;
     case N::kJackCmdStay:   StandGuard(b, now); break;
     default:                Patrol(b, dt, now); break;
     }
+}
+
+// HOST: the CL4P unit lolly-gags: legs to random NavMesh spots, wobbling; at each a stare, a dance or a spin. Then home
+// to its buyer, the pair of lines, and back to its old mode.
+void BrainWander(Bot& b, float dt, int64_t now) {
+    void* ctx = JA::WorldCtx();
+    if (now >= b.wanderUntil) {   // home
+        void* body = BodyOf(b.owner);
+        FVector him{};
+        float gz = 0.f;
+        if (!body || !E::TryGetActorLocation(body, him)) {   // nobody to come home to: just stop
+            b.mode = b.prevMode ? b.prevMode : N::kJackCmdFollow;
+            b.nextPose = 0;
+            return;
+        }
+        if (JA::Ground(him, 50.f, 250.f, &gz, nullptr)) him.Z = gz;
+        if (Dist2D(b.pos, him) > kClapTeleportCm) {   // far: digistruct closer, as its follow does
+            b.leader = b.owner;
+            Follow(b, dt, now);
+            return;
+        }
+        if (Dist2D(b.pos, him) > kBackCm) {
+            Walk(b, him, kClapSpeed, dt, now, false);
+            SetClip(b, kCMove);
+            OpenDoors(b, now);
+            return;
+        }
+        QueueScene(b, kSCWanderBack, true, now);
+        b.mode = b.prevMode ? b.prevMode : N::kJackCmdFollow;
+        b.leader = b.owner;
+        b.walking = false;
+        b.nav = Nav{};
+        b.nextPose = 0;
+        SetClip(b, kCIdle);
+        UE_LOGI("hyperion_bots: %s %u is back from its wander -> %s", ItemName(b.item), b.id,
+                b.mode == N::kJackCmdStay ? "Stay" : b.mode == N::kJackCmdRepair ? "Repair" : "Follow");
+        return;
+    }
+    if (now < b.spinUntil) {   // a spin on the spot
+        b.yaw = WrapDeg(b.yaw + kSpinDegS * dt);
+        SetClip(b, kCRotate);
+        return;
+    }
+    if (now < b.stareUntil) return;   // staring at something (a dance or a panic now and then)
+    if (!b.wanderLeg || now >= b.legUntil) {
+        for (int tries = 0; tries < 6; ++tries) {
+            const float a = static_cast<float>(Roll(0, 359));
+            const float d = static_cast<float>(Roll(static_cast<int64_t>(kWanderMinCm), static_cast<int64_t>(kWanderMaxCm)));
+            const FVector f = Fwd(a);
+            const FVector want{b.pos.X + f.X * d, b.pos.Y + f.Y * d, b.pos.Z};
+            FVector on{};
+            if (ctx && E::ProjectToNav(ctx, want, FVector{400.f, 400.f, 600.f}, &on)) {
+                b.wanderGoal = on;
+                b.wanderLeg = true;
+                b.legUntil = now + kWanderLegMs;
+                b.nav = Nav{};
+                break;
+            }
+        }
+        if (!b.wanderLeg) { b.stareUntil = now + 2000; return; }
+    }
+    if (Walk(b, b.wanderGoal, kWanderSpeed, dt, now, false)) {   // there: something to do
+        b.wanderLeg = false;
+        const int64_t r = Roll(1, 100);
+        if (r <= 30) {
+            b.spinUntil = now + Roll(800, 1600);
+            HostCue(b, kCueServoUp);
+        } else if (r <= 50) {
+            SetClip(b, Roll(0, 1) ? kCDance : kCPanic);
+            b.stareUntil = now + static_cast<int64_t>(kClapClips[b.clip].seconds * 1000.f);
+        } else {
+            SetClip(b, kCIdle);
+            b.stareUntil = now + Roll(2000, 6000);
+        }
+        return;
+    }
+    b.yaw = WrapDeg(b.yaw + std::sin(static_cast<float>(now % 100000) * 0.006f) * kWobbleDeg * dt * 6.f);   // the weave
+    SetClip(b, kCMove);
+    OpenDoors(b, now);
 }
 
 void BrainClaptrap(Bot& b, float dt, int64_t now) {
@@ -745,6 +1223,15 @@ void BrainClaptrap(Bot& b, float dt, int64_t now) {
     } else {
         b.ownerGoneAt = 0;
     }
+    if (b.mode == N::kJackModeWander) {
+        BrainWander(b, dt, now);
+        return;
+    }
+    if (b.mode == N::kJackCmdRepair) {
+        BrainRepair(b, dt, now);
+        return;
+    }
+    if (b.task != kTaskNone) EndTask(b);
     if (b.mode == N::kJackCmdStay) {
         b.walking = false;
         SetClip(b, kCIdle);
@@ -879,10 +1366,12 @@ int Options(uint8_t item, int cmd[3], const char* name[3]) {
     }
     cmd[0] = N::kJackCmdFollow; name[0] = "Follow";
     cmd[1] = N::kJackCmdStay;   name[1] = "Stay";
-    return 2;
+    cmd[2] = N::kJackCmdRepair; name[2] = "Repair Generators";
+    return 3;
 }
 const char* CmdName(uint8_t c) {
-    return c == N::kJackCmdPatrol ? "Patrol" : c == N::kJackCmdFollow ? "Follow" : c == N::kJackCmdStay ? "Stay" : "?";
+    return c == N::kJackCmdPatrol ? "Patrol" : c == N::kJackCmdFollow ? "Follow" : c == N::kJackCmdStay ? "Stay"
+         : c == N::kJackCmdRepair ? "Repair Generators" : "?";
 }
 
 // The bot under the crosshair within reach (0: none): the camera's ray past the bot's middle within its radius.
@@ -895,7 +1384,7 @@ uint32_t AimedBot() {
     uint32_t best = 0;
     float bestT = kUseReachCm;
     for (const Bot& b : g_bots) {
-        if (!b.revealed || !b.copy.Live() || b.mode == 0) continue;
+        if (!b.revealed || !b.copy.Live() || b.mode == 0) continue;   // a wandering unit is aimed at, for its busy hint
         const bool loader = b.item == N::kJackItemLoader;
         const float half = loader ? kLoaderHalfCm : kClapHalfCm, rad = loader ? kLoaderRadiusCm : kClapRadiusCm;
         const FVector c{b.pos.X, b.pos.Y, b.pos.Z + half};
@@ -951,7 +1440,8 @@ void TickMenu() {
     g_aimA.store(aim, std::memory_order_release);
     void* ctrl = alive ? E::GetController(coop::players::Registry::Get().Local()) : nullptr;
     for (int k : keys) {
-        if (k == kKeyDown && !g_menuOpen && aim != 0 && ctrl) {
+        const Bot* ab = aim ? Find(aim) : nullptr;
+        if (k == kKeyDown && !g_menuOpen && ab && ab->mode != N::kJackModeWander && ctrl) {
             g_menuOpen = true;
             g_menuBot = aim;
             g_menuBase = E::GetControlRotation(ctrl);
@@ -1004,6 +1494,7 @@ void TickMenu() {
             h.cmd[i] = cmd[i];
         }
         h.mode = show->mode;
+        h.busy = show->mode == N::kJackModeWander;
     }
     h.sel = mb ? g_menuSel : -1;
     h.cx = g_curX / kPickMaxDeg;
@@ -1070,6 +1561,7 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     if (b)
         for (int i = 0, n = Options(b->item, cmd, nm); i < n; ++i) has = has || cmd[i] == p.cue;
     if (!b || !b->revealed) why = "no such bot";
+    else if (b->mode == N::kJackModeWander) why = "it is busy being stupid";
     else if (!has) why = "not a command it has";
     if (!why && (!body || !E::TryGetActorLocation(body, at) ||
                  std::hypot(Dist2D(at, b->pos), at.Z - (b->pos.Z + 90.f)) > kCmdReachCm))
@@ -1080,6 +1572,24 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     }
     const int64_t now = NowMs();
     const uint8_t was = b->mode;
+    if (b->item == N::kJackItemClaptrap && Roll(1, 100) <= kConfusePct) {   // BAD: it got it wrong, and wanders off
+        if (b->task != kTaskNone) EndTask(*b);
+        b->prevMode = was;
+        b->mode = N::kJackModeWander;
+        b->wanderUntil = now + kWanderMs;
+        b->wanderLeg = false;
+        b->stareUntil = b->spinUntil = 0;
+        b->spinUntil = now + 1000;   // a confused spin first
+        b->busyUntil = 0;
+        b->walking = false;
+        b->nav = Nav{};
+        b->nextPose = 0;
+        HostCue(*b, kCueServoUp);
+        QueueScene(*b, kSCOrderBad, false, now);
+        UE_LOGI("hyperion_bots: HOST %s %u got slot %d's %s wrong -- wandering off for 3 min", ItemName(b->item), b->id,
+                senderSlot, CmdName(p.cue));
+        return;
+    }
     b->mode = p.cue;
     if (p.cue == N::kJackCmdFollow) b->leader = static_cast<uint8_t>(senderSlot);
     b->nav = Nav{};
@@ -1087,12 +1597,19 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     b->pauseUntil = 0;
     b->busyUntil = 0;
     if (p.cue == N::kJackCmdPatrol) BuildRing(*b);
-    HostCue(*b, kCueServoUp);
+    if (b->item == N::kJackItemLoader)   // its acknowledge beep, one per command, always (lines or not)
+        HostCue(*b, kCueAck, static_cast<uint8_t>(p.cue == N::kJackCmdPatrol ? 0 : p.cue == N::kJackCmdFollow ? 1 : 2));
+    else
+        HostCue(*b, kCueServoUp);
     b->nextPose = 0;   // the new mode goes out at once
     const bool loader = b->item == N::kJackItemLoader;
+    if (b->task != kTaskNone) EndTask(*b);
+    b->repaired = 0;
     const uint8_t scene = loader ? (p.cue == N::kJackCmdPatrol ? kSLPatrol : p.cue == N::kJackCmdFollow ? kSLFollow : kSLStay)
-                                 : (p.cue == N::kJackCmdFollow ? kSCFollow : kSCStay);
-    QueueScene(*b, scene, !loader, now);
+                                 : (p.cue == N::kJackCmdFollow ? kSCFollow : p.cue == N::kJackCmdStay ? kSCStay : kSCRepairStart);
+    // GOOD (the CL4P unit): its "on it, right back" line, or the command's own lines when that scene has none
+    if (loader || !QueueScene(*b, kSCOrderGood, false, now)) QueueScene(*b, scene, !loader && p.cue != N::kJackCmdRepair, now);
+    else if (p.cue == N::kJackCmdRepair) QueueScene(*b, kSCRepairStart, false, now);
     UE_LOGI("hyperion_bots: HOST %s %u: %s -> %s by slot %d", ItemName(b->item), b->id, CmdName(was), CmdName(p.cue),
             senderSlot);
 }
@@ -1182,6 +1699,7 @@ void Tick() {
         return;
     }
     std::vector<uint32_t> ended;
+    const bool dark = DarkNow();
     for (Bot& b : g_bots) {
         if (!b.revealed) {
             if (host && now - b.t0 >= coop::moonshot::kRevealMs) Reveal(b, now, true);
@@ -1193,6 +1711,14 @@ void Tick() {
             if (now >= b.nextPose) {
                 b.nextPose = now + kPoseEveryMs;
                 Send(PoseOf(b, N::kJackOpPose));
+            }
+            if (b.dieAt != 0 && !b.warned && now >= b.dieAt - kWarnBeforeMs) {   // ALWAYS, 10 s before it leaves
+                b.warned = true;
+                HostCue(b, kCueWarn, static_cast<uint8_t>(Roll(0, 1)));
+                b.warnUntil = now + kWarnHoldMs;
+                b.nextPose = 0;
+                Send(PoseOf(b, N::kJackOpPose));   // at once, so no later cue replaces it on the wire
+                b.nextPose = now + kPoseEveryMs;
             }
             if (b.dieAt != 0 && now >= b.dieAt) ended.push_back(b.id);
             if (b.ownerGoneAt != 0 && now - b.ownerGoneAt >= kOwnerGoneMs) ended.push_back(b.id);
@@ -1211,6 +1737,7 @@ void Tick() {
             PlayCue(b);
         }
         ShowCopy(b);
+        TickLamp(b, dark, dt);
         TickSteps(b, now);
     }
     for (uint32_t id : ended) {
@@ -1234,6 +1761,12 @@ void OnDisconnect() {
     g_doorsAt = 0;
     g_freeAt = 0;
     g_rowsInit = false;
+    g_skips.clear();
+    g_switches.clear();
+    g_switchesAt = 0;
+    g_lit.clear();
+    g_maskKnown = false;
+    g_tripped = 0;
     for (bool& b : g_sceneSaid) b = false;
 }
 
