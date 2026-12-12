@@ -82,4 +82,8 @@ uint64_t AttributedCatchesRelayed();
 // signal it wrote is on the wire, ahead of anything it sends after. Game thread.
 uint64_t LocalCatchesRelayed();
 
+// HOST: the last catch its detector relayed -- the catcher's slot (-1: a client that left) and the signal's object
+// name -- and a sequence that moves with each (0: none yet). For story_reactions' "who got that signal". Game thread.
+uint64_t LastCatch(int& slot, std::wstring& objectName);
+
 }  // namespace coop::signal_catch_sync

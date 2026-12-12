@@ -10,7 +10,8 @@
 // events with lines when they arent there and not at the right time"). The fire only starts a WATCH; a hero speaks
 // only when the event is perceivable for that hero, judged once a second by the scene's rule (kRules in the .cpp:
 // the event's own actor classes, its radius, line of sight from the eye, open sky / facing for the sky ships, inside
-// the base for the outages and the vents, at the signal desk when a signal is caught; the table is also in
+// the base for the outage; for sounds (the vents, the solar boom) the sound PLAYING within its own attenuation
+// and no full wall between; for signals the hero who caught THAT signal or hears it played at the desk; the table is also in
 // hero_chatter/VOTV_STORY_EVENTS.md with its guesses). Heroes who perceive it later in the window (up to 90 s after the
 // first) react then; nobody speaks twice. Nobody perceives it in its window: the reaction is NOT spent. The first
 // witness spends it for the save (story_once, key "ev_<row of the scene>").

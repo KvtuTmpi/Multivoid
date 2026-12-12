@@ -50,6 +50,15 @@ Clock::time_point g_nextPoll{};
 bool g_announced = false;
 uint64_t g_localCatches = 0;
 uint64_t g_attributedCatches = 0;
+// The host's last catch, for story_reactions (who got which signal): a sequence, the catcher, the name.
+uint64_t g_catchSeq = 0;
+int g_lastCatchSlot = -1;
+std::wstring g_lastCatchName;
+void NoteCatch(int slot, const std::wstring& name) {
+    ++g_catchSeq;
+    g_lastCatchSlot = slot;
+    g_lastCatchName = name;
+}
 
 // The catch detector's baseline: the full identity of the desk's signal data at the last poll
 // (the tuple and the name, the change-edge signature).
@@ -265,6 +274,7 @@ void RunDetectors(coop::net::Session* s, const CD::CoordSignal& sig, bool haveSi
                         g_catchAuthor = 0xFF;
                         p.kind = 2;
                         SendAs(s, p, /*author*/ 0);
+                        NoteCatch(-1, sig.objectName);
                         UE_LOGI("signal_catch: the host's verdict caught '%ls' for a client that left -- relayed "
                                 "unannounced", sig.objectName.c_str());
                     } else if (g_catchAuthor != 0xFF && IdentityEq(id, g_authorId)) {
@@ -274,6 +284,7 @@ void RunDetectors(coop::net::Session* s, const CD::CoordSignal& sig, bool haveSi
                         g_catchAuthor = 0xFF;
                         ++g_attributedCatches;
                         SendAs(s, p, author);
+                        NoteCatch(author, sig.objectName);
                         UE_LOGI("signal_catch: the host's verdict for slot %u caught '%ls' -- relayed as slot %u's",
                                 static_cast<unsigned>(author), sig.objectName.c_str(),
                                 static_cast<unsigned>(author));
@@ -282,6 +293,7 @@ void RunDetectors(coop::net::Session* s, const CD::CoordSignal& sig, bool haveSi
                     } else {
                         SendAs(s, p, /*author*/ 0);  // the host's own catch, to every client
                         ++g_localCatches;
+                        NoteCatch(coop::players::Registry::Get().LocalPeerId(), sig.objectName);
                         UE_LOGI("signal_catch: local catch detected ('%ls' at %.0f,%.0f,%.0f) -- relayed",
                                 sig.objectName.c_str(), sig.x, sig.y, sig.z);
                         // The catcher's own activity-feed line (the same line everyone sees, no "You");
@@ -394,6 +406,12 @@ void NoteIncomingSnapshot(std::vector<SR::SignalRow>& rows) {
 uint64_t LocalCatchesRelayed() { return g_localCatches; }
 
 uint64_t AttributedCatchesRelayed() { return g_attributedCatches; }
+
+uint64_t LastCatch(int& slot, std::wstring& objectName) {
+    slot = g_lastCatchSlot;
+    objectName = g_lastCatchName;
+    return g_catchSeq;
+}
 
 void AttributeCatch(float x, float y, float z, float frequency, uint8_t slot) {
     g_catchAuthor = slot;

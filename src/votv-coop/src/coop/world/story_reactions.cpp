@@ -29,8 +29,11 @@
 #include "ue_wrap/core/trace.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/desk/console_desk.h"
+#include "ue_wrap/desk/saved_signals.h"
+#include "ue_wrap/desk/space_renderer.h"
 #include "ue_wrap/devices/serverbox.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_component.h"
 #include "ue_wrap/facts/function_row.h"
 
 #include <algorithm>
@@ -76,7 +79,10 @@ constexpr float   kSkyTraceCm = 5000.f;         // nothing over the head this fa
 constexpr float   kRoofTraceCm = 1500.f;        // something over the head this near: a roof
 constexpr float   kFacingCos = 0.34f;           // facing "roughly toward": within ~70 degrees of the body's yaw
 constexpr float   kSeenNearCm = 300.f;          // a trace that stops this near the target still sees it (its feet)
-constexpr float   kDeskCm = 600.f;              // "at the signal computer"
+constexpr float   kHearDefaultCm = 1500.f;      // a sound whose attenuation does not read: heard within 15 m
+constexpr float   kThinWallCm = 60.f;           // one barrier this thin (a duct, a door) is no "full wall"
+constexpr float   kSoundNearCm = 300.f;         // an unowned playing sound this near an event actor is its sound
+constexpr int     kMaxAudioComps = 512;         // the audio components looked at per second
 constexpr const char kWirePrefix[] = "EV#";
 
 // ---- the scenes and the runEvent rows that start them ----
@@ -132,15 +138,25 @@ constexpr int kRowCount = static_cast<int>(sizeof(kRows) / sizeof(kRows[0]));
 //            it; kBaseOk: a hero inside the base counts too (the alarms).
 //   Outdoor  open sky over the hero (a sky-wide sight with no actor of its own).
 //   Indoor   inside the base (feet in a base box, a roof within 15 m) -- where the lights go out; with `cls`, also
-//            within `radiusCm` of that actor (the vent it crawls or bangs in).
+//            within `radiusCm` of that actor.
+//   Heard    (Kam 12-12: "hearing it when its a sound") a sound of the event's actor (`cls`) is PLAYING now -- an
+//            AudioComponent whose outer is that actor, or an unowned one within 3 m of it -- and the hero is within the
+//            sound's own attenuation radius (its AttenuationSettings, or its sound asset's: shape extent + falloff;
+//            15 m when that does not read) with no full wall between (a clear trace, or the two traces from either
+//            end stopping within 60 cm of each other: one thin barrier). kFallbackIndoor: if the actor has no audio
+//            component at all, the Indoor rule (inside the base, within `radiusCm` of it when `radiusCm` > 0).
 //   Break    inside the base (the alarm and the dead panel), or a server box broken since the fire within
 //            `radiusCm` and in sight.
-//   Signal   within 6 m of the signal desk (analogDScreenTest_C) when a signal is caught (signal_catch_sync's edge).
+//   Signal   (Kam 12-12: "need to have gotten the signal or hearing it") the event's own signal is the first sky row
+//            (space_renderer) that was not in the sky at the fire (runEvent puts its object in forceObjects, which
+//            the next spawn uses); a hero qualifies who CAUGHT that signal (signal_catch_sync::LastCatch, the catcher
+//            slot and the object name), or who HEARS it: the desk's signalSound playing while the deck's selected
+//            saved row is that object, the Heard distance and wall rule.
 //   Anywhere every live hero (a sound the whole valley hears).
 // `delayS`: the event is not perceivable before this long after the fire. `guess`: what is not proven (also listed
 // in hero_chatter/VOTV_STORY_EVENTS.md).
-enum class Kind : uint8_t { Seen, Outdoor, Indoor, Break, Signal, Anywhere };
-enum : uint8_t { kVisible = 1, kOutdoorF = 2, kFacing = 4, kSpawned = 8, kBaseOk = 16 };
+enum class Kind : uint8_t { Seen, Outdoor, Indoor, Break, Signal, Anywhere, Heard };
+enum : uint8_t { kVisible = 1, kOutdoorF = 2, kFacing = 4, kSpawned = 8, kBaseOk = 16, kFallbackIndoor = 32 };
 struct Rule {
     Kind kind;
     const wchar_t* cls[4];
@@ -152,14 +168,17 @@ struct Rule {
 };
 const Rule kRules[kSceneCount] = {
     /* starRain    */ {Kind::Outdoor, {}, 0, 0.f, 0, 150, nullptr},
-    /* solar       */ {Kind::Indoor, {}, 0, 0.f, 2, 120, "the outage's moment (2 s after the fire)"},
-    /* ventCrawler */ {Kind::Indoor, {L"ventCrawler_C"}, 0, 4000.f, 0, 300, "40 m of the crawler counts as hearing it"},
-    /* peace       */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "any signal caught in the window, not this one by name"},
+    /* solar       */ {Kind::Heard, {L"trigger_solarBoom_C"}, kFallbackIndoor, 0.f, 0, 120,
+                       "a boom played 2D leaves no component: then inside the base (the lights) counts"},
+    /* ventCrawler */ {Kind::Heard, {L"ventCrawler_C"}, kFallbackIndoor, 4000.f, 0, 300,
+                       "no audio component on the crawler: inside the base within 40 m of it"},
+    /* peace       */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "the first sky row after the fire is taken as the event's"},
     /* picnic      */ {Kind::Seen, {}, kSpawned, 10000.f, 0, 900, "no class known: the classes spawned at the fire"},
     /* break_RS    */ {Kind::Break, {}, 0, 3000.f, 0, 300, nullptr},
-    /* arirSignal  */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "any signal caught in the window"},
-    /* arirSpk     */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "any signal caught in the window"},
-    /* ventKnocker */ {Kind::Indoor, {L"kocker_C"}, 0, 4000.f, 0, 300, "40 m of the knocker counts as hearing it"},
+    /* arirSignal  */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "the first sky row after the fire is taken as the event's"},
+    /* arirSpk     */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "the first sky row after the fire is taken as the event's"},
+    /* ventKnocker */ {Kind::Heard, {L"kocker_C"}, kFallbackIndoor, 4000.f, 0, 300,
+                       "no audio component on the knocker: inside the base within 40 m of it"},
     /* arirShip    */ {Kind::Seen, {L"arirShipAppear_C", L"arirShip_C"}, kVisible | kOutdoorF | kFacing, 100000.f, 0, 1200,
                        nullptr},
     /* wisps       */ {Kind::Seen, {L"wisp_C", L"wisp_p_C", L"wisp_w_C", L"wisp_o_C"}, kSpawned, 8000.f, 0, 600,
@@ -174,7 +193,7 @@ const Rule kRules[kSceneCount] = {
     /* cookier     */ {Kind::Seen, {L"prop_cookiebox_C", L"prop_cookietray_C"}, kSpawned, 4000.f, 0, 900, nullptr},
     /* obelisk     */ {Kind::Seen, {L"obelisk_C"}, kBaseOk, 10000.f, 0, 600, nullptr},
     /* earthTp     */ {Kind::Outdoor, {}, 0, 0.f, 20, 86, nullptr},
-    /* looker      */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "a looker feed is taken as a caught signal"},
+    /* looker      */ {Kind::Signal, {}, 0, 0.f, 0, 1800, "the first sky row after the fire is taken as the feed's"},
     /* piramid     */ {Kind::Seen, {L"piramid2_C"}, kOutdoorF | kFacing, 300000.f, 0, 900, nullptr},
     /* tentacle    */ {Kind::Seen, {L"tentacleBallsFollower_C"}, 0, 6000.f, 0, 600, nullptr},
     /* soltoClean  */ {Kind::Seen, {L"soltomiaCleaning_C"}, kVisible, 3000.f, 0, 1800, nullptr},
@@ -425,13 +444,17 @@ struct Watch {
     std::unordered_set<void*> classesBefore;   // the class set before the fire
     std::vector<void*> spawnedClasses;         // actor classes first seen within kSpawnLookMs of it
     std::vector<int> spoke;                    // slots already queued for this event
-    uint64_t catches = 0;                      // Signal: the caught count at the fire
+    uint64_t catchSeq = 0;                     // Signal: signal_catch_sync's last catch seen
+    std::vector<ue_wrap::space_renderer::SignalRow> skyBefore;   // Signal: the sky at the fire
+    std::wstring sigName;                      // Signal: the event's own signal object; empty until known
     std::vector<void*> brokenBefore;           // Break: the boxes already down at the fire
 };
 std::vector<Watch> g_watches;
 
-uint64_t Catches() {
-    return coop::signal_catch_sync::LocalCatchesRelayed() + coop::signal_catch_sync::AttributedCatchesRelayed();
+uint64_t CatchSeq() {
+    int slot = -1;
+    std::wstring name;
+    return coop::signal_catch_sync::LastCatch(slot, name);
 }
 
 std::vector<void*> BrokenBoxes() {
@@ -467,7 +490,10 @@ void StartWatch(int scene, std::unordered_set<void*>&& classesBefore, int64_t no
     w.firedAt = now;
     w.endAt = now + static_cast<int64_t>(kRules[scene].delayS + kRules[scene].windowS) * 1000;
     w.classesBefore = std::move(classesBefore);
-    w.catches = Catches();
+    if (kRules[scene].kind == Kind::Signal) {
+        w.catchSeq = CatchSeq();
+        if (!ue_wrap::space_renderer::ReadSignals(w.skyBefore)) w.skyBefore.clear();
+    }
     if (kRules[scene].kind == Kind::Break) w.brokenBefore = BrokenBoxes();
     UE_LOGI("story_reactions: %s watched for %d s%s", id, kRules[scene].delayS + kRules[scene].windowS,
             kRules[scene].guess ? " (rule partly a guess)" : "");
@@ -593,17 +619,169 @@ std::vector<void*> TargetsOf(Watch& w, const Rule& r, int64_t now) {
     return std::move(t.actors);
 }
 
+// ---- heard it (Kam 12-12) ----
+// The sound's own audible radius: its AttenuationSettings (or its sound asset's), sphere extent + falloff distance,
+// read from the attenuation's FBaseAttenuationSettings members; kHearDefaultCm when that does not read.
+float FieldOffset(void* st, const wchar_t* prefix) {
+    for (void* s2 = st; s2; s2 = R::SuperStructOf(s2))
+        for (const R::StructFieldInfo& f : R::EnumerateStructFields(s2))
+            if (f.name.rfind(prefix, 0) == 0) return static_cast<float>(f.offset);
+    return -1.f;
+}
+void* ObjectAt(void* obj, const wchar_t* prop) {
+    if (!obj) return nullptr;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(obj), prop);
+    if (off < 0) return nullptr;
+    void* p = nullptr;
+    std::memcpy(&p, static_cast<const uint8_t*>(obj) + off, sizeof(p));
+    return p && R::IsLive(p) ? p : nullptr;
+}
+float AudibleRadius(void* comp) {
+    void* att = ObjectAt(comp, L"AttenuationSettings");
+    if (!att) att = ObjectAt(ObjectAt(comp, L"Sound"), L"AttenuationSettings");
+    if (!att) return kHearDefaultCm;
+    void* cls = R::ClassOf(att);
+    const int32_t base = R::FindPropertyOffset(cls, L"Attenuation");
+    void* st = R::PropertyInnerStruct(cls, L"Attenuation");
+    if (base < 0 || !st) return kHearDefaultCm;
+    const float offExt = FieldOffset(st, L"AttenuationShapeExtents");
+    const float offFall = FieldOffset(st, L"FalloffDistance");
+    if (offExt < 0 || offFall < 0) return kHearDefaultCm;
+    const uint8_t* a = static_cast<const uint8_t*>(att) + base;
+    float ext = 0, fall = 0;
+    std::memcpy(&ext, a + static_cast<int32_t>(offExt), sizeof(ext));
+    std::memcpy(&fall, a + static_cast<int32_t>(offFall), sizeof(fall));
+    const float r = ext + fall;
+    return std::isfinite(r) && r > 100.f ? std::min(r, 50000.f) : kHearDefaultCm;
+}
+
+// No full wall between the hero's eye and `src`: a clear line, or one thin barrier (the traces from either end stop
+// within kThinWallCm of each other).
+bool NoFullWall(const Hero& h, const FVector& src) {
+    ue_wrap::trace::Hit fwd, back;
+    if (!ue_wrap::trace::LineHitStatDyn(h.actor, h.eye, src, &fwd)) return false;
+    if (!fwd.blocked) return true;
+    if (!ue_wrap::trace::LineHitStatDyn(h.actor, src, h.eye, &back)) return false;
+    if (!back.blocked) return true;
+    return Dist(fwd.point, back.point) <= kThinWallCm;
+}
+
+// The hero hears a playing audio component.
+bool HearsComp(const Hero& h, void* comp) {
+    FVector at{};
+    if (!comp || !ue_wrap::engine::TryGetComponentLocation(comp, at)) return false;
+    return Dist(h.eye, at) <= AudibleRadius(comp) && NoFullWall(h, at);
+}
+
+void* AudioClass() {
+    static void* s = nullptr;
+    if (!s) s = OI::ClassByName(L"AudioComponent");
+    return s;
+}
+struct AudioScan { std::vector<void*> comps; };
+void CollectAudio(void* ctx, void* obj, int32_t) {
+    auto* a = static_cast<AudioScan*>(ctx);
+    if (a->comps.size() < static_cast<size_t>(kMaxAudioComps) && obj && R::IsLive(obj)) a->comps.push_back(obj);
+}
+// The event actors' sounds playing now (owned by one of `targets`, or unowned within kSoundNearCm of one); `anyOwned`:
+// some target owns an audio component at all (playing or not).
+std::vector<void*> PlayingSounds(const std::vector<void*>& targets, bool& anyOwned) {
+    anyOwned = false;
+    std::vector<void*> out;
+    if (targets.empty() || !AudioClass()) return out;
+    AudioScan scan;
+    OI::ForEachInstance(AudioClass(), &CollectAudio, &scan);
+    std::vector<FVector> at;
+    for (void* t : targets) {
+        FVector p{};
+        if (ue_wrap::engine::TryGetActorLocation(t, p)) at.push_back(p);
+    }
+    for (void* c : scan.comps) {
+        void* outer = R::OuterOf(c);
+        const bool owned = std::find(targets.begin(), targets.end(), outer) != targets.end();
+        if (owned) anyOwned = true;
+        if (!owned) {
+            void* const bases[] = {ActorClass()};
+            if (outer && ActorClass() && R::IsDescendantOfAny(R::ClassOf(outer), bases, 1)) continue;   // another actor's
+            FVector p{};
+            if (!ue_wrap::engine::TryGetComponentLocation(c, p)) continue;
+            bool near = false;
+            for (const FVector& q : at) near = near || Dist(p, q) <= kSoundNearCm;
+            if (!near) continue;
+        }
+        if (ue_wrap::engine::IsAudioComponentPlaying(c)) out.push_back(c);
+    }
+    return out;
+}
+
+// Signal: the desk's signalSound when it plays the event's signal (the deck's selected saved row is that object).
+void* DeskPlaying(const std::wstring& sigName) {
+    if (sigName.empty()) return nullptr;
+    void* desk = ue_wrap::console_desk::Instance();
+    void* snd = ObjectAt(desk, L"signalSound");
+    if (!snd || !ue_wrap::engine::IsAudioComponentPlaying(snd)) return nullptr;
+    ue_wrap::console_desk::Scalars sc{};
+    ue_wrap::signal_dynamic::Row row;
+    if (!ue_wrap::console_desk::ReadScalars(sc) || !ue_wrap::saved_signals::ReadRow(sc.playSelectIndex, row))
+        return nullptr;
+    return (row.object == sigName || row.signal == sigName) ? snd : nullptr;
+}
+
+// Signal: learn the event's signal (the first sky row not there at the fire) and who caught it. -2: no catch of it.
+int SignalCatcher(Watch& w) {
+    const char* id = kScenes[w.scene].id;
+    auto inBefore = [&](const std::wstring& name, float x, float y) {
+        for (const auto& b : w.skyBefore)
+            if (b.objectName == name && std::fabs(b.x - x) < 1.f && std::fabs(b.y - y) < 1.f) return true;
+        return false;
+    };
+    if (w.sigName.empty()) {
+        std::vector<ue_wrap::space_renderer::SignalRow> now;
+        if (ue_wrap::space_renderer::ReadSignals(now))
+            for (const auto& r : now)
+                if (!inBefore(r.objectName, r.x, r.y) && !r.objectName.empty() && r.objectName != L"None") {
+                    w.sigName = r.objectName;
+                    UE_LOGI("story_reactions: %s -- its signal is '%ls' (the first new sky row)", id, w.sigName.c_str());
+                    break;
+                }
+    }
+    int slot = -1;
+    std::wstring name;
+    const uint64_t seq = coop::signal_catch_sync::LastCatch(slot, name);
+    if (seq == w.catchSeq) return -2;
+    w.catchSeq = seq;
+    bool wasThere = false;
+    for (const auto& b : w.skyBefore) wasThere = wasThere || b.objectName == name;
+    if (w.sigName.empty() && !wasThere && !name.empty()) {
+        w.sigName = name;
+        UE_LOGI("story_reactions: %s -- its signal is '%ls' (caught before the sky read saw it)", id, name.c_str());
+    }
+    if (w.sigName.empty() || name != w.sigName) {
+        UE_LOGI("story_reactions: %s -- a catch of '%ls' is not its signal", id, name.c_str());
+        return -2;
+    }
+    UE_LOGI("story_reactions: %s -- slot %d got its signal '%ls'", id, slot, name.c_str());
+    return slot;
+}
+
 // Whether hero `h` perceives the watched event now.
-bool Witness(Watch& w, const Hero& h, const std::vector<void*>& targets, bool caught, const std::vector<void*>& newlyBroken) {
+bool Witness(Watch& w, const Hero& h, const std::vector<void*>& targets, int catcher, void* deskSound,
+             const std::vector<void*>& sounds, bool soundless, const std::vector<void*>& newlyBroken) {
     const Rule& r = kRules[w.scene];
     switch (r.kind) {
     case Kind::Anywhere: return true;
     case Kind::Outdoor: return OpenSky(h);
-    case Kind::Signal: {
-        if (!caught) return false;
-        void* desk = ue_wrap::console_desk::Instance();
-        FVector d{};
-        return desk && ue_wrap::engine::TryGetActorLocation(desk, d) && Dist(h.at, d) <= kDeskCm;
+    case Kind::Signal: return h.slot == catcher || (deskSound && HearsComp(h, deskSound));
+    case Kind::Heard: {
+        for (void* c : sounds)
+            if (HearsComp(h, c)) return true;
+        if (!soundless || !(r.flags & kFallbackIndoor) || !InBase(h)) return false;
+        if (r.radiusCm <= 0.f) return true;
+        for (void* a : targets) {
+            FVector p{};
+            if (ue_wrap::engine::TryGetActorLocation(a, p) && Dist(h.at, p) <= r.radiusCm) return true;
+        }
+        return false;
     }
     case Kind::Indoor: {
         if (!InBase(h)) return false;
@@ -640,7 +818,6 @@ bool Witness(Watch& w, const Hero& h, const std::vector<void*>& targets, bool ca
 void EvalWatches(int64_t now) {
     if (g_watches.empty()) return;
     const std::vector<Hero> heroes = LiveHeroes();
-    const uint64_t catchesNow = Catches();
     for (size_t wi = 0; wi < g_watches.size();) {
         Watch& w = g_watches[wi];
         const Rule& r = kRules[w.scene];
@@ -655,9 +832,14 @@ void EvalWatches(int64_t now) {
         ++wi;
         if (now - w.firedAt < static_cast<int64_t>(r.delayS) * 1000) continue;
         std::vector<void*> targets;
-        if (r.kind == Kind::Seen || (r.kind == Kind::Indoor && r.cls[0])) targets = TargetsOf(w, r, now);
-        const bool caught = r.kind == Kind::Signal && catchesNow > w.catches;
-        if (caught) w.catches = catchesNow;
+        if (r.kind == Kind::Seen || ((r.kind == Kind::Indoor || r.kind == Kind::Heard) && r.cls[0]))
+            targets = TargetsOf(w, r, now);
+        const int catcher = r.kind == Kind::Signal ? SignalCatcher(w) : -2;
+        void* deskSound = r.kind == Kind::Signal ? DeskPlaying(w.sigName) : nullptr;
+        bool anyOwned = false;
+        std::vector<void*> sounds;
+        if (r.kind == Kind::Heard) sounds = PlayingSounds(targets, anyOwned);
+        const bool soundless = r.kind == Kind::Heard && !targets.empty() && !anyOwned && sounds.empty();
         std::vector<void*> newlyBroken;
         if (r.kind == Kind::Break)
             for (void* b : BrokenBoxes())
@@ -668,7 +850,7 @@ void EvalWatches(int64_t now) {
             if (std::find(w.spoke.begin(), w.spoke.end(), h.slot) != w.spoke.end()) continue;
             int order = 0, durMs = 0;
             if (!LineFor(w.scene, h.role, order, durMs)) continue;
-            if (!Witness(w, h, targets, caught, newlyBroken)) continue;
+            if (!Witness(w, h, targets, catcher, deskSound, sounds, soundless, newlyBroken)) continue;
             seen.emplace_back(h.slot, h.role);
             w.spoke.push_back(h.slot);
         }
