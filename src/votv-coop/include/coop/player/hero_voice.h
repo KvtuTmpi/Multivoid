@@ -70,8 +70,10 @@ void StopIntro();
 // when it is not loaded; WorldClipCount: the loaded takes. Game thread.
 inline constexpr int kWorldChannels = 14;  // 0-3 perfect_cell/vegeta_drop, 4 majin_buu's steps, 5-6 his music, 7-13 Jack's shop (jack_echo_shop, moonshot, hyperion_bots)
 void WorldWarm(const char* name);
+// `line`: a speaker's spoken line (perfect_cell's Cell), played at the player's hero lines level; any other world
+// sound plays at the mod effects level (coop/voice/mod_volume).
 int  WorldPlay(int channel, const char* name, Event e, int pick, bool worldWide, float x, float y, float z, float gain,
-               uint32_t startMs);
+               uint32_t startMs, bool line = false);
 void WorldMove(int channel, float x, float y, float z);
 void WorldGain(int channel, float gain);
 void WorldRange(int channel, float rangeCm);   // a placed channel's silent distance (default 30 m)

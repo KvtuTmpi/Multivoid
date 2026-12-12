@@ -15,6 +15,7 @@
 #include "coop/player/skin_effects.h"
 #include "coop/player/skin_registry.h"
 #include "coop/session/player_handshake.h"
+#include "coop/voice/mod_volume.h"
 
 #include "ue_wrap/actors/vitals.h"
 #include "ue_wrap/core/hot_path_guard.h"
@@ -170,6 +171,16 @@ void OnVolumeRow() {
 void OnDeviceRow() { g_reopen.store(true); }
 
 // ---- the mixer (the callback thread reads; the game thread starts voices) ----
+// Each voice plays at its mod_volume group's level (Kam 12-12: the mod's sounds follow the game's master and effects
+// sliders, and each player's own "Hero lines" / "Mod effects" sliders): spoken lines, or everything else.
+constexpr uint8_t kGroupLines = 0, kGroupEffects = 1;
+constexpr int kMixGroups = 2;
+// The kinds a hero says: shouts, yells, grunts, the wake line, the intro and the hum. Everything else a skin plays (an
+// aura, a burst, a rumble, the music box and song, the ocarina, the sword's swings and hits) is an effect.
+bool LineKind(int kind) {
+    return kind == kHurt || kind == kDeath || kind == kJump || kind == kRagdoll || kind == kRareHurt ||
+           kind == kRage || kind == kPunch || kind == kWake || kind == kIntro || kind == kHum || kind == kSwGrunt;
+}
 struct Voice {
     std::atomic<bool> active{false};
     std::atomic<bool> stop{false};  // the game thread asks; the callback fades the clip out and frees the voice
@@ -187,6 +198,7 @@ struct Voice {
     uint32_t fadeOut = 0;  // a one-shot's last this many frames fade to silence (the capped hum fallback); 0 none
     int   owner = -1;  // the body it speaks for; game thread only
     bool  story = false;  // a story event's line on a body (ChatPlay's `story`): StopNonStory / ChatStop leave it
+    uint8_t group = 0;    // its mod_volume group: kGroupLines or kGroupEffects (the player's own level for each)
 };
 Voice g_voices[kMaxVoices];
 
@@ -209,17 +221,23 @@ inline float SoftLimit(float s) {
     return s < 0.0f ? -a : a;
 }
 std::atomic<float> g_lx{0}, g_ly{0}, g_lz{0}, g_lyaw{0};
-float g_prevMaster = 0.0f;  // callback thread only
+float g_prevMaster[kMixGroups] = {0.0f, 0.0f};  // callback thread only
 
 void Mix(float* out, uint32_t frameCount) {
     std::memset(out, 0, sizeof(float) * 2 * frameCount);
     if (frameCount == 0) return;
     const float master = g_enabled.load(std::memory_order_relaxed)
                              ? g_volume.load(std::memory_order_relaxed) : 0.0f;
-    // The master moves across the block, so the off switch and the slider never click.
-    const float m0 = g_prevMaster;
-    const float mStep = (master - m0) / static_cast<float>(frameCount);
-    g_prevMaster = master;
+    // Each group's level: the hero voices' own row, times the game's master and effects sliders and the player's
+    // slider for the group (mod_volume). It moves across the block, so the off switch and the sliders never click.
+    float groupM0[kMixGroups], groupStep[kMixGroups];
+    for (int g = 0; g < kMixGroups; ++g) {
+        const float level = master * coop::mod_volume::Gain(g == kGroupLines ? coop::mod_volume::Group::HeroLines
+                                                                             : coop::mod_volume::Group::Effects);
+        groupM0[g] = g_prevMaster[g];
+        groupStep[g] = (level - groupM0[g]) / static_cast<float>(frameCount);
+        g_prevMaster[g] = level;
+    }
     const float lx = g_lx.load(std::memory_order_relaxed);
     const float ly = g_ly.load(std::memory_order_relaxed);
     const float lz = g_lz.load(std::memory_order_relaxed);
@@ -252,6 +270,9 @@ void Mix(float* out, uint32_t frameCount) {
         }
         gainL *= v.gain;
         gainR *= v.gain;
+        const int grp = v.group < kMixGroups ? v.group : kGroupEffects;
+        const float m0 = groupM0[grp];
+        const float mStep = groupStep[grp];
         const bool stopping = v.stop.load(std::memory_order_relaxed);
         if (v.frames == 0) { v.active.store(false, std::memory_order_release); continue; }
         // A hum fills the whole block, going on from frame 0 where it wraps, so the seam has no silent gap.
@@ -841,6 +862,7 @@ int Play(int idx, Kind kind, int forced = -1, Kind* playedOut = nullptr, uint32_
         v.stop.store(false, std::memory_order_relaxed);
         v.loop = loop;
         v.owner = owner;
+        v.group = LineKind(kind) ? kGroupLines : kGroupEffects;
         v.pcm = clip.data();
         v.frames = static_cast<uint32_t>(clip.size());
         v.fadeOut = 0;
@@ -984,6 +1006,7 @@ void PlayTeleport(int idx, int64_t now) {
         if (v.active.load(std::memory_order_acquire)) continue;
         v.stop.store(false, std::memory_order_relaxed);
         v.owner = kTeleportOwner + idx;
+        v.group = kGroupEffects;
         v.pcm = g_teleportClip->data();
         v.frames = static_cast<uint32_t>(g_teleportClip->size());
         v.fadeOut = 0;
@@ -1579,6 +1602,7 @@ bool ChatPlay(const std::string& name, int slot, bool local, bool story) {
         v.stop.store(false, std::memory_order_relaxed);
         v.loop = false;
         v.owner = kChatOwner | idx;
+        v.group = kGroupLines;
         v.story = story;
         v.pcm = it->second->data();
         v.frames = static_cast<uint32_t>(it->second->size());
@@ -1627,6 +1651,7 @@ bool ChatPlayAside(const std::string& name, int slot, bool local, float gain) {
         v.stop.store(false, std::memory_order_relaxed);
         v.loop = false;
         v.owner = kChatAsideOwner | idx;
+        v.group = kGroupLines;
         v.story = true;
         v.pcm = it->second->data();
         v.frames = static_cast<uint32_t>(it->second->size());
@@ -1659,6 +1684,7 @@ bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain, 
         v.stop.store(false, std::memory_order_relaxed);
         v.loop = false;
         v.owner = kChatPlaceOwner;
+        v.group = kGroupLines;
         v.pcm = it->second->data();
         v.frames = static_cast<uint32_t>(it->second->size());
         v.fadeOut = 0;
@@ -1703,6 +1729,7 @@ bool ChatPlaySelf(const std::string& name, float gain) {
         v.stop.store(false, std::memory_order_relaxed);
         v.loop = false;
         v.owner = kChatPlaceOwner;
+        v.group = kGroupLines;
         v.story = false;
         v.pcm = it->second->data();
         v.frames = static_cast<uint32_t>(it->second->size());
@@ -1776,7 +1803,7 @@ void WorldWarm(const char* name) {
 }
 
 int WorldPlay(int channel, const char* name, Event e, int pick, bool worldWide, float x, float y, float z, float gain,
-              uint32_t startMs) {
+              uint32_t startMs, bool line) {
     UE_ASSERT_GAME_THREAD("hero_voice::WorldPlay");
     EnsureLoaded();
     if (channel < 0 || channel >= kWorldChannels || !g_enabled.load(std::memory_order_relaxed)) return -1;
@@ -1807,6 +1834,7 @@ int WorldPlay(int channel, const char* name, Event e, int pick, bool worldWide, 
         v.stop.store(false, std::memory_order_relaxed);
         v.loop = loop;
         v.owner = owner;
+        v.group = line ? kGroupLines : kGroupEffects;
         v.pcm = clip.data();
         v.frames = static_cast<uint32_t>(clip.size());
         v.fadeOut = 0;

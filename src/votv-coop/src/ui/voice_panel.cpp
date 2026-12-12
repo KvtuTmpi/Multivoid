@@ -3,6 +3,7 @@
 #include "ui/voice_panel.h"
 
 #include "coop/voice/voice_capture.h"
+#include "coop/voice/mod_volume.h"
 #include "coop/voice/voice_chat.h"
 #include "coop/voice/voice_playback.h"
 #include "coop/config/config.h"
@@ -52,6 +53,17 @@ std::atomic<float> g_pendingVolume{0.0f};
 std::atomic<bool>  g_draggingThreshold{false};
 std::atomic<bool>  g_draggingGain{false};
 std::atomic<bool>  g_draggingVolume{false};
+// The mod's own sounds' three sliders (mod_volume's groups, in its order): the same pending/dragging pair each.
+std::atomic<float> g_pendingMod[coop::mod_volume::kGroups] = {0.0f, 0.0f, 0.0f};
+std::atomic<bool>  g_draggingMod[coop::mod_volume::kGroups] = {false, false, false};
+
+const coop::config_registry::FloatRow& ModRow(int g) {
+    switch (g) {
+        case 0: return ::coop::config_registry::rows::voice_hero_lines_volume;
+        case 1: return ::coop::config_registry::rows::voice_radio_volume;
+        default: return ::coop::config_registry::rows::voice_mod_effects_volume;
+    }
+}
 
 // The one path from a slider to its row: the release branch and CommitAbandonedDrag. fmt is the
 // slider's own format, so the row holds what the handle showed.
@@ -94,6 +106,50 @@ void DeviceCombo(const char* text, const char* id, const coop::config_registry::
     }
 }
 
+// The mod's own sounds (Kam 12-12: the walkie and the mod's sounds too loud): one slider per mod_volume group, 0-100%,
+// each on top of the game's own master and effects sliders. The drag previews through mod_volume::Preview and the
+// release commits the row, as the voice sliders above do. Local: the rows are this player's, never sent.
+void ModSoundSliders() {
+    ImGui::Spacing();
+    ImGui::SeparatorText(l10n::Label(l10n::T("Mod sounds"), "mod_sounds"));
+    static const char* const kIds[coop::mod_volume::kGroups] = {"hero_lines_volume", "radio_volume",
+                                                               "mod_effects_volume"};
+    const char* const texts[coop::mod_volume::kGroups] = {l10n::T("Hero lines volume"),
+                                                          l10n::T("Walkie / radio volume"),
+                                                          l10n::T("Mod effects volume")};
+    for (int g = 0; g < coop::mod_volume::kGroups; ++g) {
+        const auto grp = static_cast<coop::mod_volume::Group>(g);
+        float pct = coop::mod_volume::RowValue(grp) * 100.0f;
+        if (ImGui::SliderFloat(l10n::Label(texts[g], kIds[g]), &pct, 0.0f, 100.0f, "%.0f%%",
+                               ImGuiSliderFlags_AlwaysClamp)) {
+            coop::mod_volume::Preview(grp, pct / 100.0f);
+            g_pendingMod[g].store(pct / 100.0f);
+        }
+        if (ImGui::IsItemActive()) {
+            g_pendingMod[g].store(pct / 100.0f);
+            g_draggingMod[g].store(true);
+        }
+        if (ImGui::IsItemDeactivatedAfterEdit()) {
+            g_draggingMod[g].exchange(false);
+            CommitSlider(ModRow(g), g_pendingMod[g].load(), "%.2f");
+        } else if (ImGui::IsItemDeactivated()) {
+            g_draggingMod[g].exchange(false);
+        }
+    }
+    char pctText[16];
+    std::snprintf(pctText, sizeof(pctText), "%.0f%%", coop::mod_volume::GameLevel() * 100.0f);
+    char line[256];
+    l10n::Fmt(line, sizeof(line), l10n::T("The game's master and effects volume set these to %s first."), pctText);
+    ImGui::TextDisabled("%s", line);
+    ImGui::SameLine();
+    ImGui::TextDisabled("(?)");
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("%s", l10n::T("Hero lines: the heroes' shouts, chatter and the story speeches.\n"
+                                        "Walkie / radio: voices over the walkie and its beeps and static.\n"
+                                        "Mod effects: the ocarina, the sword, the bots' beeps and the events' sounds.\n"
+                                        "Only on your machine."));
+}
+
 }  // namespace
 
 void Toggle() {
@@ -114,6 +170,8 @@ void CommitAbandonedDrag() {
         CommitSlider(::coop::config_registry::rows::voice_mic_gain_db, g_pendingGain.load(), "%.0f");
     if (g_draggingVolume.exchange(false))
         CommitSlider(::coop::config_registry::rows::voice_volume, g_pendingVolume.load(), "%.2f");
+    for (int g = 0; g < coop::mod_volume::kGroups; ++g)
+        if (g_draggingMod[g].exchange(false)) CommitSlider(ModRow(g), g_pendingMod[g].load(), "%.2f");
 }
 
 void Render() {
@@ -152,6 +210,7 @@ void Render() {
                               "Set it to 1 and restart the game to use voice."),
                       "voice.enabled");
             ImGui::TextWrapped("%s", off);
+            ModSoundSliders();   // the mod's own sounds play with voice chat off too
             ImGui::End();
             return;  // closeOnX writes the X back on the way out
         }
@@ -312,6 +371,8 @@ void Render() {
                 l10n::Fmt(line, sizeof(line), l10n::T("Voice range: %s (set by the host)"), range);
             ImGui::TextDisabled("%s", line);
         }
+
+        ModSoundSliders();
 
         ImGui::Spacing();
         ImGui::SeparatorText(l10n::Label(l10n::T("Devices"), "devices"));

@@ -48,4 +48,9 @@ std::wstring SoundName(void* sound);
 // the object array, and remembers each answer while it lives. Game thread.
 void* FindSound(const std::wstring& name);
 
+// The volume the loaded USoundClass asset `name` ("SoundClass /Game/audio/classes/cl_effects.cl_effects") carries
+// now: its Properties.Volume, the field the game's own settings write (VotV's setSettings calls LowEntry's
+// SoundClass_SetVolume on its classes). -1 when the class is not loaded or the field is not found. Game thread.
+float SoundClassVolume(const std::wstring& name);
+
 }  // namespace ue_wrap::engine

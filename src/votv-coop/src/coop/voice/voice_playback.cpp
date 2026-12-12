@@ -2,6 +2,8 @@
 
 #include "coop/voice/voice_playback.h"
 
+#include "coop/voice/mod_volume.h"
+
 #include "ue_wrap/core/log.h"
 
 #include <filesystem>
@@ -407,6 +409,9 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
     const float lz = listenerZ_.load(std::memory_order_relaxed);
     const float yawRad = listenerYaw_.load(std::memory_order_relaxed) * kPi / 180.0f;
     const float master = masterVolume_.load(std::memory_order_relaxed);
+    // The walkie's level on this machine (Kam 12-12 "too loud"): the game's master and effects sliders times the
+    // player's own "Walkie / radio" slider (mod_volume), on the voices heard over it and on its own clips.
+    const float radioLevel = coop::mod_volume::Gain(coop::mod_volume::Group::Radio);
     // The session's range (0 = unlimited), read once per block; never resolved here.
     const float range = distanceCm_.load(std::memory_order_relaxed);
     bool lostComms = false;
@@ -482,7 +487,7 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
                     const float rg = radioGain_.load(std::memory_order_relaxed);
                     if (rg > (gainL > gainR ? gainL : gainR)) {
                         viaRadio = true;
-                        gainL = gainR = rg;
+                        gainL = gainR = rg * radioLevel;
                         const uint8_t mine = radioStatic_.load(std::memory_order_relaxed);
                         const uint8_t st = coop::net::RadioStaticOf(rb) > mine ? coop::net::RadioStaticOf(rb) : mine;
                         static const float kNoise[4] = {0.035f, 0.08f, 0.16f, 0.30f};
@@ -538,7 +543,7 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
         if (clip.empty()) continue;
         int64_t pos = radioClipPos_[c].load(std::memory_order_acquire);
         const int64_t loaded = pos;
-        float g = master;
+        float g = master * radioLevel;
         if (c == kRadioLost) {
             if (!lostComms) { radioClipPos_[c].store(-1, std::memory_order_relaxed); continue; }
             if (pos < 0) pos = 0;

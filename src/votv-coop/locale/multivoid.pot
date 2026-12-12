@@ -848,6 +848,18 @@ msgstr ""
 msgid "HOST"
 msgstr ""
 
+#: src/ui/voice_panel.cpp
+msgid "Hero lines volume"
+msgstr ""
+
+#: src/ui/voice_panel.cpp
+msgid ""
+"Hero lines: the heroes' shouts, chatter and the story speeches.\n"
+"Walkie / radio: voices over the walkie and its beeps and static.\n"
+"Mod effects: the ocarina, the sword, the bots' beeps and the events' sounds.\n"
+"Only on your machine."
+msgstr ""
+
 #: include/coop/config/config_registry_rows.inc
 msgid "Hero passives and debuffs"
 msgstr ""
@@ -1019,6 +1031,14 @@ msgstr ""
 
 #: src/ui/voice_panel.cpp
 msgid "Microphone"
+msgstr ""
+
+#: src/ui/voice_panel.cpp
+msgid "Mod effects volume"
+msgstr ""
+
+#: src/ui/voice_panel.cpp
+msgid "Mod sounds"
 msgstr ""
 
 #: src/ui/player_tools_pane.cpp
@@ -1880,6 +1900,11 @@ msgstr ""
 msgid "The game's item list is still loading -- it fills a little after the world is up."
 msgstr ""
 
+#: src/ui/voice_panel.cpp
+#, c-format
+msgid "The game's master and effects volume set these to %s first."
+msgstr ""
+
 #: src/ui/cheat_items_pane.cpp
 msgid "The game's spawn menu (Q) in story mode"
 msgstr ""
@@ -2380,6 +2405,10 @@ msgstr ""
 
 #: src/ui/loading_screen.cpp
 msgid "Waiting for the host's world"
+msgstr ""
+
+#: src/ui/voice_panel.cpp
+msgid "Walkie / radio volume"
 msgstr ""
 
 #: src/coop/dev/event_trigger.cpp src/ui/cheat_world_pane.cpp

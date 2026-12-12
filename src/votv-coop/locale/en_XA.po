@@ -674,6 +674,20 @@ msgstr "[[HOME also toggles it. WASD move, Space and Ctrl up and down, Shift fas
 msgid "HOST"
 msgstr "[[HOST]]"
 
+msgid "Hero lines volume"
+msgstr "[[Hero lines volume]]"
+
+msgid ""
+"Hero lines: the heroes' shouts, chatter and the story speeches.\n"
+"Walkie / radio: voices over the walkie and its beeps and static.\n"
+"Mod effects: the ocarina, the sword, the bots' beeps and the events' sounds.\n"
+"Only on your machine."
+msgstr ""
+"[[Hero lines: the heroes' shouts, chatter and the story speeches.\n"
+"Walkie / radio: voices over the walkie and its beeps and static.\n"
+"Mod effects: the ocarina, the sword, the bots' beeps and the events' sounds.\n"
+"Only on your machine.]]"
+
 msgid "Hero passives and debuffs"
 msgstr "[[Hero passives and debuffs]]"
 
@@ -812,6 +826,12 @@ msgstr "[[Mic muted]]"
 
 msgid "Microphone"
 msgstr "[[Microphone]]"
+
+msgid "Mod effects volume"
+msgstr "[[Mod effects volume]]"
+
+msgid "Mod sounds"
+msgstr "[[Mod sounds]]"
 
 msgid "Move"
 msgstr "[[Move]]"
@@ -1494,6 +1514,10 @@ msgstr "[[The game refused it.]]"
 msgid "The game's item list is still loading -- it fills a little after the world is up."
 msgstr "[[The game's item list is still loading -- it fills a little after the world is up.]]"
 
+#, c-format
+msgid "The game's master and effects volume set these to %s first."
+msgstr "[[The game's master and effects volume set these to %s first.]]"
+
 msgid "The game's spawn menu (Q) in story mode"
 msgstr "[[The game's spawn menu (Q) in story mode]]"
 
@@ -1880,6 +1904,9 @@ msgstr "[[Waiting for the host to capture its world]]"
 
 msgid "Waiting for the host's world"
 msgstr "[[Waiting for the host's world]]"
+
+msgid "Walkie / radio volume"
+msgstr "[[Walkie / radio volume]]"
 
 msgid "Weather"
 msgstr "[[Weather]]"

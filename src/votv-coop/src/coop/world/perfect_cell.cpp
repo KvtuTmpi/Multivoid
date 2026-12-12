@@ -658,7 +658,8 @@ void TickMusic(int64_t now) {
 }
 
 void PlayLine(Ev kind, int pick) {
-    HV::WorldPlay(1, kVoiceName, kind, pick, false, g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet, kLineGain, 0);
+    HV::WorldPlay(1, kVoiceName, kind, pick, false, g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet, kLineGain, 0,
+                  /*line*/ true);
 }
 
 // The copy follows its pose (a client eases toward the host's), and plays the clip the pose names.

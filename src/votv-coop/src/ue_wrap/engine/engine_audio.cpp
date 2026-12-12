@@ -16,6 +16,7 @@
 
 #include <unordered_map>
 #include <vector>
+#include <cmath>
 #include <cstdint>
 
 namespace ue_wrap::engine {
@@ -183,6 +184,20 @@ void* FindSound(const std::wstring& name) {
     object_index::ForEachInstance(cls, &MatchSound, &q);
     if (q.found) sKnown[name].Set(q.found);
     return q.found;
+}
+
+float SoundClassVolume(const std::wstring& name) {
+    void* sc = FindSound(name);
+    if (!sc) return -1.f;
+    // FSoundClassProperties opens with its float Volume (UE 4.27 SoundClass.h), so the struct's offset is the field's.
+    static int32_t sPropsOff = -2;
+    if (sPropsOff == -2) {
+        void* cls = R::ClassOf(sc);
+        sPropsOff = cls ? R::FindPropertyOffset(cls, L"Properties") : -1;
+    }
+    if (sPropsOff < 0) return -1.f;
+    const float v = *reinterpret_cast<const float*>(static_cast<const uint8_t*>(sc) + sPropsOff);
+    return std::isfinite(v) && v >= 0.f ? v : -1.f;
 }
 
 }  // namespace ue_wrap::engine

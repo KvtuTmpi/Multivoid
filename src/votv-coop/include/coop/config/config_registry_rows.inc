@@ -289,6 +289,17 @@ CFG_FLAG(voice_hero_enabled, "voice.hero_enabled", "voice", true, nullptr,
     "Play a hero skin's own voice clip when its wearer is hurt, dies or jumps.")
 CFG_FLOAT(voice_hero_volume, "voice.hero_volume", "voice", 1.0f, 0, 2, nullptr,
     "Volume multiplier for hero skin voice clips.")
+// The mod's own sounds on this machine, each group on top of the game's master and effects sliders (coop/voice/
+// mod_volume): a local preference, never sent.
+CFG_FLOAT(voice_hero_lines_volume, "voice.hero_lines_volume", "voice", 1.0f, 0, 1, nullptr,
+    "Volume of the heroes' spoken lines (hurt and jump shouts, chatter, the story events' speeches), 0..1, on top "
+    "of the game's master and effects volume.")
+CFG_FLOAT(voice_radio_volume, "voice.radio_volume", "voice", 1.0f, 0, 1, nullptr,
+    "Volume of the walkie-talkie (voices heard over it and its beeps and static), 0..1, on top of the game's "
+    "master and effects volume.")
+CFG_FLOAT(voice_mod_effects_volume, "voice.mod_effects_volume", "voice", 1.0f, 0, 1, nullptr,
+    "Volume of the mod's other sounds (Link's ocarina and sword, the bots' beeps, the events' footsteps and "
+    "music), 0..1, on top of the game's master and effects volume.")
 CFG_FLOAT(voice_distance_cm, "voice.distance_cm", "voice", 4800.0f, 0, 1000000, nullptr,
     L10N_MARK("Maximum voice audibility distance in centimeters (4800 = 48 m); 0 = unlimited (a whisper "
     "stays local); the host's setting in a session. A value of 1..99 is a near-mute range, the "
