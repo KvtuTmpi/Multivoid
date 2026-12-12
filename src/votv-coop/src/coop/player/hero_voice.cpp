@@ -1690,6 +1690,36 @@ void ChatStopAt() {
             v.stop.store(true, std::memory_order_relaxed);
 }
 
+bool ChatPlaySelf(const std::string& name, float gain) {
+    UE_ASSERT_GAME_THREAD("hero_voice::ChatPlaySelf");
+    EnsureLoaded();
+    if (!g_enabled.load(std::memory_order_relaxed)) return false;
+    const auto it = g_chatClips.find(name);
+    if (it == g_chatClips.end() || it->second->empty() || !g_dev) return false;
+    for (Voice& v : g_voices)   // the placed line's one voice: the running one fades out
+        if (v.owner == kChatPlaceOwner && v.active.load(std::memory_order_acquire)) v.stop.store(true, std::memory_order_relaxed);
+    for (Voice& v : g_voices) {
+        if (v.active.load(std::memory_order_acquire)) continue;
+        v.stop.store(false, std::memory_order_relaxed);
+        v.loop = false;
+        v.owner = kChatPlaceOwner;
+        v.story = false;
+        v.pcm = it->second->data();
+        v.frames = static_cast<uint32_t>(it->second->size());
+        v.fadeOut = 0;
+        v.cursor = 0;
+        v.spatial = false;
+        v.minAtt = 0.0f;
+        v.range = kRangeCm;
+        v.x = v.y = v.z = 0.0f;
+        v.gain = std::isfinite(gain) && gain > 0.0f ? std::min(gain, 1.0f) : 0.8f;
+        v.limit = false;
+        v.active.store(true, std::memory_order_release);
+        return true;
+    }
+    return false;
+}
+
 // ---- a world event's own sounds (perfect_cell) ----
 namespace {
 constexpr int kWorldOwner = 0x100000;   // | channel: past every body owner (kind << 12 | idx stays under 0x1C000)

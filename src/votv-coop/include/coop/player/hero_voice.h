@@ -113,6 +113,9 @@ bool ChatPlayAt(const std::string& name, float x, float y, float z, float gain =
 void ChatMoveAt(float x, float y, float z);
 // Stops only the placed line (ChatPlayAt's), never a body's chatter line: his visit ended under it.
 void ChatStopAt();
+// The placed line as the speaker's own, on his own machine: the clip in both ears at `gain` (capped at 1), no fall-off
+// (hyperion_bots: Jack's own rows). It shares ChatPlayAt's one voice, so ChatStopAt stops it. Game thread.
+bool ChatPlaySelf(const std::string& name, float gain = 0.8f);
 // A story aside on a body (majin_buu's BUU_REACT, Kam 12-11: each present hero mutters one line, quieter, over Buu's
 // arrival): a ChatLoad'ed clip at peer slot `slot`'s body (`local`: this player's own) at `gain` (capped at 1), played
 // while a story runs and alongside the other bodies' lines and the placed line -- one aside per body, and that body's

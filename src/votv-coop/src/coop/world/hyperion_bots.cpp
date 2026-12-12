@@ -29,6 +29,7 @@
 #include "ue_wrap/devices/generator.h"
 #include "ue_wrap/devices/lightswitch.h"
 #include "ue_wrap/devices/power_control.h"
+#include "ue_wrap/devices/serverbox.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_component.h"
 #include "ue_wrap/engine/engine_mainplayer.h"
@@ -125,16 +126,21 @@ const char* const kScenes[] = {"HJ_LOADER_FIRST",   "HJ_LOADER_CALL",       "HJ_
                                "HJ_LOADER_CMD_PATROL", "HJ_LOADER_CMD_FOLLOW", "HJ_LOADER_CMD_STAY", "HJ_CLAP_FIRST",
                                "HJ_CLAP_CALL",      "HJ_CLAP_LAND",         "HJ_CLAP_IDLE",       "HJ_CLAP_CMD_FOLLOW",
                                "HJ_CLAP_CMD_STAY",  "HJ_CLAP_DOOR",         "HJ_CLAP_BYE",        "HJ_CLAP_REPAIR_START",
-                               "HJ_CLAP_REPAIR_DONE", "HJ_CLAP_ORDER_GOOD",   "HJ_CLAP_ORDER_BAD",  "HJ_CLAP_WANDER_BACK"};
+                               "HJ_CLAP_REPAIR_DONE", "HJ_CLAP_ORDER_GOOD",   "HJ_CLAP_ORDER_BAD",  "HJ_CLAP_WANDER_BACK",
+                               // the Omega's actions (Kam 12-12, Fish project "Hero: Jack 2")
+                               "HJ_CLAP_CMD_PATROL", "HJ_CLAP_SERVERS_START", "HJ_CLAP_SERVERS_DONE", "HJ_CLAP_TRANSF_START",
+                               "HJ_CLAP_TRANSF_DONE", "HJ_CLAP_OFF",          "HJ_CLAP_ON",         "HJ_CLAP_WANDER_OFF"};
 enum : uint8_t {
     kSLFirst = 0, kSLCall, kSLLand, kSLGone, kSLPatrol, kSLFollow, kSLStay,
     kSCFirst, kSCCall, kSCLand, kSCIdle, kSCFollow, kSCStay, kSCDoor, kSCBye, kSCRepairStart, kSCRepairDone,
-    kSCOrderGood, kSCOrderBad, kSCWanderBack, kSceneCount
+    kSCOrderGood, kSCOrderBad, kSCWanderBack,
+    kSCPatrol, kSCServersStart, kSCServersDone, kSCTransfStart, kSCTransfDone, kSCOff, kSCOn, kSCWanderOff, kSceneCount
 };
 constexpr float kHearCm = 3000.f;           // hero_chatter's: a subtitle within 30 m of the speaker
 constexpr int64_t kLineGapMinMs = 600, kLineGapMaxMs = 1000;   // story_reactions' gap after a line
 constexpr int64_t kLineMaxWaitMs = 30000;   // a line that must play (Kam 12-12: "need to que"): held up to this, then dropped
 constexpr int64_t kChatWaitMs = 8000;       // a casual line (a door, an idle exchange): dropped sooner
+constexpr float   kSelfLineGain    = 0.8f;      // the speaker's own line on his machine: hero chatter's own level
 constexpr int64_t kCmdWaitMs = 4000;        // a Follow / Stay / Patrol line
 constexpr int kCmdLinePct = 40;             // Kam 12-12: "its okay if Follow and Stay are like 40% chance to make a sound"
 constexpr int64_t kRantLeadMs = 500;        // BAD: it drives off this long after its rant begins
@@ -164,7 +170,11 @@ constexpr int64_t kPressMs = 1600;           // the Loader's signal while it pre
 constexpr int64_t kRepairWorkMs = 4500;      // the CL4P unit's work at a generator
 constexpr int64_t kRepairClankMs = 700;
 constexpr float kBaseSlackCm = 300.f;        // a switch inside the base's boxes, with this slack
-enum : uint8_t { kTaskNone = 0, kTaskSwitch, kTaskBreaker, kTaskGen };
+enum : uint8_t { kTaskNone = 0, kTaskSwitch, kTaskBreaker, kTaskGen, kTaskServer };
+bool ClapWork(uint8_t task) { return task == kTaskGen || task == kTaskServer; }   // the CL4P unit's fiddle and clanks
+constexpr int kMaxOpts = 10;                 // the radial's slices at most (MenuHud's)
+constexpr float kClapRingCm = 700.f;         // the CL4P unit's patrol: a ring round the player who asked (the Omega's)
+constexpr int64_t kPatMs = 2200;             // its pat: a happy wiggle this long
 
 // ---- the CL4P unit's confusion (Kam 12-11: "50% chance to get confused ... drives off for 3 mins to lolly gag") ----
 constexpr int kConfusePct = 50;
@@ -291,6 +301,7 @@ struct Bot {
     int64_t warnUntil = 0;     // HOST: other cues held off it
     std::vector<FVector> ring;
     size_t wp = 0;
+    int ringLeft = 0;                // the CL4P unit's patrol: waypoints left in this lap
     bool turning = false;
     // every peer: the steps
     float lastPhase = 0.f;
@@ -481,6 +492,14 @@ const char* SpeakerName(const std::string& role, uint8_t scene) {
 
 // Every peer: row `order` of `scene`, a JACK row from buyer `owner`'s body, any other at `at` (the bot). Returns the
 // row's length in ms (0: no row).
+// Jack's own row. Other peers hear it from his body (hero_voice's chatter line, 3D). On the speaker's own machine it
+// plays in both ears on the placed line's voice, the one the bots' own lines take (Kam 12-12: the host heard none of his
+// own FIRST rows through his body's line, and every CL4P row).
+bool PlayJack(const std::string& file, uint8_t owner, bool local) {
+    if (!local) return HV::ChatPlay(file, owner, false);
+    return HV::ChatPlaySelf(file, kSelfLineGain) || HV::ChatPlay(file, owner, true);
+}
+
 int PlayLine(uint8_t scene, int order, uint8_t owner, const FVector& at, bool* jackOut = nullptr, FVector* fromOut = nullptr) {
     if (scene >= kSceneCount) return 0;
     coop::hero_chatter::EventLine row;
@@ -503,7 +522,7 @@ int PlayLine(uint8_t scene, int order, uint8_t owner, const FVector& at, bool* j
     if (fromOut) *fromOut = from;
     bool voiced = false;
     if (row.hasClip && HV::ChatLoad(row.file, row.path) > 0)
-        voiced = jack ? HV::ChatPlay(row.file, owner, local) : HV::ChatPlayAt(row.file, from.X, from.Y, from.Z);
+        voiced = jack ? PlayJack(row.file, owner, local) : HV::ChatPlayAt(row.file, from.X, from.Y, from.Z);
     void* me = JA::WorldCtx();
     FVector mine{};
     const bool near = (jack && local) || (me && E::TryGetActorLocation(me, mine) &&
@@ -587,7 +606,7 @@ void TickSays(int64_t now) {
     if (now < y.due) return;
     if (now - y.due > y.maxWait) {
         const uint32_t g = y.group;
-        if (y.scene == kSCOrderBad) ReleaseWander(y.bot, now);   // its rant never got a turn: it goes anyway
+        if (y.scene == kSCOrderBad || y.scene == kSCWanderOff) ReleaseWander(y.bot, now);   // never got a turn: it goes anyway
         UE_LOGI("hyperion_bots: %s row %u held %lld s -- dropped with its exchange", kScenes[y.scene],
                 static_cast<unsigned>(y.order), static_cast<long long>((now - y.due) / 1000));
         while (!g_says.empty() && g_says.front().group == g) g_says.pop_front();
@@ -610,7 +629,10 @@ void TickSays(int64_t now) {
     FVector from = say.at;
     const int ms = PlayLine(say.scene, say.order, say.owner, say.at, &jack, &from);
     g_freeAt = now + ms + Roll(kLineGapMinMs, kLineGapMaxMs);
-    if (say.scene == kSCOrderBad) ReleaseWander(say.bot, now + kRantLeadMs);   // it drives off mid-rant
+    // it drives off as Jack's WANDER_OFF begins, right after its rant (Kam 12-12); with no such line queued, mid-rant
+    const bool offNext = !g_says.empty() && g_says.front().scene == kSCWanderOff && g_says.front().bot == say.bot;
+    if (say.scene == kSCOrderBad && !offNext) ReleaseWander(say.bot, now + kRantLeadMs);
+    if (say.scene == kSCWanderOff) ReleaseWander(say.bot, now);
     // a Jack HJ_LOADER_* line near his standing Loader: it answers after his line
     if (ms > 0 && jack && say.scene < kSCFirst && sb && sb->revealed && sb->item == N::kJackItemLoader &&
         std::hypot(Dist2D(from, sb->pos), from.Z - sb->pos.Z) <= kReplyNearCm) {
@@ -938,7 +960,8 @@ void EndTask(Bot& b) {
 bool StartTask(Bot& b, uint8_t task, void* obj, int bit, const FVector& at, int64_t now) {
     FVector stand = at;
     void* ctx = JA::WorldCtx();
-    if (!ctx || !E::ProjectToNav(ctx, at, FVector{120.f, 120.f, 250.f}, &stand)) {
+    const float ext = task == kTaskServer ? 220.f : 120.f;   // a server stands in a rack: its floor is further out
+    if (!ctx || !E::ProjectToNav(ctx, at, FVector{ext, ext, 250.f}, &stand)) {
         SkipFor(obj, now, kSkipMs);
         UE_LOGI("hyperion_bots: %s skips a target with no NavMesh beside it", ItemName(b.item));
         return false;
@@ -965,7 +988,8 @@ bool StartTask(Bot& b, uint8_t task, void* obj, int bit, const FVector& at, int6
     b.nav = Nav{};
     b.pauseUntil = 0;
     UE_LOGI("hyperion_bots: %s %u heads for a %s at (%.0f, %.0f, %.0f)", ItemName(b.item), b.id,
-            task == kTaskSwitch ? "light switch" : task == kTaskBreaker ? "tripped breaker" : "broken generator", at.X,
+            task == kTaskSwitch ? "light switch" : task == kTaskBreaker ? "tripped breaker"
+                                 : task == kTaskServer ? "broken server" : "broken generator", at.X,
             at.Y, at.Z);
     return true;
 }
@@ -1093,7 +1117,7 @@ bool RunTask(Bot& b, float dt, int64_t now) {
         b.walking = false;
         if (b.turning) { b.turning = false; HostCue(b, kCueServoDown); }
         FaceTask(b);
-        if (b.task == kTaskGen) {
+        if (ClapWork(b.task)) {
             b.workUntil = now + kRepairWorkMs;
             SetClip(b, kCStumped);   // GUESS: BL2's "stumped" fiddle reads as tinkering
             b.nextClank = now;
@@ -1104,7 +1128,7 @@ bool RunTask(Bot& b, float dt, int64_t now) {
         }
         return true;
     }
-    if (b.task == kTaskGen && now >= b.nextClank) {   // the work's clanks: BL2's CL4P foley, on every peer
+    if (ClapWork(b.task) && now >= b.nextClank) {   // the work's clanks: BL2's CL4P foley, on every peer
         b.nextClank = now + kRepairClankMs;
         HostCue(b, kCueWork, static_cast<uint8_t>(Roll(0, 3)));
         b.nextPose = 0;
@@ -1133,11 +1157,18 @@ bool RunTask(Bot& b, float dt, int64_t now) {
         else SkipFor(b.taskObj, now, kSkipMs);
         break;
     }
+    case kTaskServer: {   // the box's own fix(), the verb the Omega's fix_servers and the repair puzzle's end call
+        namespace S = ue_wrap::serverbox;
+        if (S::EnsureBreakResolved() && S::EnsureRepairResolved() && S::ReadIsBroken(b.taskObj)) ok = S::CallFix(b.taskObj);
+        if (ok) ++b.repaired;
+        else SkipFor(b.taskObj, now, kSkipMs);
+        break;
+    }
     default: break;
     }
     UE_LOGI("hyperion_bots: %s %u %s (%s)", ItemName(b.item), b.id,
             b.task == kTaskSwitch ? "presses a light switch" : b.task == kTaskBreaker ? "flips a breaker back on"
-                                                                                       : "repairs a generator",
+                                  : b.task == kTaskServer ? "fixes a server" : "repairs a generator",
             ok ? "ok" : "refused");
     if (ok && b.item == N::kJackItemLoader) HostCue(b, kCueAck, 0);
     EndTask(b);
@@ -1167,10 +1198,74 @@ void BrainRepair(Bot& b, float dt, int64_t now) {
     }
     if (best && StartTask(b, kTaskGen, best, -1, bestAt, now)) return;
     UE_LOGI("hyperion_bots: %s %u repairs done (%d mended) -- following again", ItemName(b.item), b.id, b.repaired);
-    if (b.repaired > 0) QueueScene(b, kSCRepairDone, false, now);
+    if (b.repaired > 0) QueueScene(b, b.mode == N::kJackCmdTransf ? kSCTransfDone : kSCRepairDone, false, now);
     b.repaired = 0;
     b.mode = N::kJackCmdFollow;
     b.nextPose = 0;
+}
+
+// HOST, the CL4P unit on Fix Servers (the Omega's fix_servers): the next broken signal server, or done and following.
+void BrainServers(Bot& b, float dt, int64_t now) {
+    if (RunTask(b, dt, now)) return;
+    if (now < b.pauseUntil) return;
+    namespace S = ue_wrap::serverbox;
+    std::vector<void*> boxes;
+    if (S::EnsureBreakResolved()) S::ReadServers(boxes);
+    void* best = nullptr;
+    FVector bestAt{};
+    float bestD = 1e30f;
+    for (void* box : boxes) {
+        FVector at{};
+        if (!box || Skipped(box, now) || !S::ReadIsBroken(box) || !E::TryGetActorLocation(box, at)) continue;
+        const float d = Dist2D(at, b.pos);
+        if (d < bestD) { bestD = d; best = box; bestAt = at; }
+    }
+    if (best && StartTask(b, kTaskServer, best, -1, bestAt, now)) return;
+    UE_LOGI("hyperion_bots: %s %u server fixes done (%d mended) -- following again", ItemName(b.item), b.id, b.repaired);
+    if (b.repaired > 0) QueueScene(b, kSCServersDone, false, now);
+    b.repaired = 0;
+    b.mode = N::kJackCmdFollow;
+    b.nextPose = 0;
+}
+
+// HOST, the CL4P unit on Patrol: the Omega's patrol circles the player who asked. A ring of waypoints round where he
+// stands, walked once, then laid again round where he is now; one it cannot step to is passed by.
+void ClapRing(Bot& b) {
+    b.ring.clear();
+    void* ctx = JA::WorldCtx();
+    FVector c = b.pos;
+    if (void* body = BodyOf(b.leader)) E::TryGetActorLocation(body, c);
+    for (int i = 0; i < 8; ++i) {
+        const FVector f = Fwd(i * 45.f);
+        const FVector w{c.X + f.X * kClapRingCm, c.Y + f.Y * kClapRingCm, c.Z};
+        FVector on = w;
+        if (ctx && E::ProjectToNav(ctx, w, FVector{300.f, 300.f, 400.f}, &on)) b.ring.push_back(on);
+    }
+    size_t best = 0;
+    float bestD = 1e30f;
+    for (size_t i = 0; i < b.ring.size(); ++i)
+        if (const float d = Dist2D(b.ring[i], b.pos); d < bestD) { bestD = d; best = i; }
+    b.wp = best;
+    b.ringLeft = static_cast<int>(b.ring.size());
+}
+void ClapPatrol(Bot& b, float dt, int64_t now) {
+    if (b.ring.size() < 2 || b.ringLeft <= 0) {
+        ClapRing(b);
+        if (b.ring.size() < 2) { Follow(b, dt, now); return; }   // no ground round him: it keeps by him instead
+    }
+    if (now < b.pauseUntil) return;
+    const bool there = Walk(b, b.ring[b.wp], kClapSpeed, dt, now, false);
+    b.walking = true;
+    SetClip(b, kCMove);
+    if (there || b.blocked) {
+        b.blocked = false;
+        b.wp = (b.wp + 1) % b.ring.size();
+        --b.ringLeft;
+        b.nav = Nav{};
+        b.walking = false;
+        SetClip(b, kCIdle);
+        b.pauseUntil = now + Roll(600, 1800);
+    }
 }
 
 void Patrol(Bot& b, float dt, int64_t now) {
@@ -1329,11 +1424,24 @@ void BrainClaptrap(Bot& b, float dt, int64_t now) {
         BrainWander(b, dt, now);
         return;
     }
-    if (b.mode == N::kJackCmdRepair) {
+    if (b.mode == N::kJackCmdRepair || b.mode == N::kJackCmdTransf) {
         BrainRepair(b, dt, now);
         return;
     }
+    if (b.mode == N::kJackCmdServers) {
+        BrainServers(b, dt, now);
+        return;
+    }
     if (b.task != kTaskNone) EndTask(b);
+    if (b.mode == N::kJackCmdOff) {   // powered down where it stands: no wheels, no lamp, no chatter
+        b.walking = false;
+        SetClip(b, kCIdle);
+        return;
+    }
+    if (b.mode == N::kJackCmdPatrol) {
+        ClapPatrol(b, dt, now);
+        return;
+    }
     if (b.mode == N::kJackCmdStay) {
         b.walking = false;
         SetClip(b, kCIdle);
@@ -1459,21 +1567,46 @@ std::mutex g_hudMu;
 MenuHud g_hud;
 uint32_t g_cmdSeq = 0;
 
-int Options(uint8_t item, int cmd[3], const char* name[3]) {
-    if (item == N::kJackItemLoader) {
-        cmd[0] = N::kJackCmdPatrol; name[0] = "Patrol";
-        cmd[1] = N::kJackCmdFollow; name[1] = "Follow";
-        cmd[2] = N::kJackCmdStay;   name[2] = "Stay";
-        return 3;
+// The radial's slices, clockwise from the top. The CL4P unit has the Omega's (kerfurOmega's getActionOptions: turn off,
+// follow, idle, patrol, fix the servers, fix the transformers, pat) and its own Repair Generators; switched off, only
+// Turn On. The Omega's get_reports, take_object and equipment are not here (DROP.txt says why).
+int Options(const Bot& b, int cmd[kMaxOpts], const char* name[kMaxOpts]) {
+    int n = 0;
+    auto add = [&](uint8_t c, const char* label) { cmd[n] = c; name[n] = label; ++n; };
+    if (b.item == N::kJackItemLoader) {
+        add(N::kJackCmdPatrol, "Patrol");
+        add(N::kJackCmdFollow, "Follow");
+        add(N::kJackCmdStay, "Stay");
+        return n;
     }
-    cmd[0] = N::kJackCmdFollow; name[0] = "Follow";
-    cmd[1] = N::kJackCmdStay;   name[1] = "Stay";
-    cmd[2] = N::kJackCmdRepair; name[2] = "Repair Generators";
-    return 3;
+    if (b.mode == N::kJackCmdOff) {
+        add(N::kJackCmdOn, "Turn On");
+        return n;
+    }
+    add(N::kJackCmdFollow, "Follow");
+    add(N::kJackCmdStay, "Stay");
+    add(N::kJackCmdPatrol, "Patrol");
+    add(N::kJackCmdServers, "Fix\nServers");
+    add(N::kJackCmdTransf, "Fix\nTransformers");
+    add(N::kJackCmdRepair, "Repair\nGenerators");
+    add(N::kJackCmdPat, "Pat");
+    add(N::kJackCmdOff, "Turn Off");
+    return n;
 }
 const char* CmdName(uint8_t c) {
-    return c == N::kJackCmdPatrol ? "Patrol" : c == N::kJackCmdFollow ? "Follow" : c == N::kJackCmdStay ? "Stay"
-         : c == N::kJackCmdRepair ? "Repair Generators" : "?";
+    switch (c) {
+    case N::kJackCmdPatrol: return "Patrol";
+    case N::kJackCmdFollow: return "Follow";
+    case N::kJackCmdStay: return "Stay";
+    case N::kJackCmdRepair: return "Repair Generators";
+    case N::kJackModeWander: return "Wander";
+    case N::kJackCmdServers: return "Fix Servers";
+    case N::kJackCmdTransf: return "Fix Transformers";
+    case N::kJackCmdOff: return "Turn Off";
+    case N::kJackCmdOn: return "Turn On";
+    case N::kJackCmdPat: return "Pat";
+    default: return "?";
+    }
 }
 
 // The bot under the crosshair within reach (0: none): the camera's ray past the bot's middle within its radius.
@@ -1552,9 +1685,9 @@ void TickMenu() {
             g_openA.store(true, std::memory_order_release);
         } else if (k == kKeyUp && g_menuOpen) {
             const Bot* b = Find(g_menuBot);
-            int cmd[3] = {};
-            const char* nm[3] = {};
-            if (b && g_menuSel >= 0 && g_menuSel < Options(b->item, cmd, nm)) SendCommand(*b, static_cast<uint8_t>(cmd[g_menuSel]));
+            int cmd[kMaxOpts] = {};
+            const char* nm[kMaxOpts] = {};
+            if (b && g_menuSel >= 0 && g_menuSel < Options(*b, cmd, nm)) SendCommand(*b, static_cast<uint8_t>(cmd[g_menuSel]));
             CloseRadial();
         } else if (k == kKeyEsc && g_menuOpen) {
             CloseRadial();
@@ -1565,11 +1698,11 @@ void TickMenu() {
         CloseRadial();
         mb = nullptr;
     }
-    int cmd[3] = {};
-    const char* nm[3] = {};
+    int cmd[kMaxOpts] = {};
+    const char* nm[kMaxOpts] = {};
     int n = 0;
     if (mb) {   // the mouse picks a slice while the view holds still (VotV's radial)
-        n = Options(mb->item, cmd, nm);
+        n = Options(*mb, cmd, nm);
         const ue_wrap::FRotator now = E::GetControlRotation(ctrl);
         g_curX += WrapDeg(now.Yaw - g_menuBase.Yaw);
         g_curY -= WrapDeg(now.Pitch - g_menuBase.Pitch);
@@ -1588,8 +1721,8 @@ void TickMenu() {
     h.aim = aim != 0;
     h.open = mb != nullptr;
     if (show) {
-        std::snprintf(h.name, sizeof(h.name), "%s", ItemName(show->item));
-        n = Options(show->item, cmd, nm);
+        std::snprintf(h.name, sizeof(h.name), "%s%s", ItemName(show->item), show->mode == N::kJackCmdOff ? " (off)" : "");
+        n = Options(*show, cmd, nm);
         h.count = n;
         for (int i = 0; i < n; ++i) {
             std::snprintf(h.opts[i], sizeof(h.opts[i]), "%s", nm[i]);
@@ -1632,7 +1765,7 @@ uint32_t HostDrop(uint8_t item, uint8_t owner, const FVector& land, float yaw) {
         const uint32_t g = ++g_group;
         QueueOrder(b, first, 1, b.t0, g);         // the call-down
         QueueOrder(b, first, 2, land_at, g);      // on landing
-        if (!loader) QueueOrder(b, first, 3, land_at, g);   // the CL4P unit's reply
+        for (int o = 3; o <= SceneRows(first); ++o) QueueOrder(b, first, o, land_at, g);   // the rest of the exchange
         UE_LOGI("hyperion_bots: %s -- the first-ever lines (%s)", ItemName(item), kScenes[first]);
     } else {
         QueueScene(b, loader ? kSLCall : kSCCall, false, b.t0);
@@ -1657,11 +1790,11 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     const char* why = nullptr;
     void* body = BodyOf(senderSlot);
     FVector at{};
-    int cmd[3] = {};
-    const char* nm[3] = {};
+    int cmd[kMaxOpts] = {};
+    const char* nm[kMaxOpts] = {};
     bool has = false;
     if (b)
-        for (int i = 0, n = Options(b->item, cmd, nm); i < n; ++i) has = has || cmd[i] == p.cue;
+        for (int i = 0, n = Options(*b, cmd, nm); i < n; ++i) has = has || cmd[i] == p.cue;
     if (!b || !b->revealed) why = "no such bot";
     else if (b->mode == N::kJackModeWander) why = "it is busy being stupid";
     else if (!has) why = "not a command it has";
@@ -1674,9 +1807,34 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     }
     const int64_t now = NowMs();
     const uint8_t was = b->mode;
-    if (b->item == N::kJackItemClaptrap && Roll(1, 100) <= kConfusePct) {   // BAD: it got it wrong, and wanders off
+    const bool clap = b->item == N::kJackItemClaptrap;
+    if (clap && p.cue == N::kJackCmdPat) {   // the Omega's pat: no order, so no roll; a happy wiggle, its mode kept
+        b->walking = false;
+        b->nav = Nav{};
+        SetClip(*b, kCDance);
+        b->busyUntil = now + kPatMs;
+        HostCue(*b, kCueServoUp);
+        b->nextPose = 0;
+        UE_LOGI("hyperion_bots: HOST %s %u is patted by slot %d", ItemName(b->item), b->id, senderSlot);
+        return;
+    }
+    if (clap && p.cue == N::kJackCmdOff) {   // Turn Off: exempt from the roll (Kam 12-12); parked and dark, not gone
         if (b->task != kTaskNone) EndTask(*b);
-        b->prevMode = was;
+        b->mode = N::kJackCmdOff;
+        b->walking = false;
+        b->nav = Nav{};
+        b->busyUntil = 0;
+        b->repaired = 0;
+        SetClip(*b, kCIdle);
+        HostCue(*b, kCueServoDown);
+        b->nextPose = 0;
+        QueueScene(*b, kSCOff, true, now);
+        UE_LOGI("hyperion_bots: HOST %s %u: %s -> Turn Off by slot %d", ItemName(b->item), b->id, CmdName(was), senderSlot);
+        return;
+    }
+    if (clap && Roll(1, 100) <= kConfusePct) {   // BAD: it got it wrong, and wanders off
+        if (b->task != kTaskNone) EndTask(*b);
+        b->prevMode = was == N::kJackCmdOff ? N::kJackCmdStay : was;   // turned on wrong: it comes back on, idle
         b->mode = N::kJackModeWander;
         b->wanderUntil = INT64_MAX;   // counted from when it drives off
         b->wanderLeg = false;
@@ -1686,19 +1844,22 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         b->nav = Nav{};
         b->nextPose = 0;
         HostCue(*b, kCueServoUp);
-        // its rant first: the wander waits for the line to begin (now, when there is none)
-        b->wanderGo = QueueScene(*b, kSCOrderBad, false, now) ? INT64_MAX : now;
+        // its rant first, then Jack's one-liner as it drives off: the wander waits for those (now, when there are none)
+        const bool rant = QueueScene(*b, kSCOrderBad, false, now);
+        const bool off = QueueScene(*b, kSCWanderOff, false, now);
+        b->wanderGo = rant || off ? INT64_MAX : now;
         UE_LOGI("hyperion_bots: HOST %s %u got slot %d's %s wrong -- wandering off for 3 min", ItemName(b->item), b->id,
                 senderSlot, CmdName(p.cue));
         return;
     }
-    b->mode = p.cue;
-    if (p.cue == N::kJackCmdFollow) b->leader = static_cast<uint8_t>(senderSlot);
+    b->mode = p.cue == N::kJackCmdOn ? N::kJackCmdStay : p.cue;   // turned on, it stands idle (the Omega's)
+    if (p.cue == N::kJackCmdFollow || p.cue == N::kJackCmdPatrol) b->leader = static_cast<uint8_t>(senderSlot);
     b->nav = Nav{};
     b->walking = false;
     b->pauseUntil = 0;
     b->busyUntil = 0;
-    if (p.cue == N::kJackCmdPatrol) BuildRing(*b);
+    if (p.cue == N::kJackCmdPatrol && !clap) BuildRing(*b);
+    if (clap) { b->ring.clear(); b->ringLeft = 0; }   // its patrol lays its ring round the asker on its first step
     if (b->item == N::kJackItemLoader)   // its acknowledge beep, one per command, always (lines or not)
         HostCue(*b, kCueAck, static_cast<uint8_t>(p.cue == N::kJackCmdPatrol ? 0 : p.cue == N::kJackCmdFollow ? 1 : 2));
     else
@@ -1707,13 +1868,28 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
     const bool loader = b->item == N::kJackItemLoader;
     if (b->task != kTaskNone) EndTask(*b);
     b->repaired = 0;
-    const uint8_t scene = loader ? (p.cue == N::kJackCmdPatrol ? kSLPatrol : p.cue == N::kJackCmdFollow ? kSLFollow : kSLStay)
-                                 : (p.cue == N::kJackCmdFollow ? kSCFollow : p.cue == N::kJackCmdStay ? kSCStay : kSCRepairStart);
-    // GOOD (the CL4P unit, always queued): its "on it, right back" line, or the command's own line (40%) when that scene
-    // has no rows; Repair's start line always follows. The Loader's command lines: 40%.
-    if (loader) QueueCmdLine(*b, scene, false, now);
-    else if (!QueueScene(*b, kSCOrderGood, false, now) && p.cue != N::kJackCmdRepair) QueueCmdLine(*b, scene, true, now);
-    if (!loader && p.cue == N::kJackCmdRepair) QueueScene(*b, kSCRepairStart, false, now);
+    if (loader) {   // the Loader's command lines: 40%
+        QueueCmdLine(*b, p.cue == N::kJackCmdPatrol ? kSLPatrol : p.cue == N::kJackCmdFollow ? kSLFollow : kSLStay, false, now);
+    } else {
+        // GOOD (Kam 12-12): its "on it" line, then the action's own: a job's START (and ON) always, queued behind it; a
+        // Follow / Stay / Patrol exchange (Jack, then the CL4P unit) 40% of the time
+        const bool good = QueueScene(*b, kSCOrderGood, false, now);
+        uint8_t start = kSceneCount;
+        uint8_t cmdLine = kSceneCount;
+        switch (p.cue) {
+        case N::kJackCmdFollow:  cmdLine = kSCFollow; break;
+        case N::kJackCmdStay:    cmdLine = kSCStay; break;
+        case N::kJackCmdPatrol:  cmdLine = kSCPatrol; break;
+        case N::kJackCmdRepair:  start = kSCRepairStart; break;
+        case N::kJackCmdTransf:  start = kSCTransfStart; break;
+        case N::kJackCmdServers: start = kSCServersStart; break;
+        case N::kJackCmdOn:      start = kSCOn; break;
+        default: break;
+        }
+        if (start < kSceneCount) QueueScene(*b, start, false, now);
+        else if (cmdLine < kSceneCount && good && Roll(1, 100) <= kCmdLinePct) QueueScene(*b, cmdLine, true, now, kCmdWaitMs * 4);
+        else if (cmdLine < kSceneCount && !good) QueueCmdLine(*b, cmdLine, true, now);
+    }
     UE_LOGI("hyperion_bots: HOST %s %u: %s -> %s by slot %d", ItemName(b->item), b->id, CmdName(was), CmdName(p.cue),
             senderSlot);
 }
@@ -1852,7 +2028,7 @@ void Tick() {
             PlayCue(b);
         }
         ShowCopy(b);
-        TickLamp(b, dark, dt);
+        TickLamp(b, dark && b.mode != N::kJackCmdOff, dt);
         TickSteps(b, now);
     }
     for (uint32_t id : ended) {

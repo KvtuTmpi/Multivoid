@@ -108,8 +108,9 @@ void DrawBotMenu() {
         Text(dl, fs, ImVec2(c.x - ts.x * 0.5f, c.y + S(28.f)), IM_COL32(235, 235, 235, 235), hint);
         return;
     }
-    const int n = std::max(1, std::min(3, m.count));
-    const float r0 = S(62.f), r1 = S(150.f), pi = 3.14159265f;
+    const int n = std::max(1, std::min(10, m.count));
+    const bool many = n > 4;   // the CL4P unit's Omega set: a wider ring so two-line labels fit their slices
+    const float r0 = S(many ? 72.f : 62.f), r1 = S(many ? 200.f : 150.f), pi = 3.14159265f;
     const float slice = 2.f * pi / static_cast<float>(n);
     const float gap = 0.035f;
     for (int i = 0; i < n; ++i) {   // slice i is centred at i * slice, 0 straight up, clockwise
@@ -126,10 +127,24 @@ void DrawBotMenu() {
         dl->PathStroke(IM_COL32(235, 235, 235, sel ? 255 : 120), std::max(1.f, S(1.5f)), ImDrawFlags_Closed);
         const float rm = (r0 + r1) * 0.5f;
         const ImVec2 at(c.x + std::cos(mid) * rm, c.y + std::sin(mid) * rm);
-        const float fs = S(std::strlen(m.opts[i]) > 10 ? 14.f : 19.f);   // "Repair Generators" fits its slice
+        size_t longest = 0;   // the longest line of the label ("Fix\nTransformers")
+        for (const char *l = m.opts[i], *e; *l; l = *e ? e + 1 : e) {
+            e = std::strchr(l, '\n');
+            if (!e) e = l + std::strlen(l);
+            longest = std::max(longest, static_cast<size_t>(e - l));
+        }
+        const float fs = S(longest > 10 ? 14.f : many ? 16.f : 19.f);   // "Repair Generators" fits its slice
         const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, m.opts[i]);
-        Text(dl, fs, ImVec2(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f), sel ? IM_COL32(15, 15, 15, 255) : IM_COL32(235, 235, 235, 255),
-             m.opts[i], !sel);
+        float ly = at.y - ts.y * 0.5f;   // each line centred on its own
+        for (const char *l = m.opts[i], *e; *l; l = *e ? e + 1 : e) {
+            e = std::strchr(l, '\n');
+            if (!e) e = l + std::strlen(l);
+            char line[20] = {};
+            std::memcpy(line, l, std::min<size_t>(sizeof(line) - 1, static_cast<size_t>(e - l)));
+            const ImVec2 lt = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, line);
+            Text(dl, fs, ImVec2(at.x - lt.x * 0.5f, ly), sel ? IM_COL32(15, 15, 15, 255) : IM_COL32(235, 235, 235, 255), line, !sel);
+            ly += fs;
+        }
         if (m.cmd[i] == m.mode)   // the mode it is in now
             dl->AddCircleFilled(ImVec2(at.x, at.y + ts.y * 0.5f + S(8.f)), S(3.f), sel ? IM_COL32(15, 15, 15, 255) : kYellow);
     }

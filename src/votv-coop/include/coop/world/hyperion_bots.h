@@ -85,8 +85,8 @@ struct MenuHud {
     bool open = false;          // the radial shows
     char name[32] = {};         // the bot aimed at
     int  count = 0;             // its commands
-    char opts[3][20] = {};
-    int  cmd[3] = {};           // kJackCmd* of each slice
+    char opts[10][20] = {};     // a label may break in two at '\n'
+    int  cmd[10] = {};          // kJackCmd* of each slice
     int  sel = -1;              // the slice picked (-1: none yet)
     int  mode = 0;              // the bot's mode now (kJackCmd*)
     bool busy = false;          // the CL4P unit wanders off (kJackModeWander): no menu

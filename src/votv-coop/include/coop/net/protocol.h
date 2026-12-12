@@ -55,7 +55,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-11 local build: 2916 -> 2917 (JackShop: kJackOpCommand, the bots' Omega-style Patrol / Follow / Stay menu; Pose
 // `flags` carries the bot's mode; Line carries its speaker's slot and place).
 // Kam 12-11 local build: 2917 -> 2918 (JackShop: kJackCmdRepair, the CL4P unit's Repair Generators).
-inline constexpr uint16_t kProtocolVersion = 2918;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair
+// Kam 12-12 local build: 2918 -> 2919 (JackShop: the CL4P unit's Omega actions -- Fix Servers, Fix Transformers, Turn Off/On, Pat;
+// kJackModeOff).
+inline constexpr uint16_t kProtocolVersion = 2919;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4699,6 +4701,12 @@ inline constexpr uint8_t kJackCmdFollow = 2;
 inline constexpr uint8_t kJackCmdStay   = 3;
 inline constexpr uint8_t kJackCmdRepair = 4;   // the CL4P unit: mend every broken generator, then follow again
 inline constexpr uint8_t kJackModeWander = 5;  // Pose `flags` only: the CL4P unit got an order wrong and wanders off (no commands)
+// Since 2919, the CL4P unit's Omega actions (kerfurOmega's radial). 5 is the wander mode above, so they start at 6.
+inline constexpr uint8_t kJackCmdServers = 6;   // mend every broken signal server (serverBox fix), then follow again
+inline constexpr uint8_t kJackCmdTransf  = 7;   // the Omega's fix_transformers: the base's generators, as Repair (its own lines)
+inline constexpr uint8_t kJackCmdOff     = 8;   // powered down where it stands (also its mode); Turn On wakes it
+inline constexpr uint8_t kJackCmdOn      = 9;   // only while off: back on, idle (Stay)
+inline constexpr uint8_t kJackCmdPat     = 10;  // the Omega's pat: a happy wiggle, its mode unchanged
 // The stock, in the menu's order.
 inline constexpr uint8_t kJackItemClaptrap = 1;   // CL4P-TP: follows its buyer, opens doors, talks
 inline constexpr uint8_t kJackItemLoader   = 2;   // a Hyperion Loader, no guns: patrols the base
