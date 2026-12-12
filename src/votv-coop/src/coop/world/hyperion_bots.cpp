@@ -4,11 +4,14 @@
 // via engine_nav's FindNavPath with ProjectToNav retries, the footstep contacts of the walk clip on a hero_voice world
 // channel, the BUU_* chatter rows played with ChatLoad / ChatPlayAt and subtitled near, BashDoors' door_C list and
 // door::CallDoorOpen, the connect replay and the host keeping its event when the last client leaves),
-// link_ocarina_host (a slot's body on the host), vegeta_drop's walk-around-the-base waypoints.
+// link_ocarina_host (a slot's body on the host), vegeta_drop's walk-around-the-base waypoints; the Omega Kerfur's
+// hold-E radial and its Follow / Idle / Patrol options (VotV's enum, kerfur_command's host-judged relay: any player in
+// reach), visitor_body's capsule (Cell, Buu), story_reactions' no-overlap line queue (the Jigsaw rule) and story_once.
 
 #include "coop/world/hyperion_bots.h"
 
 #include "coop/comms/chat_feed.h"
+#include "coop/input/input_owner.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hero_chatter.h"
@@ -17,16 +20,25 @@
 #include "coop/player/remote_player.h"
 #include "coop/world/jack_actors.h"
 #include "coop/world/moonshot.h"
+#include "coop/world/story_once.h"
+#include "coop/world/story_reactions.h"
+#include "coop/world/visitor_body.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/devices/door.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_nav.h"
+#include "ue_wrap/engine/engine_pawn.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
 #include <random>
 #include <string>
 #include <vector>
@@ -50,7 +62,7 @@ enum : uint8_t { kLIdle = 0, kLWalk, kLTurnL, kLTurnR, kLSignal, kLDeath, kLUnbo
 constexpr ClipDef kLoaderClips[kLClips] = {
     {L"Idle", true, 2.0f}, {L"Walk", true, 1.9667f}, {L"TurnL", false, 2.0f}, {L"TurnR", false, 2.0f},
     {L"Signal", true, 1.5667f}, {L"Death", false, 0.6333f}, {L"Unbox", false, 3.3667f}};
-// CL4P-TP: A_Claptrap_<name> (Anim_Claptrap_Pruned).
+// The CL4P unit: A_Claptrap_<name> (Anim_Claptrap_Pruned; a generic CL4P, Kam 12-11, not BL2's Claptrap).
 enum : uint8_t { kCIdle = 0, kCMove, kCRotate, kCDance, kCStumped, kCPanic, kCClips };
 constexpr ClipDef kClapClips[kCClips] = {
     {L"Idle", true, 2.0f}, {L"Move", true, 2.0f}, {L"Rotate", false, 0.6667f}, {L"Dance", false, 4.5667f},
@@ -58,7 +70,12 @@ constexpr ClipDef kClapClips[kCClips] = {
 
 // ---- the sounds (bl2_loader.<kind><N>.wav: jack_shop/scripts/make_jack_clips.py) ----
 constexpr const char* kSfx = "bl2_loader";
-constexpr int kClapChannel = 10, kStepChannel = 11, kVoiceChannel = 12;   // hero_voice world channels
+constexpr int kClapChannel = 10, kStepChannel = 11, kVoiceChannel = 12, kWheelChannel = 13;   // hero_voice world channels
+// The CL4P unit's mechanical sounds (Kam 12-11: wheel, servo; never BL2 Claptrap's voice): bl2_clap.<kind><N>.wav from
+// BL2's own Claptrap run foley (jack_shop/scripts/make_clap_clips.py): ssjloop1 the wheel loop, rage1 the roll's start,
+// burst1 its stop. The loop plays on the nearest rolling unit only (one channel), low and placed.
+constexpr const char* kClapSfx = "bl2_clap";
+constexpr float kWheelGain = 0.22f, kWheelRangeCm = 1500.f, kWheelHearCm = 2000.f, kClapRollGain = 0.3f;
 enum : uint8_t { kCueNone = 0, kCueServoUp, kCueServoDown, kCueBark, kCueSignal, kCueDigi };
 constexpr float kStepGain = 0.45f, kServoGain = 0.5f, kBarkGain = 0.9f, kClapServoGain = 0.3f;
 constexpr float kSfxRangeCm = 2500.f;
@@ -74,14 +91,36 @@ constexpr float kClapTeleportCm = 3500.f;   // left this far behind (or a floor 
 constexpr float kClapTeleportDz = 800.f;
 constexpr float kDoorReachCm = 220.f;
 constexpr int64_t kDoorLookMs = 400;
-constexpr int64_t kIdleLineMinMs = 60000, kIdleLineMaxMs = 150000;   // Kam's VotV chatter rule: not too chatty
-constexpr int64_t kDoorLineGapMs = 20000, kFollowLineGapMs = 30000;
-const char* const kScenes[] = {"CLAPTRAP_ARRIVE", "CLAPTRAP_IDLE", "CLAPTRAP_DOOR", "CLAPTRAP_FOLLOW", "CLAPTRAP_BYE"};
-enum : uint8_t { kSceneArrive = 0, kSceneIdle, kSceneDoor, kSceneFollow, kSceneBye, kSceneCount };
+constexpr int64_t kIdleLineMinMs = 180000, kIdleLineMaxMs = 330000;   // "every few minutes while following"
+constexpr int64_t kDoorLineGapMs = 30000;
+constexpr int64_t kOwnerGoneMs = 60000;     // its buyer gone (left or down) this long: the unit says bye and leaves
+
+// ---- the lines (Fish project "Hero: Jack" -> chatter.tsv) ----
+const char* const kScenes[] = {"HJ_LOADER_FIRST",   "HJ_LOADER_CALL",       "HJ_LOADER_LAND",     "HJ_LOADER_GONE",
+                               "HJ_LOADER_CMD_PATROL", "HJ_LOADER_CMD_FOLLOW", "HJ_LOADER_CMD_STAY", "HJ_CLAP_FIRST",
+                               "HJ_CLAP_CALL",      "HJ_CLAP_LAND",         "HJ_CLAP_IDLE",       "HJ_CLAP_CMD_FOLLOW",
+                               "HJ_CLAP_CMD_STAY",  "HJ_CLAP_DOOR",         "HJ_CLAP_BYE"};
+enum : uint8_t {
+    kSLFirst = 0, kSLCall, kSLLand, kSLGone, kSLPatrol, kSLFollow, kSLStay,
+    kSCFirst, kSCCall, kSCLand, kSCIdle, kSCFollow, kSCStay, kSCDoor, kSCBye, kSceneCount
+};
 constexpr float kHearCm = 3000.f;           // hero_chatter's: a subtitle within 30 m of the speaker
+constexpr int64_t kLineGapMinMs = 600, kLineGapMaxMs = 1000;   // story_reactions' gap after a line
+constexpr int64_t kLineMaxWaitMs = 20000;   // held longer than this past its time: dropped, never played late
+constexpr int kLineMinMs = 1200;            // a row with no length
+
+// ---- the menu (the Omega Kerfur's hold-E radial) ----
+constexpr float kUseReachCm = 350.f;        // the camera to the bot, along the crosshair
+constexpr float kCmdReachCm = 600.f;        // HOST: the commander's body to the bot
+constexpr float kPickDeadDeg = 2.5f, kPickMaxDeg = 10.f;   // the radial's pick: mouse-look degrees from the centre
+
+// ---- the hitboxes (visitor_body), from the meshes' bounds (SK_Loader 209 cm tall, SK_Claptrap 156 cm) ----
+constexpr float kLoaderRadiusCm = 55.f, kLoaderHalfCm = 105.f;   // GUESS radius: BL2's Loader body is ~1.1 m across
+constexpr float kClapRadiusCm = 40.f, kClapHalfCm = 78.f;
 
 // ---- the Loader's brain ----
 constexpr float kLoaderSpeed = 120.f;       // GUESS: cm/s for Patrol_Walk_F at rate 1
+constexpr float kLoaderFollowSpeed = 200.f; // following: it keeps up with a walk
 constexpr float kLoaderTurnDegS = 55.f;     // Patrol_Turn_*_90 turns 90 degrees in its 2 s
 constexpr float kLoaderTurnStartDeg = 50.f; // a corner sharper than this: it stops and turns in place
 constexpr int64_t kPauseMinMs = 2000, kPauseMaxMs = 4500;
@@ -153,6 +192,11 @@ struct Bot {
     int64_t dieAt = 0;         // HOST: 0 never
     JA::Actor copy;
     bool spawnTried = false;
+    coop::visitor_body::Body body;   // the hitbox
+    uint8_t mode = 0;          // kJackCmd* (every peer: from the pose)
+    uint8_t leader = 0;        // HOST: who it follows (its buyer, or whoever said Follow)
+    int64_t ownerGoneAt = 0;   // HOST: its buyer has been missing since
+    bool wasRolling = false;   // every peer: the CL4P unit's roll start / stop sounds
     // HOST brain
     Nav nav;
     bool walking = false;
@@ -169,8 +213,10 @@ std::vector<Bot> g_bots;
 uint32_t g_nextId = 1;
 std::vector<std::pair<void*, int32_t>> g_doors;
 int64_t g_doorsAt = 0;
-int g_sceneRows[kSceneCount] = {-1, -1, -1, -1, -1};
+int g_sceneRows[kSceneCount];
 bool g_sceneSaid[kSceneCount] = {};
+bool g_rowsInit = false;
+uint32_t g_wheelBot = 0;   // the unit the wheel loop follows (0: none)
 int64_t g_lastTick = 0;
 
 const ClipDef& Clip(const Bot& b, uint8_t c) {
@@ -185,7 +231,7 @@ std::wstring AnimPath(const Bot& b, uint8_t c) {
     const std::wstring n = std::wstring(b.item == N::kJackItemLoader ? L"A_Loader_" : L"A_Claptrap_") + Clip(b, c).name;
     return std::wstring(kDir) + n + L"." + n;
 }
-const char* ItemName(uint8_t item) { return item == N::kJackItemLoader ? "Hyperion Loader" : "CL4P-TP"; }
+const char* ItemName(uint8_t item) { return item == N::kJackItemLoader ? "Hyperion Loader" : "CL4P unit"; }
 
 Bot* Find(uint32_t id) {
     for (Bot& b : g_bots)
@@ -226,6 +272,7 @@ N::JackShopPayload PoseOf(const Bot& b, uint8_t op) {
     p.x = b.pos.X; p.y = b.pos.Y; p.z = b.pos.Z;
     p.yaw = b.yaw;
     p.amount = b.dieAt ? static_cast<float>(std::max<int64_t>(0, b.dieAt - NowMs())) / 1000.f : 0.f;
+    p.flags = b.mode;
     return p;
 }
 
@@ -255,7 +302,12 @@ void ShowCopy(Bot& b) {
         if (b.spawnTried) return;
         b.spawnTried = true;
         if (!JA::SpawnSkel(b.copy, MeshOf(b.item), b.pos, b.yaw, kYawOffset)) return;
+        const bool loader = b.item == N::kJackItemLoader;
+        b.body = coop::visitor_body::Add(b.copy.actor, b.copy.comp, loader ? kLoaderRadiusCm : kClapRadiusCm,
+                                         loader ? kLoaderHalfCm : kClapHalfCm, b.copy.feetOffset, 1.f, IsHost());
+        UE_LOGI("hyperion_bots: %s %u hitbox %s", ItemName(b.item), b.id, b.body.comp ? "on" : "NOT made");
     }
+    coop::visitor_body::Set(b.body, true);
     JA::Place(b.copy, b.pos, b.yaw, kYawOffset);
     if (b.copy.shownClip != b.clip) {
         const float rate = b.item == N::kJackItemClaptrap && b.clip == kCMove && b.walking ? 1.3f : 1.f;
@@ -273,8 +325,8 @@ void PlayCue(Bot& b) {
     const FVector at{b.pos.X, b.pos.Y, b.pos.Z + (loader ? 150.f : 80.f)};
     int played = -1;
     switch (b.cue) {
-    case kCueServoUp:   played = HV::WorldPlay(ch, kSfx, HV::Event::Rage, -1, false, at.X, at.Y, at.Z, servo, 0); break;
-    case kCueServoDown: played = HV::WorldPlay(ch, kSfx, HV::Event::Burst, -1, false, at.X, at.Y, at.Z, servo, 0); break;
+    case kCueServoUp:   played = HV::WorldPlay(ch, loader ? kSfx : kClapSfx, HV::Event::Rage, -1, false, at.X, at.Y, at.Z, servo, 0); break;
+    case kCueServoDown: played = HV::WorldPlay(ch, loader ? kSfx : kClapSfx, HV::Event::Burst, -1, false, at.X, at.Y, at.Z, servo, 0); break;
     case kCueBark:      played = HV::WorldPlay(ch, kSfx, HV::Event::Punch, b.cueArg, false, at.X, at.Y, at.Z, kBarkGain, 0); break;
     case kCueSignal:    played = HV::WorldPlay(ch, kSfx, HV::Event::Rumble, -1, false, at.X, at.Y, at.Z, servo, 0); break;
     case kCueDigi:      coop::moonshot::Digistruct(b.pos); break;
@@ -299,6 +351,10 @@ void TickSteps(Bot& b, int64_t now) {
 
 int SceneRows(uint8_t scene) {
     if (scene >= kSceneCount) return 0;
+    if (!g_rowsInit) {
+        g_rowsInit = true;
+        for (int& n : g_sceneRows) n = -1;
+    }
     if (g_sceneRows[scene] < 0) {
         int n = 0;
         coop::hero_chatter::EventLine row;
@@ -307,41 +363,127 @@ int SceneRows(uint8_t scene) {
     }
     if (g_sceneRows[scene] == 0 && !g_sceneSaid[scene]) {
         g_sceneSaid[scene] = true;
-        UE_LOGI("hyperion_bots: chatter.tsv has no %s rows -- CL4P-TP stays quiet there", kScenes[scene]);
+        UE_LOGI("hyperion_bots: chatter.tsv has no %s rows yet -- that line stays silent", kScenes[scene]);
     }
     return g_sceneRows[scene];
 }
 
-void PlayLine(const Bot& b, uint8_t scene, int order) {
-    if (scene >= kSceneCount) return;
+bool IsJackRole(const std::string& role) {
+    if (role.size() != 4) return false;
+    std::string u = role;
+    for (char& c : u) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    return u == "JACK";
+}
+const char* SpeakerName(const std::string& role, uint8_t scene) {
+    if (IsJackRole(role)) return "Handsome Jack";
+    return scene < kSCFirst ? "Hyperion Loader" : "CL4P unit";
+}
+
+// Every peer: row `order` of `scene`, a JACK row from buyer `owner`'s body, any other at `at` (the bot). Returns the
+// row's length in ms (0: no row).
+int PlayLine(uint8_t scene, int order, uint8_t owner, const FVector& at) {
+    if (scene >= kSceneCount) return 0;
     coop::hero_chatter::EventLine row;
     if (!coop::hero_chatter::FindEventLine(kScenes[scene], order, row)) {
         if (!g_sceneSaid[scene]) {
             g_sceneSaid[scene] = true;
-            UE_LOGI("hyperion_bots: chatter.tsv has no %s row %d here -- CL4P-TP's line is silent", kScenes[scene], order);
+            UE_LOGI("hyperion_bots: chatter.tsv has no %s row %d here -- the line is silent", kScenes[scene], order);
         }
-        return;
+        return 0;
     }
-    const FVector at{b.pos.X, b.pos.Y, b.pos.Z + 100.f};
+    const bool jack = IsJackRole(row.role);
+    auto& reg = coop::players::Registry::Get();
+    const bool local = owner == reg.LocalPeerId();
+    FVector from{at.X, at.Y, at.Z + 100.f};
+    if (jack) {
+        void* body = BodyOf(owner);
+        if (!body || !E::TryGetActorLocation(body, from)) from = at;
+    }
     bool voiced = false;
-    if (row.hasClip && HV::ChatLoad(row.file, row.path) > 0) voiced = HV::ChatPlayAt(row.file, at.X, at.Y, at.Z);
+    if (row.hasClip && HV::ChatLoad(row.file, row.path) > 0)
+        voiced = jack ? HV::ChatPlay(row.file, owner, local) : HV::ChatPlayAt(row.file, from.X, from.Y, from.Z);
     void* me = JA::WorldCtx();
     FVector mine{};
-    const bool near = me && E::TryGetActorLocation(me, mine) &&
-                      std::hypot(Dist2D(mine, at), mine.Z - at.Z) <= kHearCm;
-    if (near && !row.text.empty()) coop::chat_feed::Push("CL4P-TP: " + row.text, coop::chat_feed::Keep::Transient);
-    UE_LOGI("hyperion_bots: CL4P-TP %s line %d%s", kScenes[scene], order, voiced ? " (voiced)" : " (subtitle only)");
+    const bool near = (jack && local) || (me && E::TryGetActorLocation(me, mine) &&
+                                          std::hypot(Dist2D(mine, from), mine.Z - from.Z) <= kHearCm);
+    if (near && !row.text.empty())
+        coop::chat_feed::Push(std::string(SpeakerName(row.role, scene)) + ": " + row.text, coop::chat_feed::Keep::Transient);
+    UE_LOGI("hyperion_bots: %s row %d (%s)%s", kScenes[scene], order, row.role.c_str(),
+            voiced ? " voiced" : " subtitle only");
+    return std::max(kLineMinMs, row.durMs);
 }
 
-// HOST: a line for every peer (the host plays its own).
-void HostLine(Bot& b, uint8_t scene) {
+// HOST: the line queue (story_reactions' Jigsaw rule): one line at a time, after the last one's end plus a gap, only
+// while hero_chatter, story_reactions and the story events are quiet; a line held kLineMaxWaitMs past its time is
+// dropped with the rest of its exchange.
+struct Say {
+    uint8_t scene = 0;
+    uint8_t order = 1;
+    uint32_t bot = 0;
+    uint8_t owner = 0;
+    FVector at{};
+    int64_t due = 0;
+    uint32_t group = 0;   // an exchange's lines share it
+};
+std::deque<Say> g_says;
+int64_t g_freeAt = 0;
+uint32_t g_group = 0;
+
+void QueueRow(const Bot& b, uint8_t scene, int order, int64_t due, uint32_t group) {
+    if (g_says.size() >= 24) return;
+    Say y;
+    y.scene = scene;
+    y.order = static_cast<uint8_t>(order);
+    y.bot = b.id;
+    y.owner = b.owner;
+    y.at = b.pos;
+    y.due = due;
+    y.group = group;
+    g_says.push_back(y);
+}
+// One random row of `scene` (pair: a random two-row exchange, rows 2k-1 and 2k). False when it has no rows.
+bool QueueScene(const Bot& b, uint8_t scene, bool pair, int64_t due) {
     const int n = SceneRows(scene);
-    if (n <= 0) return;
-    const int order = static_cast<int>(Roll(1, n));
-    PlayLine(b, scene, order);
-    N::JackShopPayload p = PoseOf(b, N::kJackOpLine);
-    p.cue = scene;
-    p.cueArg = static_cast<uint8_t>(order);
+    if (n <= 0) return false;
+    const uint32_t g = ++g_group;
+    if (!pair) {
+        QueueRow(b, scene, static_cast<int>(Roll(1, n)), due, g);
+        return true;
+    }
+    const int k = static_cast<int>(Roll(0, (n + 1) / 2 - 1));
+    QueueRow(b, scene, 2 * k + 1, due, g);
+    if (2 * k + 2 <= n) QueueRow(b, scene, 2 * k + 2, due, g);
+    return true;
+}
+// The rows of `scene` in order, all of them (a FIRST scene's lines at their moments are queued one by one instead).
+void QueueOrder(const Bot& b, uint8_t scene, int order, int64_t due, uint32_t group) {
+    if (SceneRows(scene) >= order) QueueRow(b, scene, order, due, group);
+}
+
+void TickSays(int64_t now) {
+    if (g_says.empty()) return;
+    Say& y = g_says.front();
+    if (now < y.due) return;
+    if (now - y.due > kLineMaxWaitMs) {
+        const uint32_t g = y.group;
+        UE_LOGI("hyperion_bots: %s row %u held %lld s -- dropped with its exchange", kScenes[y.scene],
+                static_cast<unsigned>(y.order), static_cast<long long>((now - y.due) / 1000));
+        while (!g_says.empty() && g_says.front().group == g) g_says.pop_front();
+        return;
+    }
+    if (now < g_freeAt || coop::hero_chatter::Busy() || coop::story_reactions::Busy() || HV::StoryActive()) return;
+    Say say = y;
+    g_says.pop_front();
+    if (const Bot* b = Find(say.bot)) say.at = b->pos;
+    const int ms = PlayLine(say.scene, say.order, say.owner, say.at);
+    g_freeAt = now + ms + Roll(kLineGapMinMs, kLineGapMaxMs);
+    N::JackShopPayload p{};
+    p.op = N::kJackOpLine;
+    p.id = say.bot;
+    p.slot = say.owner;
+    p.cue = say.scene;
+    p.cueArg = say.order;
+    p.x = say.at.X; p.y = say.at.Y; p.z = say.at.Z;
     Send(p);
 }
 
@@ -430,23 +572,45 @@ void OpenDoors(Bot& b, int64_t now) {
         bool open = true;
         if (!ue_wrap::door::TryReadOpenIntent(door, open) || open) continue;
         const bool ok = ue_wrap::door::CallDoorOpen(door, /*bypass*/ false);   // a locked door stays shut
-        UE_LOGI("hyperion_bots: CL4P-TP opens a door (%s)", ok ? "ok" : "refused");
-        if (ok && now - b.lastDoorLine > kDoorLineGapMs) {
+        UE_LOGI("hyperion_bots: %s opens a door (%s)", ItemName(b.item), ok ? "ok" : "refused");
+        if (ok && b.item == N::kJackItemClaptrap && now - b.lastDoorLine > kDoorLineGapMs) {
             b.lastDoorLine = now;
-            HostLine(b, kSceneDoor);
+            QueueScene(b, kSCDoor, false, now);
         }
         return;
     }
 }
 
-void BrainClaptrap(Bot& b, float dt, int64_t now) {
-    if (now < b.busyUntil) return;   // the arrival dance
-    void* body = BodyOf(b.owner);
+// The Loader with nowhere to walk (Stay, or a patrol with no waypoints): it stands guard and signals now and then.
+void StandGuard(Bot& b, int64_t now) {
+    if (b.item != N::kJackItemLoader) {
+        SetClip(b, kCIdle);
+        return;
+    }
+    if (b.walking || b.turning || b.clip == kLWalk || b.clip == kLTurnL || b.clip == kLTurnR) {
+        b.walking = false;
+        if (b.turning) { b.turning = false; HostCue(b, kCueServoDown); }
+        SetClip(b, kLIdle);
+        b.pauseUntil = now + Roll(kPauseMinMs, kPauseMaxMs);
+    }
+    if (now >= b.pauseUntil) {
+        const bool sig = Roll(1, 100) <= kSignalPct;
+        SetClip(b, sig ? kLSignal : kLIdle);
+        if (sig) HostCue(b, kCueSignal);
+        b.pauseUntil = now + (sig ? kSignalMs : Roll(kPauseMinMs * 3, kPauseMaxMs * 3));
+    }
+}
+
+// Follow peer b.leader (the CL4P unit's default; the Loader's when told): it rolls / walks after him on the NavMesh,
+// opens doors, digistructs beside him when left far behind, and faces him while it waits.
+void Follow(Bot& b, float dt, int64_t now) {
+    const bool loader = b.item == N::kJackItemLoader;
+    void* body = BodyOf(b.leader);
     FVector him{};
     ue_wrap::FRotator face{};
-    if (!body || !E::TryGetActorLocation(body, him)) {   // its buyer is gone or down: it waits
+    if (!body || !E::TryGetActorLocation(body, him)) {   // its leader is gone or down: it waits
+        StandGuard(b, now);
         b.walking = false;
-        SetClip(b, kCIdle);
         return;
     }
     E::TryGetActorRotation(body, face);
@@ -454,9 +618,10 @@ void BrainClaptrap(Bot& b, float dt, int64_t now) {
     FVector himFeet = him;
     if (JA::Ground(him, 50.f, 250.f, &gz, nullptr)) himFeet.Z = gz;
     const float d = Dist2D(b.pos, himFeet);
+    const FVector back = Fwd(face.Yaw);
+    const float behind = kClapBehindCm + (loader ? 60.f : 0.f);
     if (d > kClapTeleportCm || std::fabs(himFeet.Z - b.pos.Z) > kClapTeleportDz) {
-        const FVector back = Fwd(face.Yaw);
-        FVector to{himFeet.X - back.X * kClapBehindCm, himFeet.Y - back.Y * kClapBehindCm, himFeet.Z};
+        FVector to{himFeet.X - back.X * behind, himFeet.Y - back.Y * behind, himFeet.Z};
         FVector nav = to;
         if (void* ctx = JA::WorldCtx(); ctx && E::ProjectToNav(ctx, to, FVector{200.f, 200.f, 300.f}, &nav)) to = nav;
         HostCue(b, kCueDigi);   // gone from here...
@@ -464,30 +629,40 @@ void BrainClaptrap(Bot& b, float dt, int64_t now) {
         b.yaw = YawTo(b.pos, himFeet);
         b.nav = Nav{};
         HostCue(b, kCueDigi);   // ...and digistructed beside him
-        UE_LOGI("hyperion_bots: CL4P-TP digistructs after its buyer (%.0f m behind)", d / 100.f);
-        if (now - b.lastFollowLine > kFollowLineGapMs) {
-            b.lastFollowLine = now;
-            HostLine(b, kSceneFollow);
-        }
+        UE_LOGI("hyperion_bots: %s digistructs after slot %u (%.0f m behind)", ItemName(b.item),
+                static_cast<unsigned>(b.leader), d / 100.f);
         return;
     }
-    if (!b.walking && d > kClapFollowCm) b.walking = true;
-    if (b.walking && d < kClapStopCm) b.walking = false;
+    const float startCm = kClapFollowCm + (loader ? 80.f : 0.f), stopCm = kClapStopCm + (loader ? 80.f : 0.f);
+    if (!b.walking && d > startCm) b.walking = true;
+    if (b.walking && d < stopCm) b.walking = false;
     if (b.walking) {
-        const FVector back = Fwd(face.Yaw);
-        const FVector goal{himFeet.X - back.X * kClapBehindCm, himFeet.Y - back.Y * kClapBehindCm, himFeet.Z};
-        Walk(b, goal, d > kClapRunCm ? kClapRunSpeed : kClapSpeed, dt, now, false);
-        SetClip(b, kCMove);
+        const FVector goal{himFeet.X - back.X * behind, himFeet.Y - back.Y * behind, himFeet.Z};
+        if (loader) {
+            Walk(b, goal, kLoaderFollowSpeed, dt, now, true);
+            if (!b.turning) SetClip(b, kLWalk);
+        } else {
+            Walk(b, goal, d > kClapRunCm ? kClapRunSpeed : kClapSpeed, dt, now, false);
+            SetClip(b, kCMove);
+        }
         OpenDoors(b, now);
         return;
     }
-    SetClip(b, kCIdle);
+    if (loader) {
+        if (b.turning) { b.turning = false; HostCue(b, kCueServoDown); }
+        if (b.clip != kLSignal) SetClip(b, kLIdle);
+    } else {
+        SetClip(b, kCIdle);
+    }
     const float diff = WrapDeg(YawTo(b.pos, himFeet) - b.yaw);
-    b.yaw = WrapDeg(b.yaw + std::clamp(diff, -180.f * dt, 180.f * dt));
-    if (b.nextLine == 0) b.nextLine = now + Roll(kIdleLineMinMs, kIdleLineMaxMs);
-    if (now >= b.nextLine) {
-        b.nextLine = now + Roll(kIdleLineMinMs, kIdleLineMaxMs);
-        HostLine(b, kSceneIdle);
+    b.yaw = WrapDeg(b.yaw + std::clamp(diff, -(loader ? 60.f : 180.f) * dt, (loader ? 60.f : 180.f) * dt));
+    // the CL4P unit's Jack / CL4P exchanges, every few minutes while it follows its buyer
+    if (!loader && b.leader == b.owner && d < 1000.f) {
+        if (b.nextLine == 0) b.nextLine = now + Roll(kIdleLineMinMs, kIdleLineMaxMs);
+        if (now >= b.nextLine) {
+            b.nextLine = now + Roll(kIdleLineMinMs, kIdleLineMaxMs);
+            QueueScene(b, kSCIdle, true, now);
+        }
     }
 }
 
@@ -522,26 +697,15 @@ void BuildRing(Bot& b) {
                                                                                                    : "a ring round its pod");
 }
 
-void BrainLoader(Bot& b, float dt, int64_t now) {
-    if (now < b.busyUntil) return;   // unboxing
-    if (b.nextBark == 0) b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
-    if (b.nextServo == 0) b.nextServo = now + Roll(kServoMinMs, kServoMaxMs);
-    if (now >= b.nextBark) {
-        b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
-        HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
-    }
-    if (b.ring.size() < 2) {   // nowhere to walk: it stands guard and signals now and then
-        if (now >= b.pauseUntil) {
-            const bool sig = Roll(1, 100) <= kSignalPct;
-            SetClip(b, sig ? kLSignal : kLIdle);
-            if (sig) HostCue(b, kCueSignal);
-            b.pauseUntil = now + (sig ? kSignalMs : Roll(kPauseMinMs * 3, kPauseMaxMs * 3));
-        }
+void Patrol(Bot& b, float dt, int64_t now) {
+    if (b.ring.size() < 2) {   // nowhere to walk
+        StandGuard(b, now);
         return;
     }
     if (now < b.pauseUntil) return;
     if (b.clip == kLIdle || b.clip == kLSignal || b.clip == kLUnbox) SetClip(b, kLWalk);
     const bool there = Walk(b, b.ring[b.wp], kLoaderSpeed, dt, now, true);
+    b.walking = true;
     if (!b.turning) SetClip(b, kLWalk);
     if (b.clip == kLWalk && now >= b.nextServo) {
         b.nextServo = now + Roll(kServoMinMs, kServoMaxMs);
@@ -550,11 +714,43 @@ void BrainLoader(Bot& b, float dt, int64_t now) {
     if (there) {
         b.wp = (b.wp + 1) % b.ring.size();
         b.nav = Nav{};
+        b.walking = false;
         const bool sig = Roll(1, 100) <= kSignalPct;
         SetClip(b, sig ? kLSignal : kLIdle);
         if (sig) HostCue(b, kCueSignal);
         b.pauseUntil = now + (sig ? kSignalMs : Roll(kPauseMinMs, kPauseMaxMs));
     }
+}
+
+void BrainLoader(Bot& b, float dt, int64_t now) {
+    if (now < b.busyUntil) return;   // unboxing
+    if (b.nextBark == 0) b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
+    if (b.nextServo == 0) b.nextServo = now + Roll(kServoMinMs, kServoMaxMs);
+    if (now >= b.nextBark) {
+        b.nextBark = now + Roll(kBarkMinMs, kBarkMaxMs);
+        HostCue(b, kCueBark, static_cast<uint8_t>(Roll(0, 3)));
+    }
+    switch (b.mode) {
+    case N::kJackCmdFollow: Follow(b, dt, now); break;
+    case N::kJackCmdStay:   StandGuard(b, now); break;
+    default:                Patrol(b, dt, now); break;
+    }
+}
+
+void BrainClaptrap(Bot& b, float dt, int64_t now) {
+    if (now < b.busyUntil) return;   // the arrival dance
+    // its buyer gone a minute (left the game, or down): it says bye and digistructs away
+    if (!BodyOf(b.owner)) {
+        if (b.ownerGoneAt == 0) b.ownerGoneAt = now;
+    } else {
+        b.ownerGoneAt = 0;
+    }
+    if (b.mode == N::kJackCmdStay) {
+        b.walking = false;
+        SetClip(b, kCIdle);
+        return;
+    }
+    Follow(b, dt, now);
 }
 
 void Reveal(Bot& b, int64_t now, bool host) {
@@ -564,15 +760,17 @@ void Reveal(Bot& b, int64_t now, bool host) {
         FVector at{};
         float yaw = 0.f;
         if (coop::moonshot::ExitPlace(b.id, &at, &yaw)) { b.pos = at; b.yaw = yaw; }
+        b.leader = b.owner;
         if (b.item == N::kJackItemLoader) {
+            b.mode = N::kJackCmdPatrol;
             SetClip(b, kLUnbox);
             b.busyUntil = now + static_cast<int64_t>(kLoaderClips[kLUnbox].seconds * 1000.f);
             b.dieAt = now + static_cast<int64_t>(kLoaderLifeMin) * 60000;
             BuildRing(b);
         } else {
+            b.mode = N::kJackCmdFollow;
             SetClip(b, kCDance);
             b.busyUntil = now + static_cast<int64_t>(kClapClips[kCDance].seconds * 1000.f);
-            HostLine(b, kSceneArrive);
         }
     }
     b.target = b.pos;
@@ -584,6 +782,10 @@ void Remove(uint32_t id, bool destroyed) {
     for (auto it = g_bots.begin(); it != g_bots.end(); ++it) {
         if (it->id != id) continue;
         if (it->revealed) coop::moonshot::Digistruct(it->pos);
+        if (g_wheelBot == id) {
+            HV::WorldStop(kWheelChannel);
+            g_wheelBot = 0;
+        }
         JA::Kill(it->copy);
         UE_LOGI("hyperion_bots: %s %u %s", ItemName(it->item), id, destroyed ? "destroyed" : "gone");
         g_bots.erase(it);
@@ -595,7 +797,219 @@ void ClearAll(const char* why) {
     if (!g_bots.empty()) UE_LOGI("hyperion_bots: %zu bots gone (%s)", g_bots.size(), why);
     for (Bot& b : g_bots) JA::Kill(b.copy);
     g_bots.clear();
+    g_says.clear();
+    if (g_wheelBot) HV::WorldStop(kWheelChannel);
+    g_wheelBot = 0;
     coop::moonshot::Clear();
+}
+
+// HOST: a bot leaves (End to every peer), after its farewell line is queued.
+void HostEnd(Bot& b) {
+    N::JackShopPayload p = PoseOf(b, N::kJackOpEnd);
+    p.result = 0;
+    Send(p);
+    Remove(b.id, false);
+}
+
+// ---- every peer: the CL4P unit's wheel loop and roll sounds ----
+
+void TickWheels() {
+    FVector me{};
+    const bool haveMe = E::TryGetActorLocation(JA::WorldCtx(), me);
+    const Bot* best = nullptr;
+    float bestD = kWheelHearCm;
+    for (Bot& b : g_bots) {
+        if (b.item != N::kJackItemClaptrap || !b.revealed) continue;
+        const bool rolling = b.clip == kCMove && b.copy.Live();
+        if (rolling != b.wasRolling) {   // the roll's start and stop servos, on every peer from the pose's clip
+            b.wasRolling = rolling;
+            const FVector at{b.pos.X, b.pos.Y, b.pos.Z + 40.f};
+            if (HV::WorldPlay(kClapChannel, kClapSfx, rolling ? HV::Event::Rage : HV::Event::Burst, -1, false, at.X, at.Y,
+                              at.Z, kClapRollGain, 0) >= 0)
+                HV::WorldRange(kClapChannel, kWheelRangeCm);
+        }
+        if (!rolling || !haveMe) continue;
+        const float d = std::hypot(Dist2D(me, b.pos), me.Z - b.pos.Z);
+        if (d < bestD) { bestD = d; best = &b; }
+    }
+    if (!best) {
+        if (g_wheelBot) {
+            HV::WorldStop(kWheelChannel);
+            g_wheelBot = 0;
+        }
+        return;
+    }
+    const FVector at{best->pos.X, best->pos.Y, best->pos.Z + 20.f};
+    if (g_wheelBot != best->id || !HV::WorldPlaying(kWheelChannel)) {
+        if (HV::WorldPlay(kWheelChannel, kClapSfx, HV::Event::SsjLoop, 0, false, at.X, at.Y, at.Z, kWheelGain,
+                          static_cast<uint32_t>(Roll(0, 9000))) >= 0) {
+            HV::WorldRange(kWheelChannel, kWheelRangeCm);
+            g_wheelBot = best->id;
+        }
+        return;
+    }
+    HV::WorldMove(kWheelChannel, at.X, at.Y, at.Z);
+}
+
+// ---- every peer: the hold-E radial (the Omega Kerfur's) ----
+
+constexpr uint32_t kVkE = 0x45, kVkEscape = 0x1B;
+constexpr unsigned kWmKeyDown = 0x0100, kWmKeyUp = 0x0101;
+enum : int { kKeyDown = 1, kKeyUp, kKeyEsc };
+std::mutex g_keyMu;
+std::vector<int> g_keys;
+std::atomic<uint32_t> g_aimA{0};
+std::atomic<bool> g_openA{false};
+std::atomic<bool> g_eHeld{false};
+uint32_t g_menuBot = 0;
+bool g_menuOpen = false;
+ue_wrap::FRotator g_menuBase{};
+float g_curX = 0.f, g_curY = 0.f;
+int g_menuSel = -1;
+std::mutex g_hudMu;
+MenuHud g_hud;
+uint32_t g_cmdSeq = 0;
+
+int Options(uint8_t item, int cmd[3], const char* name[3]) {
+    if (item == N::kJackItemLoader) {
+        cmd[0] = N::kJackCmdPatrol; name[0] = "Patrol";
+        cmd[1] = N::kJackCmdFollow; name[1] = "Follow";
+        cmd[2] = N::kJackCmdStay;   name[2] = "Stay";
+        return 3;
+    }
+    cmd[0] = N::kJackCmdFollow; name[0] = "Follow";
+    cmd[1] = N::kJackCmdStay;   name[1] = "Stay";
+    return 2;
+}
+const char* CmdName(uint8_t c) {
+    return c == N::kJackCmdPatrol ? "Patrol" : c == N::kJackCmdFollow ? "Follow" : c == N::kJackCmdStay ? "Stay" : "?";
+}
+
+// The bot under the crosshair within reach (0: none): the camera's ray past the bot's middle within its radius.
+uint32_t AimedBot() {
+    const FVector cam = E::GetCameraLocation();
+    const ue_wrap::FRotator r = E::GetCameraRotation();
+    const float cp = std::cos(r.Pitch * 3.14159265f / 180.f), sp = std::sin(r.Pitch * 3.14159265f / 180.f);
+    const FVector f{std::cos(r.Yaw * 3.14159265f / 180.f) * cp, std::sin(r.Yaw * 3.14159265f / 180.f) * cp, sp};
+    if (!std::isfinite(cam.X) || (cam.X == 0.f && cam.Y == 0.f && cam.Z == 0.f)) return 0;
+    uint32_t best = 0;
+    float bestT = kUseReachCm;
+    for (const Bot& b : g_bots) {
+        if (!b.revealed || !b.copy.Live() || b.mode == 0) continue;
+        const bool loader = b.item == N::kJackItemLoader;
+        const float half = loader ? kLoaderHalfCm : kClapHalfCm, rad = loader ? kLoaderRadiusCm : kClapRadiusCm;
+        const FVector c{b.pos.X, b.pos.Y, b.pos.Z + half};
+        const FVector v{c.X - cam.X, c.Y - cam.Y, c.Z - cam.Z};
+        const float t = v.X * f.X + v.Y * f.Y + v.Z * f.Z;
+        if (t <= 0.f || t > bestT + rad) continue;
+        const FVector q{v.X - f.X * t, v.Y - f.Y * t, v.Z - f.Z * t};
+        const float horiz = std::hypot(q.X, q.Y);
+        if (horiz > rad + 20.f || std::fabs(q.Z) > half + 10.f) continue;
+        bestT = t;
+        best = b.id;
+    }
+    return best;
+}
+
+void CloseRadial() {
+    g_menuOpen = false;
+    g_menuBot = 0;
+    g_menuSel = -1;
+    g_openA.store(false, std::memory_order_release);
+}
+
+void SendCommand(const Bot& b, uint8_t cmd) {
+    N::JackShopPayload p{};
+    p.op = N::kJackOpCommand;
+    p.id = b.id;
+    p.item = b.item;
+    p.cue = cmd;
+    p.seq = ++g_cmdSeq;
+    auto& reg = coop::players::Registry::Get();
+    p.slot = reg.LocalPeerId();
+    if (void* me = reg.Local(); me && R::IsLive(me)) {
+        FVector at{};
+        if (E::TryGetActorLocation(me, at)) { p.x = at.X; p.y = at.Y; p.z = at.Z; }
+    }
+    UE_LOGI("hyperion_bots: asks %s %u to %s", ItemName(b.item), b.id, CmdName(cmd));
+    if (IsHost()) {
+        OnCommand(p, reg.LocalPeerId());
+        return;
+    }
+    N::Session* s = Sess();
+    if (s && s->connected()) s->SendReliable(N::ReliableKind::JackShop, &p, sizeof(p));
+}
+
+void TickMenu() {
+    std::vector<int> keys;
+    {
+        std::lock_guard<std::mutex> lk(g_keyMu);
+        keys.swap(g_keys);
+    }
+    const bool alive = coop::players::Registry::Get().Local() != nullptr;
+    const uint32_t aim = alive && !g_menuOpen ? AimedBot() : 0;
+    g_aimA.store(aim, std::memory_order_release);
+    void* ctrl = alive ? E::GetController(coop::players::Registry::Get().Local()) : nullptr;
+    for (int k : keys) {
+        if (k == kKeyDown && !g_menuOpen && aim != 0 && ctrl) {
+            g_menuOpen = true;
+            g_menuBot = aim;
+            g_menuBase = E::GetControlRotation(ctrl);
+            g_curX = g_curY = 0.f;
+            g_menuSel = -1;
+            g_openA.store(true, std::memory_order_release);
+        } else if (k == kKeyUp && g_menuOpen) {
+            const Bot* b = Find(g_menuBot);
+            int cmd[3] = {};
+            const char* nm[3] = {};
+            if (b && g_menuSel >= 0 && g_menuSel < Options(b->item, cmd, nm)) SendCommand(*b, static_cast<uint8_t>(cmd[g_menuSel]));
+            CloseRadial();
+        } else if (k == kKeyEsc && g_menuOpen) {
+            CloseRadial();
+        }
+    }
+    const Bot* mb = g_menuOpen ? Find(g_menuBot) : nullptr;
+    if (g_menuOpen && (!mb || !alive || !ctrl || !mb->copy.Live())) {
+        CloseRadial();
+        mb = nullptr;
+    }
+    int cmd[3] = {};
+    const char* nm[3] = {};
+    int n = 0;
+    if (mb) {   // the mouse picks a slice while the view holds still (VotV's radial)
+        n = Options(mb->item, cmd, nm);
+        const ue_wrap::FRotator now = E::GetControlRotation(ctrl);
+        g_curX += WrapDeg(now.Yaw - g_menuBase.Yaw);
+        g_curY -= WrapDeg(now.Pitch - g_menuBase.Pitch);
+        const float len = std::hypot(g_curX, g_curY);
+        if (len > kPickMaxDeg) { g_curX *= kPickMaxDeg / len; g_curY *= kPickMaxDeg / len; }
+        E::SetControlRotation(ctrl, g_menuBase);
+        if (std::hypot(g_curX, g_curY) > kPickDeadDeg) {
+            float ang = std::atan2(g_curX, -g_curY) * 180.f / 3.14159265f;   // 0 up, clockwise
+            if (ang < 0.f) ang += 360.f;
+            const float slice = 360.f / static_cast<float>(n);
+            g_menuSel = static_cast<int>(std::floor((ang + slice * 0.5f) / slice)) % n;
+        }
+    }
+    MenuHud h;
+    const Bot* show = mb ? mb : (aim ? Find(aim) : nullptr);
+    h.aim = aim != 0;
+    h.open = mb != nullptr;
+    if (show) {
+        std::snprintf(h.name, sizeof(h.name), "%s", ItemName(show->item));
+        n = Options(show->item, cmd, nm);
+        h.count = n;
+        for (int i = 0; i < n; ++i) {
+            std::snprintf(h.opts[i], sizeof(h.opts[i]), "%s", nm[i]);
+            h.cmd[i] = cmd[i];
+        }
+        h.mode = show->mode;
+    }
+    h.sel = mb ? g_menuSel : -1;
+    h.cx = g_curX / kPickMaxDeg;
+    h.cy = g_curY / kPickMaxDeg;
+    std::lock_guard<std::mutex> lk(g_hudMu);
+    g_hud = h;
 }
 
 }  // namespace
@@ -607,12 +1021,30 @@ uint32_t HostDrop(uint8_t item, uint8_t owner, const FVector& land, float yaw) {
     b.id = g_nextId++;
     b.item = item;
     b.owner = owner;
+    b.leader = owner;
     b.t0 = NowMs();
     b.pos = b.land = land;
     b.yaw = b.landYaw = yaw;
     HV::WorldWarm(kSfx);
+    HV::WorldWarm(kClapSfx);
     coop::moonshot::Begin(b.id, land, yaw, 0);
     Send(DropOf(b, land, yaw));
+    // Jack's call-down now and his landing line at the impact; the first ever of each (per save) has its own scene.
+    const bool loader = item == N::kJackItemLoader;
+    const uint8_t first = loader ? kSLFirst : kSCFirst;
+    const char* key = loader ? "hj_loader_first" : "hj_clap_first";
+    const int64_t land_at = b.t0 + coop::moonshot::kFallMs;
+    if (!coop::story_once::Done(key) && SceneRows(first) > 0) {
+        coop::story_once::Mark(key);
+        const uint32_t g = ++g_group;
+        QueueOrder(b, first, 1, b.t0, g);         // the call-down
+        QueueOrder(b, first, 2, land_at, g);      // on landing
+        if (!loader) QueueOrder(b, first, 3, land_at, g);   // the CL4P unit's reply
+        UE_LOGI("hyperion_bots: %s -- the first-ever lines (%s)", ItemName(item), kScenes[first]);
+    } else {
+        QueueScene(b, loader ? kSLCall : kSCCall, false, b.t0);
+        QueueScene(b, loader ? kSLLand : kSCLand, false, land_at);
+    }
     g_bots.push_back(b);
     UE_LOGI("hyperion_bots: %s %u for slot %u by Moonshot to (%.0f, %.0f, %.0f)", ItemName(item), b.id,
             static_cast<unsigned>(owner), land.X, land.Y, land.Z);
@@ -626,11 +1058,56 @@ int CountOwned(uint8_t item, uint8_t owner) {
     return n;
 }
 
+void OnCommand(const N::JackShopPayload& p, int senderSlot) {
+    if (!IsHost() || senderSlot < 0 || senderSlot >= coop::players::kMaxPeers) return;
+    Bot* b = Find(p.id);
+    const char* why = nullptr;
+    void* body = BodyOf(senderSlot);
+    FVector at{};
+    int cmd[3] = {};
+    const char* nm[3] = {};
+    bool has = false;
+    if (b)
+        for (int i = 0, n = Options(b->item, cmd, nm); i < n; ++i) has = has || cmd[i] == p.cue;
+    if (!b || !b->revealed) why = "no such bot";
+    else if (!has) why = "not a command it has";
+    if (!why && (!body || !E::TryGetActorLocation(body, at) ||
+                 std::hypot(Dist2D(at, b->pos), at.Z - (b->pos.Z + 90.f)) > kCmdReachCm))
+        why = "out of reach";
+    if (why) {
+        UE_LOGI("hyperion_bots: HOST refuses slot %d's command %s (%s)", senderSlot, CmdName(p.cue), why);
+        return;
+    }
+    const int64_t now = NowMs();
+    const uint8_t was = b->mode;
+    b->mode = p.cue;
+    if (p.cue == N::kJackCmdFollow) b->leader = static_cast<uint8_t>(senderSlot);
+    b->nav = Nav{};
+    b->walking = false;
+    b->pauseUntil = 0;
+    b->busyUntil = 0;
+    if (p.cue == N::kJackCmdPatrol) BuildRing(*b);
+    HostCue(*b, kCueServoUp);
+    b->nextPose = 0;   // the new mode goes out at once
+    const bool loader = b->item == N::kJackItemLoader;
+    const uint8_t scene = loader ? (p.cue == N::kJackCmdPatrol ? kSLPatrol : p.cue == N::kJackCmdFollow ? kSLFollow : kSLStay)
+                                 : (p.cue == N::kJackCmdFollow ? kSCFollow : kSCStay);
+    QueueScene(*b, scene, !loader, now);
+    UE_LOGI("hyperion_bots: HOST %s %u: %s -> %s by slot %d", ItemName(b->item), b->id, CmdName(was), CmdName(p.cue),
+            senderSlot);
+}
+
 void OnWire(const N::JackShopPayload& p) {
     if (IsHost()) return;   // the host's own bots are its brain's
     if (!std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z) || !std::isfinite(p.yaw)) return;
-    if (p.item != N::kJackItemClaptrap && p.item != N::kJackItemLoader) return;
     const FVector at{p.x, p.y, p.z};
+    if (p.op == N::kJackOpLine) {
+        FVector from = at;
+        if (const Bot* b = Find(p.id)) from = b->pos;
+        PlayLine(p.cue, p.cueArg, p.slot, from);
+        return;
+    }
+    if (p.item != N::kJackItemClaptrap && p.item != N::kJackItemLoader) return;
     switch (p.op) {
     case N::kJackOpDrop: {
         coop::moonshot::Begin(p.id, at, p.yaw, p.eventMs);
@@ -643,6 +1120,7 @@ void OnWire(const N::JackShopPayload& p) {
         b.pos = b.target = b.land = at;
         b.yaw = b.targetYaw = b.landYaw = p.yaw;
         HV::WorldWarm(kSfx);
+        HV::WorldWarm(kClapSfx);
         g_bots.push_back(b);
         return;
     }
@@ -657,6 +1135,8 @@ void OnWire(const N::JackShopPayload& p) {
             nb.pos = at;
             nb.yaw = p.yaw;
             nb.cueSeqPlayed = p.cueSeq;   // a joiner does not replay the last sound
+            HV::WorldWarm(kSfx);
+            HV::WorldWarm(kClapSfx);
             g_bots.push_back(nb);
             b = &g_bots.back();
         }
@@ -667,15 +1147,13 @@ void OnWire(const N::JackShopPayload& p) {
         }
         b->target = at;
         b->targetYaw = p.yaw;
+        b->mode = p.flags;
         SetClip(*b, p.clip);
         b->cue = p.cue;
         b->cueArg = p.cueArg;
         b->cueSeq = p.cueSeq;
         return;
     }
-    case N::kJackOpLine:
-        if (const Bot* b = Find(p.id)) PlayLine(*b, p.cue, p.cueArg);
-        return;
     case N::kJackOpEnd:
         Remove(p.id, p.result == 1);
         return;
@@ -689,12 +1167,20 @@ void Tick() {
     const float dt = g_lastTick ? std::clamp(static_cast<float>(now - g_lastTick) / 1000.f, 0.f, 0.1f) : 0.f;
     g_lastTick = now;
     coop::moonshot::Tick();
-    if (g_bots.empty()) return;
-    if (!JA::WorldCtx()) {
-        ClearAll("the world went");
+    const bool host = IsHost();
+    if (host) TickSays(now);
+    if (g_bots.empty()) {
+        if (g_menuOpen) CloseRadial();
+        g_aimA.store(0, std::memory_order_release);
+        std::lock_guard<std::mutex> lk(g_hudMu);
+        g_hud = MenuHud{};
         return;
     }
-    const bool host = IsHost();
+    if (!JA::WorldCtx()) {
+        ClearAll("the world went");
+        CloseRadial();
+        return;
+    }
     std::vector<uint32_t> ended;
     for (Bot& b : g_bots) {
         if (!b.revealed) {
@@ -709,6 +1195,7 @@ void Tick() {
                 Send(PoseOf(b, N::kJackOpPose));
             }
             if (b.dieAt != 0 && now >= b.dieAt) ended.push_back(b.id);
+            if (b.ownerGoneAt != 0 && now - b.ownerGoneAt >= kOwnerGoneMs) ended.push_back(b.id);
         } else {
             const float d = Dist2D(b.pos, b.target);
             if (d > kSnapCm || std::fabs(b.pos.Z - b.target.Z) > kSnapCm) {
@@ -729,21 +1216,25 @@ void Tick() {
     for (uint32_t id : ended) {
         Bot* b = Find(id);
         if (!b) continue;
-        if (b->item == N::kJackItemClaptrap) HostLine(*b, kSceneBye);
-        N::JackShopPayload p = PoseOf(*b, N::kJackOpEnd);
-        p.result = 0;
-        Send(p);
-        Remove(id, false);
+        QueueScene(*b, b->item == N::kJackItemLoader ? kSLGone : kSCBye, false, now);
+        UE_LOGI("hyperion_bots: %s %u leaves (%s)", ItemName(b->item), id,
+                b->item == N::kJackItemLoader ? "its 20 minutes ran out" : "its buyer is gone");
+        HostEnd(*b);
     }
+    TickWheels();
+    TickMenu();
 }
 
 void OnDisconnect() {
     // A host whose last client left: the session lives on, and so do its bots.
     if (N::Session* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
     ClearAll("the session ended");
+    CloseRadial();
     g_doors.clear();
     g_doorsAt = 0;
-    for (int& n : g_sceneRows) n = -1;
+    g_freeAt = 0;
+    g_rowsInit = false;
+    for (bool& b : g_sceneSaid) b = false;
 }
 
 void QueueConnectBroadcastForSlot(int slot) {
@@ -754,6 +1245,37 @@ void QueueConnectBroadcastForSlot(int slot) {
         if (b.revealed) Send(PoseOf(b, N::kJackOpPose), slot);
     }
     UE_LOGI("hyperion_bots: joiner slot %d told of %zu Hyperion bots", slot, g_bots.size());
+}
+
+bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam) {
+    if (msg != kWmKeyDown && msg != kWmKeyUp) return false;
+    const bool open = g_openA.load(std::memory_order_acquire);
+    int act = 0;
+    if (wParam == kVkE) {
+        if (msg == kWmKeyDown) {
+            const bool repeat = (lParam & (1 << 30)) != 0;
+            if (g_eHeld.load(std::memory_order_acquire) || open) return true;   // held: ours until it is let go
+            if (repeat || g_aimA.load(std::memory_order_acquire) == 0) return false;
+            if (!coop::input::input_owner::MayTakeKey(static_cast<unsigned>(wParam))) return false;
+            g_eHeld.store(true, std::memory_order_release);
+            act = kKeyDown;
+        } else {
+            if (!g_eHeld.exchange(false, std::memory_order_acq_rel)) return false;
+            act = kKeyUp;
+        }
+    } else if (wParam == kVkEscape && open) {
+        if (msg == kWmKeyUp) return true;
+        act = kKeyEsc;
+    }
+    if (act == 0) return false;
+    std::lock_guard<std::mutex> lk(g_keyMu);
+    if (g_keys.size() < 16) g_keys.push_back(act);
+    return true;
+}
+
+MenuHud GetMenuHud() {
+    std::lock_guard<std::mutex> lk(g_hudMu);
+    return g_hud;
 }
 
 }  // namespace coop::hyperion_bots

@@ -3,7 +3,7 @@
 // (ui/jack_echo_hud) with its sounds (bl2_echo.step<N>.wav: open, close, navigate, confirm, back, the vending buy and
 // no-money sounds), and the arrow keys and Enter pick and buy, paid with VotV's points:
 //
-//   CL4P-TP           60% of the game's own Omega Kerfur price (list_store), a constant when the row is not found
+//   CL4P unit         60% of the game's own Omega Kerfur price (list_store), a constant when the row is not found
 //   Hyperion Loader   a set price; patrols the base, no guns
 //
 // Each item has a short cooldown per buyer, and one of each may be out per buyer. The buy is the HOST's: a client's

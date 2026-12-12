@@ -52,7 +52,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-11 local build: 2914 -> 2915 (VegetaEvent: kVegOpCrater, the crater + smoke his rage blast leaves).
 // Kam 12-11 local build: 2915 -> 2916 (JackShop, kind byte 203 -- never assigned before: Handsome Jack's ECHO shop,
 // its Moonshot deliveries and the Hyperion bots they bring).
-inline constexpr uint16_t kProtocolVersion = 2916;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop
+// Kam 12-11 local build: 2916 -> 2917 (JackShop: kJackOpCommand, the bots' Omega-style Patrol / Follow / Stay menu; Pose
+// `flags` carries the bot's mode; Line carries its speaker's slot and place).
+inline constexpr uint16_t kProtocolVersion = 2917;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4678,12 +4680,21 @@ static_assert(sizeof(VegetaEventPayload) == 28, "VegetaEventPayload must be 28 b
 // `slot`) at x, y, z facing `yaw`, showing clip `clip`; `cue`/`cueArg` its newest sound, played once per new
 // `cueSeq`; `amount` its seconds left (0: no limit). Line (host to all): bot `id` says chatter.tsv row `cueArg` of
 // CL4P-TP scene `cue`. End (host to all): bot or pod `id` is gone (`result` 1: destroyed, 0: timed out or left).
+// Since 2917: Pose `flags` is the bot's mode (kJackCmd*). Line: scene `cue` of hyperion_bots' HJ_* list, row `cueArg`,
+// the buyer `slot` (a JACK row speaks from his body), x, y, z the bot's place (any other row speaks there). Command
+// (client to host; the host's own goes straight in): bot `id` is told `cue` (kJackCmd*) by the sender, whose feet are at
+// x, y, z; any player in reach may command, as with the Omega Kerfur.
 inline constexpr uint8_t kJackOpBuy    = 1;
 inline constexpr uint8_t kJackOpResult = 2;
 inline constexpr uint8_t kJackOpDrop   = 3;
 inline constexpr uint8_t kJackOpPose   = 4;
 inline constexpr uint8_t kJackOpLine   = 5;
 inline constexpr uint8_t kJackOpEnd    = 6;
+inline constexpr uint8_t kJackOpCommand = 7;
+// Command's `cue` and Pose's `flags`: the Loader takes all three, the CL4P unit Follow and Stay.
+inline constexpr uint8_t kJackCmdPatrol = 1;
+inline constexpr uint8_t kJackCmdFollow = 2;
+inline constexpr uint8_t kJackCmdStay   = 3;
 // The stock, in the menu's order.
 inline constexpr uint8_t kJackItemClaptrap = 1;   // CL4P-TP: follows its buyer, opens doors, talks
 inline constexpr uint8_t kJackItemLoader   = 2;   // a Hyperion Loader, no guns: patrols the base
@@ -4705,7 +4716,7 @@ struct JackShopPayload {
     uint8_t  clip;      // 1 -- Pose: the clip shown
     uint8_t  cue;       // 1 -- Pose: the sound cue; Line: the scene
     uint8_t  cueArg;    // 1 -- the cue's take; Line: the row's order
-    uint8_t  flags;     // 1 -- reserved, 0
+    uint8_t  flags;     // 1 -- Pose: the bot's mode (kJackCmd*); else 0
     uint32_t id;        // 4 -- the pod / bot
     uint32_t seq;       // 4 -- the requester's counter, echoed
     int32_t  price;     // 4 -- Result: points spent

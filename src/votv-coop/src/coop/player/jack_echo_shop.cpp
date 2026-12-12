@@ -61,11 +61,11 @@ constexpr float kUiGain = 0.8f;
 const wchar_t* const kOmegaRows[] = {L"kerfurOmega", L"kerfur_omega", L"omegaKerfur", L"kerfurO", L"omega_kerfur",
                                      L"kerfurOmega_C", L"omega"};
 constexpr int kOmegaFallback = 2500;    // GUESS
-constexpr int kClapPct = 60;            // CL4P-TP: 60% of the Omega
+constexpr int kClapPct = 60;            // the CL4P unit: 60% of the Omega
 constexpr int kLoaderPrice = 900;       // GUESS: Kam to tune
 struct ItemDef { uint8_t id; const char* name; const char* blurb; int cooldownS; };
 constexpr ItemDef kItems[] = {
-    {N::kJackItemClaptrap, "CL4P-TP", "Follows you, opens doors, never shuts up.", 120},
+    {N::kJackItemClaptrap, "Hyperion CL4P Unit", "A generic CL4P. Follows you, opens doors, never shuts up.", 120},
     {N::kJackItemLoader, "Hyperion Loader", "Patrols the base for 20 minutes. No guns.", 60},
 };
 constexpr int kItemCount = static_cast<int>(sizeof(kItems) / sizeof(kItems[0]));
@@ -148,7 +148,7 @@ int OmegaPrice() {
     g_omega = kOmegaFallback;
     if (!g_priceLogged) {
         g_priceLogged = true;
-        UE_LOGW("jack_echo_shop: no Omega Kerfur row in list_store under any known key -- CL4P-TP priced from a "
+        UE_LOGW("jack_echo_shop: no Omega Kerfur row in list_store under any known key -- the CL4P unit priced from a "
                 "fallback Omega of %d (GUESS)", kOmegaFallback);
     }
     return g_omega;
@@ -407,6 +407,8 @@ void Install(N::Session* s) {
 }
 
 bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam) {
+    // the bots' hold-E radial, for every player (any hero), before the shop's own keys
+    if (coop::hyperion_bots::OnKey(msg, wParam, lParam)) return true;
     if (msg != WM_KEYDOWN || !g_isJack.load(std::memory_order_acquire)) return false;
     const bool repeat = (lParam & (1 << 30)) != 0;
     const bool open = g_openFlag.load(std::memory_order_acquire);
@@ -489,6 +491,9 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
         break;
     case N::kJackOpResult:
         if (!host) ApplyResult(p);
+        break;
+    case N::kJackOpCommand:
+        if (host) coop::hyperion_bots::OnCommand(p, senderSlot);
         break;
     case N::kJackOpDrop:
     case N::kJackOpPose:

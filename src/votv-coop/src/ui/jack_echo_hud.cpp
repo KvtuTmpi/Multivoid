@@ -8,6 +8,7 @@
 #include "ui/jack_echo_hud.h"
 
 #include "coop/player/jack_echo_shop.h"
+#include "coop/world/hyperion_bots.h"
 #include "ui/fonts.h"
 #include "ui/overlay_backend.h"
 #include "ui/scale.h"
@@ -16,6 +17,7 @@
 
 #include <algorithm>
 #include <cfloat>
+#include <cmath>
 #include <cstdio>
 #include <string>
 
@@ -87,14 +89,65 @@ constexpr ImU32 kYellow = IM_COL32(255, 214, 64, 255);
 constexpr ImU32 kInk = IM_COL32(20, 14, 0, 255);
 constexpr ImU32 kCream = IM_COL32(240, 230, 200, 255);
 
+// The Hyperion bots' hold-E radial (coop/world/hyperion_bots), after VotV's own interaction radial (the Omega
+// Kerfur's): a ring round the crosshair cut into one slice per command, the picked slice lit, the bot's present mode
+// marked, its name in the middle. Not hold: the bot's name and the E hint under the crosshair.
+void DrawBotMenu() {
+    const coop::hyperion_bots::MenuHud m = coop::hyperion_bots::GetMenuHud();
+    if (!m.aim && !m.open) return;
+    const ImGuiIO& io = ImGui::GetIO();
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    const ImVec2 c(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f);
+    if (!m.open) {
+        char hint[64];
+        std::snprintf(hint, sizeof(hint), "%s   [hold E]", m.name);
+        const float fs = S(17.f);
+        const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, hint);
+        Text(dl, fs, ImVec2(c.x - ts.x * 0.5f, c.y + S(28.f)), IM_COL32(235, 235, 235, 235), hint);
+        return;
+    }
+    const int n = std::max(1, std::min(3, m.count));
+    const float r0 = S(62.f), r1 = S(150.f), pi = 3.14159265f;
+    const float slice = 2.f * pi / static_cast<float>(n);
+    const float gap = 0.035f;
+    for (int i = 0; i < n; ++i) {   // slice i is centred at i * slice, 0 straight up, clockwise
+        const float mid = -pi * 0.5f + i * slice;
+        const float a0 = mid - slice * 0.5f + gap, a1 = mid + slice * 0.5f - gap;
+        const bool sel = i == m.sel;
+        dl->PathClear();
+        dl->PathArcTo(c, r1, a0, a1, 32);
+        dl->PathArcTo(c, r0, a1, a0, 32);
+        dl->PathFillConcave(sel ? IM_COL32(235, 235, 235, 215) : IM_COL32(12, 12, 12, 165));
+        dl->PathClear();
+        dl->PathArcTo(c, r1, a0, a1, 32);
+        dl->PathArcTo(c, r0, a1, a0, 32);
+        dl->PathStroke(IM_COL32(235, 235, 235, sel ? 255 : 120), std::max(1.f, S(1.5f)), ImDrawFlags_Closed);
+        const float rm = (r0 + r1) * 0.5f;
+        const ImVec2 at(c.x + std::cos(mid) * rm, c.y + std::sin(mid) * rm);
+        const float fs = S(19.f);
+        const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, m.opts[i]);
+        Text(dl, fs, ImVec2(at.x - ts.x * 0.5f, at.y - ts.y * 0.5f), sel ? IM_COL32(15, 15, 15, 255) : IM_COL32(235, 235, 235, 255),
+             m.opts[i], !sel);
+        if (m.cmd[i] == m.mode)   // the mode it is in now
+            dl->AddCircleFilled(ImVec2(at.x, at.y + ts.y * 0.5f + S(8.f)), S(3.f), sel ? IM_COL32(15, 15, 15, 255) : kYellow);
+    }
+    const float fs = S(14.f);
+    const ImVec2 ts = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, m.name);
+    Text(dl, fs, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), IM_COL32(235, 235, 235, 230), m.name);
+    // the mouse's pick, a dot pulled from the middle toward the slice
+    dl->AddCircleFilled(ImVec2(c.x + m.cx * (r0 - S(10.f)), c.y + m.cy * (r0 - S(10.f))), S(3.5f), IM_COL32(235, 235, 235, 230));
+}
+
 }  // namespace
 
 bool Active() {
     const coop::jack_echo_shop::Hud h = coop::jack_echo_shop::GetHud();
-    return h.open || h.statusS > 0.f;
+    const coop::hyperion_bots::MenuHud m = coop::hyperion_bots::GetMenuHud();
+    return h.open || h.statusS > 0.f || m.aim || m.open;
 }
 
 void Draw() {
+    DrawBotMenu();
     const coop::jack_echo_shop::Hud h = coop::jack_echo_shop::GetHud();
     if (!h.open && h.statusS <= 0.f) return;
     const ImGuiIO& io = ImGui::GetIO();

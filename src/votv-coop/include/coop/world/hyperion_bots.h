@@ -1,16 +1,31 @@
 // coop/world/hyperion_bots.h -- the bots Handsome Jack buys from his ECHO shop (coop/player/jack_echo_shop, Kam
 // 12-11), each delivered by a Moonshot pod (coop/world/moonshot):
 //
-//   CL4P-TP ("a cheaper Omega Kerfur"): follows its buyer on the NavMesh, opens the unlocked doors in its way, catches
-//   up by digistruct when left far behind, and talks: chatter.tsv's CLAPTRAP_ARRIVE / _IDLE / _DOOR / _FOLLOW / _BYE
-//   rows (hero_chatter's table, Fish voice af83facc90a04e02bf102faec774724b), logged once per scene when it has none.
-//   It stays until the session ends. Not a reskinned kerfurOmega_C: the Omega's coop machinery (kerfur_entity,
-//   kerfur_convert, kerfur_command) is keyed on the game's own Kerfur identity, so CL4P-TP is its own host-driven copy.
+//   CL4P unit (Kam 12-11: "a cheaper Omega Kerfur"; "a Generic CL4P Model with its own retarded personality", not BL2's
+//   Claptrap): follows on the NavMesh, opens the unlocked doors in its way, catches up by digistruct when left far
+//   behind. BL2's own CL4P wheel foley loops while it rolls (bl2_clap.*). It stays until the session ends, or leaves
+//   when its buyer has been gone a minute. Not a reskinned kerfurOmega_C: the Omega's coop machinery (kerfur_entity,
+//   kerfur_convert, kerfur_command) is keyed on the game's own Kerfur identity, so it is its own host-driven copy.
 //
 //   Hyperion Loader ("an actual Loader bot that patrols with no guns"): walks the base's perimeter on the NavMesh
-//   between waypoints (or a ring round its pod away from the base), turns in place with BL2's turn clips, stops to
-//   signal, with its footsteps, servo whirrs and barks. It never attacks. It lasts kLoaderLifeMin minutes, then
-//   digistructs away.
+//   between waypoints (or a ring round where it was told to patrol, away from the base), turns in place with BL2's turn
+//   clips, stops to signal, with its footsteps, servo whirrs and barks. It never attacks. It lasts kLoaderLifeMin
+//   minutes, then digistructs away.
+//
+// THE MENU (Kam 12-11: "Loader for Patrol (Around Base), Follow, Stay / Clap, Follow, Stay (Just like Omega Kurfur
+// Options)"). Looking at a bot within reach and holding E opens a radial of its commands, as the Omega Kerfur's hold-E
+// radial does: the camera holds still and the mouse picks a slice, releasing E gives the command, Esc drops it. The
+// bot is not a VotV object (no int_objects interface), so the radial is the mod's own, drawn by ui/jack_echo_hud.
+// Any player may command a bot, as with the Omega; Follow follows whoever gave it. The host judges (in reach, a
+// command the bot has) and the mode rides the pose.
+//
+// HITBOXES: each copy carries a visitor_body capsule sized to its mesh (players bump it everywhere, props on the host).
+//
+// LINES (Fish project "Hero: Jack", chatter.tsv): HJ_LOADER_* and HJ_CLAP_* scenes, kept out of hero_chatter's own picks
+// (one player role each). A JACK row speaks from the buyer's body, any other row (CLAPTRAP, LOADER) from the bot.
+// FIRST scenes play once per save (story_once). One host queue, no overlap: a line waits for the last to end and for
+// hero_chatter / story_reactions / a story event to be quiet, and is dropped when held too long. A scene with no rows is
+// logged once.
 //
 // The HOST runs every bot's brain and sends each peer its pose about ten times a second (JackShop Pose: place, facing,
 // clip, newest sound cue), CL4P-TP's lines (Line) and a bot's end (End). Every peer shows its own copy, eased toward
@@ -39,8 +54,29 @@ int CountOwned(uint8_t item, uint8_t owner);
 // Every peer: a JackShop Drop / Pose / Line / End from the host.
 void OnWire(const coop::net::JackShopPayload& p);
 
+// HOST: a Command from peer `senderSlot` (or the host's own).
+void OnCommand(const coop::net::JackShopPayload& p, int senderSlot);
+
 void Tick();
 void OnDisconnect();
 void QueueConnectBroadcastForSlot(int slot);
+
+// The window thread's key hook (via jack_echo_shop::OnKey): E while a bot is aimed at, and Esc while the radial shows.
+// True swallows the key. Any thread.
+bool OnKey(unsigned msg, uintptr_t wParam, intptr_t lParam);
+
+// For ui/jack_echo_hud (render thread; a copy under a lock).
+struct MenuHud {
+    bool aim = false;           // a bot is in reach under the crosshair
+    bool open = false;          // the radial shows
+    char name[32] = {};         // the bot aimed at
+    int  count = 0;             // its commands
+    char opts[3][12] = {};
+    int  cmd[3] = {};           // kJackCmd* of each slice
+    int  sel = -1;              // the slice picked (-1: none yet)
+    int  mode = 0;              // the bot's mode now (kJackCmd*)
+    float cx = 0.f, cy = 0.f;   // the pick's direction, -1..1
+};
+MenuHud GetMenuHud();
 
 }  // namespace coop::hyperion_bots
