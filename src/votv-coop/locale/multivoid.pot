@@ -782,6 +782,10 @@ msgstr ""
 msgid "Economy"
 msgstr ""
 
+#: src/ui/player_tools_pane.cpp
+msgid "End Super Saiyan (test)"
+msgstr ""
+
 #: src/ui/chat_input.cpp
 msgid "Enter = send, Esc = close, Up/Down = history"
 msgstr ""
@@ -833,6 +837,14 @@ msgstr ""
 
 #: include/coop/config/config_registry_rows.inc
 msgid "Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his sanity drains twice as fast while no other player is near. On by default."
+msgstr ""
+
+#: src/ui/player_tools_pane.cpp
+msgid "Go Super Saiyan (test)"
+msgstr ""
+
+#: src/ui/player_tools_pane.cpp
+msgid "Goku (test)"
 msgstr ""
 
 #: src/ui/dev_menu.cpp

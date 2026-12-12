@@ -13,6 +13,7 @@
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
+#include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/gc_pin.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
@@ -26,6 +27,7 @@
 #include "ue_wrap/world/daynightcycle.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -188,6 +190,7 @@ Phase g_phase = Phase::None;
 int64_t g_phaseAt = 0;
 bool g_burstDone = false, g_loopDone = false;
 int g_usedDay = -1000;
+std::atomic<int> g_formPhaseSnap{0};   // FormPhase() as of the last Tick, for the F1 pane (render thread)
 bool g_combatSet = false, g_combatWas = false;
 // What Super Saiyan changed, put back when it ends, and the pawn it was changed on: a respawn or a level
 // change hands over a fresh pawn whose movement component carries the stock values again.
@@ -1604,11 +1607,10 @@ void WatchBlackscreen(int64_t t) {
 
 bool SaveReady() { return GameDay() != g_usedDay; }   // TryStartSave's own test
 
-// Today's save, if it is still there: the death is refused and the change begins. False when it was spent.
-bool TryStartSave(void* me, const char* why) {
-    const int day = GameDay();
-    if (day == g_usedDay) return false;        // today's save is spent
-    g_usedDay = day;
+// The change itself: rage, burst, Super Saiyan. `day` is the game day whose save it spends, or -1 for the F1 test
+// button (Kam 12-12), which spends nothing.
+void StartChange(void* me, const char* why, int day) {
+    if (day >= 0) g_usedDay = day;
     g_phase = Phase::Charging;
     g_phaseAt = NowMs();
     g_burstDone = false;
@@ -1625,7 +1627,15 @@ bool TryStartSave(void* me, const char* why) {
     g_blackLogged = false;
     StartBlackscreenWatch();   // before the disintegrate's 0.1 s Delay could have made one
     StopDisintegrate(me);
-    UE_LOGI("goku_quirks: Goku would have died (%s) -- refused; charging ki (game day %d's save)", why, day);
+    if (day >= 0) UE_LOGI("goku_quirks: Goku would have died (%s) -- refused; charging ki (game day %d's save)", why, day);
+    else UE_LOGI("goku_quirks: charging ki (%s) -- today's save untouched", why);
+}
+
+// Today's save, if it is still there: the death is refused and the change begins. False when it was spent.
+bool TryStartSave(void* me, const char* why) {
+    const int day = GameDay();
+    if (day == g_usedDay) return false;        // today's save is spent
+    StartChange(me, why, day);
     return true;
 }
 
@@ -1675,6 +1685,41 @@ int FormPhase() {
 }
 int64_t FormPhaseMs() { return g_phase == Phase::None ? 0 : NowMs() - g_phaseAt; }
 void HoldFallGuardUntil(int64_t untilMs) { g_fallGuardUntil = std::max(g_fallGuardUntil, untilMs); }
+
+bool LocalIsGokuCopy() { return coop::local_body::LocalSkinNameCopy().rfind("goku_kakarot_", 0) == 0; }
+int FormPhaseCopy() { return g_formPhaseSnap.load(std::memory_order_relaxed); }
+
+namespace {
+void TestStartNow() {
+    void* me = coop::players::Registry::Get().Local();
+    if (!me || !R::IsLive(me) || !IsGoku() || !Resolve(me)) return;
+    if (g_phase != Phase::None || coop::local_body::LocalSkinName() == kSsjSkin) return;
+    if (GetBit(me, g_o.deadByte, g_o.deadMask)) return;
+    StartChange(me, "F1 test button", -1);
+}
+
+void TestEndNow() {
+    if (g_phase == Phase::None) return;
+    void* me = coop::players::Registry::Get().Local();
+    if (!me || !R::IsLive(me) || !Resolve(me)) return;
+    if (g_phase == Phase::Charging) {   // as when the skin changes away mid-change: let him go
+        FreeFromGrab(me, g_freePending);
+        g_freePending = false;
+        SetBit(me, g_o.invincByte, g_o.invincMask, false);
+        SetMovement(me, 1);
+        coop::ki_fx::KiCharge(me, nullptr, false);
+        EndSsj(me, !g_burstDone);       // Power Down is the gold skin's clip: only once he wears it
+    } else {
+        if (g_phase == Phase::Grace) SetBit(me, g_o.invincByte, g_o.invincMask, false);
+        EndSsj(me, false);   // the time-up path
+    }
+    UE_LOGI("goku_quirks: Super Saiyan ended by the F1 test button");
+}
+}  // namespace
+
+void TestStartSsj() { ue_wrap::game_thread::Post([] { TestStartNow(); }); }
+void TestEndSsj() { ue_wrap::game_thread::Post([] { TestEndNow(); }); }
+
 CellHitScope::CellHitScope() { ++g_cellHitDepth; }
 CellHitScope::~CellHitScope() { --g_cellHitDepth; }
 
@@ -1843,6 +1888,7 @@ void Tick() {
     }
     // Death in Super Saiyan (the save is spent) ends it too.
     if (g_phase == Phase::Ssj && GetBit(me, g_o.deadByte, g_o.deadMask)) EndSsj(me, true);
+    g_formPhaseSnap.store(FormPhase(), std::memory_order_relaxed);
 }
 
 }  // namespace coop::goku_quirks

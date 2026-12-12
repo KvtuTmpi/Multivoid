@@ -624,6 +624,9 @@ msgstr "[[Each surface picks its own family; applies on the next frame.]]"
 msgid "Economy"
 msgstr "[[Economy]]"
 
+msgid "End Super Saiyan (test)"
+msgstr "[[End Super Saiyan (test)]]"
+
 msgid "Enter = send, Esc = close, Up/Down = history"
 msgstr "[[Enter = send, Esc = close, Up/Down = history]]"
 
@@ -663,6 +666,12 @@ msgstr "[[Gamemode:]]"
 
 msgid "Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his sanity drains twice as fast while no other player is near. On by default."
 msgstr "[[Give the heroes their debuffs and Handsome Jack his sale bonus: Goku gets hungry twice as fast, Miku hums at random where nearby players and creatures can hear her, and Jack earns 35 percent more from his sales but his sanity drains twice as fast while no other player is near. On by default.]]"
+
+msgid "Go Super Saiyan (test)"
+msgstr "[[Go Super Saiyan (test)]]"
+
+msgid "Goku (test)"
+msgstr "[[Goku (test)]]"
 
 #, c-format
 msgid "Graphics API: %s"

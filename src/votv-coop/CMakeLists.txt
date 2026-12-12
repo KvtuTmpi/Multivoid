@@ -239,6 +239,11 @@ target_include_directories(votv-coop PRIVATE include ${CMAKE_CURRENT_BINARY_DIR}
 # (docs/bytecode-fingerprint.md); a target with no generated table does not compile.
 target_compile_definitions(votv-coop PRIVATE
     "VOTVCOOP_FINGERPRINT_TABLE=\"ue_wrap/facts/fingerprints_${VOTVCOOP_GAME_TARGET}.inc\"")
+# Kam 12-12: the F1 "Go Super Saiyan (test)" / "End Super Saiyan (test)" buttons (Player tools > Myself). Test builds
+# only: off by default, so CI and release packs never carry them; a test build configures with
+# -DVOTVCOOP_DEV_SSJ_BUTTON=ON (kept in that build folder's CMakeCache until set OFF again).
+option(VOTVCOOP_DEV_SSJ_BUTTON "F1 Super Saiyan test buttons (test builds only)" OFF)
+target_compile_definitions(votv-coop PRIVATE "VOTVCOOP_DEV_SSJ_BUTTON=$<BOOL:${VOTVCOOP_DEV_SSJ_BUTTON}>")
 # The UE4SS mod-folder contract name (UE4SS_ARC WP-2 commit 3): the DLL ships
 # as Mods/Multivoid/dlls/main.dll. The versioned multivoid-<game>-<build>.dll
 # OUTPUT_NAME retired WITH its one consumer, the xinput proxy's scan -- the

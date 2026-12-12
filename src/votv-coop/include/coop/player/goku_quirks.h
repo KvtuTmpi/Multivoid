@@ -52,6 +52,16 @@ int64_t FormPhaseMs();
 // lands him safely), whatever his form then.
 void HoldFallGuardUntil(int64_t untilMs);
 
+// The F1 test buttons (Kam 12-12, test builds only: VOTVCOOP_DEV_SSJ_BUTTON). Any thread (the pane is the render
+// thread's). The local player wears goku_kakarot_*; FormPhase() as of the last Tick.
+bool LocalIsGokuCopy();
+int FormPhaseCopy();
+// Posted to the game thread: the real save's change (rage, burst, Super Saiyan for the full time, kit on), seen by
+// every peer as a real one; today's save is not spent. Nothing while a change is on, or he is not Goku or is dead.
+void TestStartSsj();
+// Posted to the game thread: ends the form through the normal end path (Power Down, back to plain Goku).
+void TestEndSsj();
+
 // Perfect Cell's hits (Kam 12-10) on the local player, while one of these is open around the verb (perfect_cell on
 // the host, player_hit for kPlayerHitCueCell): Add Player Damage skips the Super Saiyan 1/50 cut, and is held so
 // health stays at or above kCellHitFloor of the max -- except on plain Goku with today's save still there.

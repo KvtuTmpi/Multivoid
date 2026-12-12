@@ -15,6 +15,9 @@
 #include "coop/permissions/grants_core.h"
 #include "coop/session/local_grants.h"
 #include "l10n/l10n.h"
+#if VOTVCOOP_DEV_SSJ_BUTTON
+#include "coop/player/goku_quirks.h"
+#endif
 
 #include "imgui.h"
 
@@ -35,6 +38,24 @@ void RenderMyself() {
     ImGui::TextDisabled("%s", l10n::T("(Unstuck lifts you 1.5 m straight up)"));
     if (ImGui::Button(l10n::Label(l10n::T("Teleport to the Control Center"), "tp_control_center")))
         coop::cheats::self_teleport::ToControlCenter();
+
+#if VOTVCOOP_DEV_SSJ_BUTTON
+    // Kam 12-12 test buttons, test builds only (CMake option VOTVCOOP_DEV_SSJ_BUTTON, off by default): the real save's
+    // change without spending today's save, and its normal end. Only while he wears goku_kakarot_*.
+    if (coop::goku_quirks::LocalIsGokuCopy()) {
+        ImGui::SeparatorText(l10n::Label(l10n::T("Goku (test)"), "myself_goku_test"));
+        const int phase = coop::goku_quirks::FormPhaseCopy();
+        ImGui::BeginDisabled(phase != 0);
+        if (ImGui::Button(l10n::Label(l10n::T("Go Super Saiyan (test)"), "ssj_test_start")))
+            coop::goku_quirks::TestStartSsj();
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        ImGui::BeginDisabled(phase == 0);
+        if (ImGui::Button(l10n::Label(l10n::T("End Super Saiyan (test)"), "ssj_test_end")))
+            coop::goku_quirks::TestEndSsj();
+        ImGui::EndDisabled();
+    }
+#endif
 
     ImGui::SeparatorText(l10n::Label(l10n::T("Tools the host grants"), "myself_grants"));
     if (LG::Has(G::Projected::Freecam)) {
