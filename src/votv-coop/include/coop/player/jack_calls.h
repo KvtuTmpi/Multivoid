@@ -17,11 +17,15 @@
 //             JT_LOADER_DEAD / JT_LOADER_WIN row.
 //   MISSED    30 s with no answer: the disconnect tone, JT_MISSED (Jack, Tim's ears), then hyperion_bots' hunter EXP-Loader (host-owned, every
 //             peer sees it) comes for him. It dies first: DEAD. It blows up on him: WIN, and JT_LOADER_WIN about 3 s later.
-//   SCHEDULE  One call per in-game day while Tim is alone, at a random game time; the first ever in a save 2-5 minutes
-//             after a Jack first loads in. Never during a story event (hero_voice StoryActive) or sleep.
-//   RANT      Tim's peer alone (no wire, no answer): while Tim is alone and no call rings or runs, about one JT_RANT every
-//             15-25 in-game minutes -- the pickup, Jack's rant over the line bed (2D, Tim's ears), the hang-up. Never
-//             during a story event or sleep; a ring meanwhile gets "busy" and is tried again.
+//   SCHEDULE  (Kam 12-12 "back to normal", yamcha_visit's window roll) JT_FIRST on game day 10 at its hour (any later
+//             day when the save is past it), tried all that day while Tim is not alone. Then JT_CALL_1..10 in order, one
+//             per 7-day window from day 11: one roll a day, the chance rising (day+1)/7, certain on the window's last
+//             day; the call rings at its own hour (kCallHour, from its lines), tried for two hours while Tim is not
+//             alone. A missed call spends its window (or JT_FIRST's day). Never during a story event or sleep.
+//   RANT      Tim's peer alone (no wire, no answer), only once JT_FIRST has played (the host's CallState): one game day
+//             in ~3 (30%, never two days running) at a random hour, while Tim is alone and no call rings or runs -- the
+//             pickup, Jack's rant over the line bed (2D, Tim's ears), the hang-up. Never during a story event or sleep;
+//             a ring meanwhile gets "busy" and is tried again.
 //   TEST      VOTVCOOP_JACKCALL_TEST=1 on the HOST, read only by builds with VOTVCOOP_DEV_SSJ_BUTTON (test builds):
 //             15 s after a Jack skin is picked, every call in order (FIRST, CALL_1..10, again), 20 s after each one ends;
 //             a missed one sends the Loader and the next waits for it to end (then it leads with DEAD / WIN, and the
@@ -48,6 +52,10 @@ void OnReliable(const coop::net::JackShopPayload& p, int senderSlot);
 void HostLoaderEnded(uint8_t target, uint8_t lead);
 // HOST: some Tim's call rings or is in progress (Kam 12-12: other Hyperion lines wait, never talk over the Boss).
 bool HostCallBusy();
+// Any peer (Kam 12-12 "if Jack is talking it takes Priority"): some Tim's call rings or runs -- the host's own view, a
+// client's from the host's CallState (or its own call). hero_chatter, story_reactions, hyperion_bots, goku_kit's SS
+// lines and the visits (vegeta_drop, PK, teto_visit, yamcha_visit) wait while it is true; Cell and Buu do not. Game thread.
+bool CallBusy();
 
 // The Boss in the ECHO menu (this peer's own Jack).
 struct Boss {

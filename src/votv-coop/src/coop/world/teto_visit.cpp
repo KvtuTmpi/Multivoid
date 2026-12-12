@@ -24,6 +24,7 @@
 #include "coop/player/client_model.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -979,7 +980,8 @@ void TrackWorld(int64_t now) {
 
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-           coop::yamcha_visit::Active() || HV::StoryActive();
+           coop::yamcha_visit::Active() || HV::StoryActive() ||
+           coop::jack_calls::HostCallBusy();   // Kam 12-12: a Jack call rings or runs -- she comes after it
 }
 
 void PollTest(int64_t now) {
@@ -992,7 +994,9 @@ void PollTest(int64_t now) {
                                static_cast<long long>(kTestAfterMs / 1000));
     }
     if (!g_testEnv || !g_worldIn || g_testDone || now - g_worldInAt < kTestAfterMs) return;
-    if (coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active()) return;
+    if (coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
+        coop::jack_calls::HostCallBusy())
+        return;
     g_testDone = true;
     HostStart("VOTVCOOP_TETO_TEST");
 }

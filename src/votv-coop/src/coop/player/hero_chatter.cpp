@@ -17,6 +17,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -921,6 +922,12 @@ void HostRunConv(int64_t now) {
             return;
         }
     }
+    // Kam 12-12 "if Jack is talking it takes Priority": while a Jack call rings or runs, the scene's next line waits (a
+    // situation that came up meanwhile begins and waits too), and goes on after the call.
+    if (coop::jack_calls::HostCallBusy()) {
+        if (g_conv.nextAt < now) g_conv.nextAt = now;
+        return;
+    }
     while (g_conv.on && now >= g_conv.nextAt) {
         if (g_conv.next >= g_conv.steps.size()) {
             EndConv(now, "played out");
@@ -1018,7 +1025,8 @@ void Tick() {
     }
     if (now >= g_nextCheck) {
         g_nextCheck = now + kCheckMs;
-        if (RowOn() && !HV::StoryActive() && !coop::story_reactions::Busy()) {
+        // Kam 12-12: a Jack call rings or runs -- no casual scene starts (it is due again after the call).
+        if (RowOn() && !HV::StoryActive() && !coop::story_reactions::Busy() && !coop::jack_calls::HostCallBusy()) {
             HostBanter(now);
             HostSolos(now);
         }

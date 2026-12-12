@@ -108,17 +108,36 @@ constexpr int64_t kWinLineMs = 3000;         // JT_LOADER_WIN, after the blast
 constexpr float kHearCm = 3000.f;            // hero_chatter's: a subtitle within 30 m of the speaker
 constexpr float kDefaultRangeCm = 4800.f;    // the voice range when the row cannot be read (SVC's 48 blocks)
 // HOST
-constexpr int64_t kFirstMinMs = 120000, kFirstMaxMs = 300000;   // the first call in a save: 2-5 min after a Jack loads in
-constexpr int64_t kMinAfterLoadMs = 120000;  // a day's call: never in the first 2 minutes after he loads in
-constexpr int32_t kDayFromMin = 8 * 60, kDayUntilMin = 22 * 60;   // a day's call falls at a random game time in this window
+constexpr int64_t kMinAfterLoadMs = 120000;  // a call: never in the first 2 minutes after he loads in
+// Kam 12-12 "turn jack back to normal ... like Yamchas Schedule" + "First one happens day 10" (yamcha_visit's window roll):
+constexpr int32_t kFirstDay = 10;            // JT_FIRST: this game day (a save already past it: the next day it can)
+constexpr int32_t kWindowDays = 7;           // then one JT_CALL_N per 7-day window from day 11, the chance rising daily
+constexpr int32_t kTryForMin = 120;          // a JT_CALL_N's hour: tried for two game hours while Tim is not alone
+// The game hour each call rings at, by its Ring `cue` (0 JT_FIRST, N JT_CALL_N), read from its own lines
+// (hero_chatter\export_jack_tim_1 + _2 manifest.csv); 16:00 when nothing in them says when.
+constexpr int32_t kCallHour[] = {
+    16,   // JT_FIRST: "You land okay?" -- the drop-off check-in, afternoon (the default)
+    16,   // JT_CALL_1: "feeling good today", how many signals so far -- the default
+    14,   // JT_CALL_2: "just me and the... very quiet trees" -- out in the daylight
+    19,   // JT_CALL_3: "a whole crowd at your base", "this place is haunted" -- the evening, everyone in
+    3,    // JT_CALL_4: whispering, "something keeps walking around outside", "Night, Timothy" -- three in the morning
+    11,   // JT_CALL_5: firing a guy out of an airlock mid-workday -- Jack's office morning
+    16,   // JT_CALL_6: staring at a wall that should have a Vault Hunter's head -- the default
+    13,   // JT_CALL_7: "having a GREAT day", strangled a guy from accounting -- daytime, midday
+    17,   // JT_CALL_8: "the guy I didn't shoot today", where's my signal -- the end of his day
+    16,   // JT_CALL_9: Butt Stallion -- the default
+    16,   // JT_CALL_10: Tim asks him to stop the threats -- the default
+};
 constexpr int64_t kRetryMs = 60000;          // could not ring (busy, not alone): tried again after
 constexpr int64_t kCheckMs = 2000;
 constexpr int64_t kRingTimeoutMs = 60000;    // no answer nor miss from Tim's peer: dropped
 constexpr int64_t kCallTimeoutMs = 300000;   // an answered call never said Done: dropped
 constexpr int64_t kLoaderGraceMs = 10000;    // the Loader phase with no Loader out and no result: over (DEAD)
 constexpr int64_t kTestFirstMs = 15000, kTestGapMs = 20000;
-// Tim's peer: JT_RANT, Jack's one-off rant (no answer), while Tim is alone and no call rings or runs
-constexpr int32_t kRantMinGameMin = 15, kRantMaxGameMin = 25;   // one every 15-25 in-game minutes
+// Tim's peer: JT_RANT, Jack's one-off rant (no answer), while Tim is alone and no call rings or runs (Kam 12-12: "His quips
+// are random but should be rare still"): a 30% roll per game day, never two days running, at a random hour.
+constexpr int kRantPct = 30;
+constexpr int32_t kRantHourFrom = 6, kRantHourTo = 24;
 constexpr int64_t kTestRantMs = 60000;                          // test: one every ~60 s, between the calls
 
 int64_t NowMs() {
@@ -307,9 +326,16 @@ uint8_t g_postScene = 0;        // which one (kJtWin / kJtDead)
 bool g_wasJack = false;
 bool g_rant = false;            // a JT_RANT plays (its steps are queued)
 int g_lastRant = 0;
-int64_t g_rantDueMin = -1;      // the next rant, absolute game minutes (-1: not rolled)
+int32_t g_rantRollDay = -1;     // the game day the rant roll was made for
+int32_t g_rantHour = -1;        // today's rant hour (-1: none today, or said)
+int32_t g_lastRantDay = -100;   // the game day of the last rant (never two days running)
 int64_t g_rantDueMs = 0;        // test: the next rant, NowMs (0: not set)
 bool g_testSeen = false;        // a test ring reached this peer (the env is read on the host)
+// A client: the host's CallState (any Tim's call rings or runs; JT_FIRST has played), and when it last came.
+bool g_stBusy = false, g_stFirst = false;
+int64_t g_stAt = 0;
+constexpr int64_t kStateEveryMs = 10000, kStateStaleMs = 25000;
+bool FirstDone();   // JT_FIRST has played in this save (the host's story_once, a client's CallState)
 
 std::mutex g_bossMu;
 Boss g_boss;
@@ -443,17 +469,11 @@ void OnRing(const N::JackShopPayload& p) {
                           coop::chat_feed::Keep::Transient);
 }
 
-// The game time in minutes since day 0 (-1: unreadable).
-int64_t GameMinutes() {
-    int32_t h = 0, m = 0, day = 0;
-    if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, day)) return -1;
-    return static_cast<int64_t>(day) * 24 * 60 + h * 60 + m;
-}
-
 // JT_RANT: Jack leaves Tim a one-off rant now and then -- the pickup, the line bed under his row, the hang-up; 2D,
-// Tim's ears alone, no answer. Only while Tim is alone (nobody within the voice range), no call rings or runs and no
-// story event or sleep; the clock restarts after a call, a story event, sleep or a skin change. Test (a test ring seen
-// here, or the env on the host): every ~60 s between the calls, no alone rule (as the test rings).
+// Tim's ears alone, no answer. Only once JT_FIRST has played, while Tim is alone (nobody within the voice range), no
+// call rings or runs and no story event or sleep. One roll a game day (kRantPct, none the day after a rant) for a random
+// hour; from that hour it waits, for the rest of that day, until he is alone and free. Test (a test ring seen here, or
+// the env on the host): every ~60 s between the calls, no alone rule (as the test rings).
 void TickRant(int64_t now, bool jack, bool body) {
     if (g_rant) {
         if (StepsDone(now)) g_rant = false;
@@ -461,32 +481,37 @@ void TickRant(int64_t now, bool jack, bool body) {
     }
     const bool test = g_testSeen || TestMode();
     const bool busy = g_phase != kIdle || !g_steps.empty() || g_winAt != 0;
-    if (!jack || !body || HV::StoryActive() || ue_wrap::sleep::IsSleeping() || (busy && !test)) {
-        g_rantDueMin = -1;   // rolled again from the moment it may play
-        return;
-    }
+    if (!jack || !body || HV::StoryActive() || ue_wrap::sleep::IsSleeping() || (busy && !test)) return;
     if (busy || now < g_stepAt) return;
+    int32_t day = -1;
     if (test) {
         if (!g_rantDueMs) g_rantDueMs = now + kTestRantMs;
         if (now < g_rantDueMs) return;
     } else {
-        const int64_t gm = GameMinutes();
-        if (gm < 0) return;
-        if (g_rantDueMin < 0 || g_rantDueMin - gm > kRantMaxGameMin) {   // unrolled, or the clock went back (a load)
-            g_rantDueMin = gm + Roll(kRantMinGameMin, kRantMaxGameMin);
-            return;
+        if (!FirstDone()) return;
+        int32_t h = 0, m = 0;
+        if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, day)) return;
+        if (day != g_rantRollDay) {   // a new day (or a load): today's roll
+            g_rantRollDay = day;
+            g_rantHour = -1;
+            const bool yesterday = g_lastRantDay == day - 1;
+            if (!yesterday && Roll(1, 100) <= kRantPct)
+                g_rantHour = static_cast<int32_t>(Roll(kRantHourFrom, kRantHourTo - 1));
+            UE_LOGI("jack_calls: day %d -- %s", day,
+                    yesterday ? "no rant (one yesterday)" : g_rantHour >= 0 ? "Jack rants today" : "no rant today");
         }
-        if (gm < g_rantDueMin) return;
-        if (NearestOtherCm(LocalSlot()) < VoiceRangeCm()) return;   // someone near: when he is alone again
+        if (g_rantHour < 0 || h < g_rantHour) return;
+        if (NearestOtherCm(LocalSlot()) < VoiceRangeCm()) return;   // someone near: when he is alone again (today)
     }
     const int row = PickRow(kJtRant, g_lastRant);
     if (row <= 0) {   // no JT_RANT rows: nothing to say
-        g_rantDueMin = -1;
+        g_rantHour = -1;
         g_rantDueMs = now + kTestRantMs;
         return;
     }
     g_lastRant = row;
-    g_rantDueMin = -1;
+    g_rantHour = -1;
+    if (day >= 0) g_lastRantDay = day;
     g_rantDueMs = now + kTestRantMs;
     g_rant = true;
     HV::WorldWarm(kBlipSfx);
@@ -574,7 +599,6 @@ struct HostTim {
     uint8_t lead = N::kJackCallLeadNone;
     int64_t notBefore = 0;    // the next ring is not tried before
     int64_t nextCheck = 0;
-    int32_t day = -1, atMin = -1;   // today's call: the game day and minute it is due
     int testIdx = 0;
 };
 HostTim g_tim[kMaxPeers];
@@ -588,6 +612,18 @@ int CallCount() {
     }
     return g_callCount;
 }
+// The next big call's Ring `cue`: 0 JT_FIRST, then 1..10 JT_CALL_N in order, cycling.
+uint8_t NextCue() {
+    return !coop::story_once::Done("jt_first") ? 0 : static_cast<uint8_t>(CallCount() % kCalls + 1);
+}
+int32_t g_rollDay = -1;     // the game day today's window roll was made for
+bool g_rollHit = false;     // today is the window's call day
+// A JT_CALL_N's 7-day window (day 11 on), and the day within it.
+int32_t WindowOf(int32_t day) { return (day - kFirstDay - 1) / kWindowDays; }
+int32_t WindowDay(int32_t day) { return (day - kFirstDay - 1) % kWindowDays; }
+// The host's CallState: sent on a change and every kStateEveryMs.
+bool g_sentBusy = false, g_sentFirst = false, g_hostFirst = false;
+int64_t g_stateNext = 0, g_firstReadAt = 0;
 
 void SendToSlot(uint8_t slot, const N::JackShopPayload& p) {
     if (slot == LocalSlot()) {
@@ -597,29 +633,40 @@ void SendToSlot(uint8_t slot, const N::JackShopPayload& p) {
     Send(p, slot);
 }
 
+// The schedule (Kam 12-12, yamcha_visit's window roll): JT_FIRST on day kFirstDay from its hour, tried all that day
+// (a missed one: the next day); then one JT_CALL_N per kWindowDays window from the day after, one roll a day with the
+// chance (day in the window + 1) / kWindowDays -- certain on its last day -- ringing from the call's own hour for
+// kTryForMin game minutes. Not alone then: HostTick tries again every check within that span.
 bool RingDue(HostTim& t, int64_t now, bool test) {
     if (now < t.notBefore) return false;
     if (test) return true;
-    if (!coop::story_once::Done("jt_first")) return true;   // notBefore holds the 2-5 minutes
     if (now - t.since < kMinAfterLoadMs) return false;
     int32_t h = 0, m = 0, day = 0;
     if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, day)) return false;
-    if (coop::story_once::Done(("jt_day_" + std::to_string(day)).c_str())) return false;
     const int32_t cur = h * 60 + m;
-    if (t.day != day) {   // a new day: its call at a random game time still ahead
-        t.day = day;
-        const int32_t from = std::max(kDayFromMin, cur + 15);
-        t.atMin = from < kDayUntilMin ? static_cast<int32_t>(Roll(from, kDayUntilMin)) : 24 * 60;
-        UE_LOGI("jack_calls: HOST day %d's call for a Jack at %02d:%02d game time%s", day, t.atMin / 60, t.atMin % 60,
-                t.atMin >= 24 * 60 ? " (too late today: none)" : "");
+    if (!coop::story_once::Done("jt_first")) {
+        if (day < kFirstDay || coop::story_once::Done(("jt_day_" + std::to_string(day)).c_str())) return false;
+        return cur >= kCallHour[0] * 60;
     }
-    return cur >= t.atMin;
+    if (day <= kFirstDay) return false;
+    const int32_t w = WindowOf(day);
+    if (coop::story_once::Done(("jt_win_" + std::to_string(w)).c_str())) return false;
+    if (g_rollDay != day) {
+        g_rollDay = day;
+        const int pct = (WindowDay(day) + 1) * 100 / kWindowDays;
+        g_rollHit = Roll(1, 100) <= pct;
+        UE_LOGI("jack_calls: HOST day %d (window %d, %d%%) -- %s", day, w, pct,
+                g_rollHit ? "Jack calls today" : "no call today");
+    }
+    if (!g_rollHit) return false;
+    const int32_t at = kCallHour[NextCue()] * 60;
+    return cur >= at && cur < at + kTryForMin;
 }
 
 void HostRing(uint8_t slot, HostTim& t, int64_t now, bool test) {
     t.callId = ++g_callSeq;
     if (test) t.cue = static_cast<uint8_t>(t.testIdx % (kCalls + 1));
-    else t.cue = !coop::story_once::Done("jt_first") ? 0 : static_cast<uint8_t>(CallCount() % kCalls + 1);
+    else t.cue = NextCue();
     t.phase = kHRinging;
     t.phaseAt = now;
     N::JackShopPayload p{};
@@ -634,10 +681,32 @@ void HostRing(uint8_t slot, HostTim& t, int64_t now, bool test) {
     SendToSlot(slot, p);
 }
 
-// The day's call happened (answered or missed): no other ring that game day, in this save.
-void MarkDay() {
+// A call happened (answered or missed): no other ring that game day, and a JT_CALL_N spends its window, in this save.
+void MarkDay(uint8_t cue) {
     int32_t h = 0, m = 0, day = 0;
-    if (ue_wrap::daynightcycle::ReadTimeZ(h, m, day)) coop::story_once::Mark(("jt_day_" + std::to_string(day)).c_str());
+    if (!ue_wrap::daynightcycle::ReadTimeZ(h, m, day)) return;
+    coop::story_once::Mark(("jt_day_" + std::to_string(day)).c_str());
+    if (cue != 0 && day > kFirstDay) coop::story_once::Mark(("jt_win_" + std::to_string(WindowOf(day))).c_str());
+}
+
+// The CallState to every peer: on a change, and every kStateEveryMs (a joiner learns it).
+void HostState(int64_t now) {
+    if (now >= g_firstReadAt) {
+        g_firstReadAt = now + 2000;
+        g_hostFirst = coop::story_once::Done("jt_first");
+    }
+    const bool busy = HostCallBusy();
+    if (busy == g_sentBusy && g_hostFirst == g_sentFirst && now < g_stateNext) return;
+    if (busy != g_sentBusy) UE_LOGI("jack_calls: HOST a call %s -- the other lines %s", busy ? "is on" : "is over",
+                                    busy ? "wait" : "go on");
+    g_sentBusy = busy;
+    g_sentFirst = g_hostFirst;
+    g_stateNext = now + kStateEveryMs;
+    N::JackShopPayload p{};
+    p.op = N::kJackOpCallState;
+    p.result = busy ? 1 : 0;
+    p.cue = g_hostFirst ? 1 : 0;
+    Send(p, -1);
 }
 
 void HostTick(int64_t now) {
@@ -658,10 +727,10 @@ void HostTick(int64_t now) {
                 t.testIdx = testIdx;
                 if (loader) { t.phase = kHLoader; t.phaseAt = now; }
                 if (test) t.notBefore = now + kTestFirstMs;
-                else if (!coop::story_once::Done("jt_first")) t.notBefore = now + Roll(kFirstMinMs, kFirstMaxMs);
                 UE_LOGI("jack_calls: HOST slot %d is a Jack -- %s", i,
                         test ? "the test calls start in 15 s"
-                             : !coop::story_once::Done("jt_first") ? "his first call in 2-5 minutes" : "one call a game day");
+                             : !coop::story_once::Done("jt_first") ? "his first call on game day 10"
+                                                                   : "one call a 7-day window");
             } else {
                 t.jack = false;   // down, gone or another hero: no ring; a Loader out stays out (its end is still heard)
                 if (t.phase == kHRinging || t.phase == kHCall) t.phase = kHIdle;
@@ -687,6 +756,7 @@ void HostTick(int64_t now) {
         t.nextCheck = now + kCheckMs;
         if (!RingDue(t, now, test)) continue;
         if (HV::StoryActive() || ue_wrap::sleep::IsSleeping()) continue;
+        if (HostCallBusy()) continue;   // another Tim's call: one at a time
         if (!test && NearestOtherCm(i) < VoiceRangeCm()) continue;   // Tim must be alone when it starts
         HostRing(static_cast<uint8_t>(i), t, now, test);
     }
@@ -708,7 +778,7 @@ void HostReply(uint8_t slot, const N::JackShopPayload& p) {
         t.phaseAt = now;
         t.lead = N::kJackCallLeadNone;
         if (!test) {
-            MarkDay();
+            MarkDay(t.cue);
             if (t.cue == 0) {
                 coop::story_once::Mark("jt_first");
             } else {
@@ -722,7 +792,7 @@ void HostReply(uint8_t slot, const N::JackShopPayload& p) {
     case N::kJackCallReplyMissed:
         if (t.phase != kHRinging) return;
         UE_LOGI("jack_calls: HOST slot %u missed call %u -- the EXP-Loader", static_cast<unsigned>(slot), t.callId);
-        if (!test) MarkDay();
+        if (!test) MarkDay(t.cue);
         if (coop::hyperion_bots::HostSendHunter(slot) != 0) {
             t.phase = kHLoader;
             t.phaseAt = now;
@@ -768,7 +838,10 @@ void SetSession(N::Session* s) { g_session.store(s, std::memory_order_release); 
 void Tick() {
     const int64_t now = NowMs();
     TickTim(now);
-    if (IsHost()) HostTick(now);
+    if (IsHost()) {
+        HostTick(now);
+        HostState(now);
+    }
 }
 
 void OnDisconnect() {
@@ -778,10 +851,17 @@ void OnDisconnect() {
     for (int i = 0; i < kMaxPeers; ++i) RemoteRing(i, false);
     g_winAt = 0;
     g_testSeen = false;
-    g_rantDueMin = -1;
+    g_rantRollDay = g_rantHour = -1;
+    g_lastRantDay = -100;
     g_rantDueMs = 0;
     for (HostTim& t : g_tim) t = HostTim{};
     g_callCount = -1;
+    g_rollDay = -1;
+    g_rollHit = false;
+    g_stBusy = g_stFirst = false;
+    g_stAt = 0;
+    g_sentBusy = g_sentFirst = g_hostFirst = false;
+    g_stateNext = g_firstReadAt = 0;
     std::lock_guard<std::mutex> lk(g_bossMu);
     g_boss = Boss{};
 }
@@ -821,6 +901,13 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
             RemoteRing(p.slot, p.result != 0);
         }
         return;
+    case N::kJackOpCallState:
+        if (!host) {
+            g_stBusy = p.result != 0;
+            g_stFirst = p.cue != 0;
+            g_stAt = NowMs();
+        }
+        return;
     default:
         return;
     }
@@ -831,6 +918,18 @@ bool HostCallBusy() {
         if (t.phase == kHRinging || t.phase == kHCall) return true;
     return false;
 }
+
+bool CallBusy() {
+    if (IsHost()) return HostCallBusy();
+    if (g_phase != kIdle) return true;   // this peer's own call
+    return g_stBusy && NowMs() - g_stAt < kStateStaleMs;
+}
+
+namespace {
+bool FirstDone() {
+    return IsHost() ? g_hostFirst : g_stFirst;   // the host's: story_once, read every 2 s (HostState)
+}
+}  // namespace
 
 void HostLoaderEnded(uint8_t target, uint8_t lead) {
     if (target >= kMaxPeers) return;

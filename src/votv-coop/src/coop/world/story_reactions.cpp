@@ -15,6 +15,7 @@
 #include "coop/net/session.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/world/story_once.h"
@@ -996,6 +997,13 @@ void RunQueue(int64_t now) {
             continue;
         }
         if (now < r.dueAt) return;
+        // Kam 12-12: a Jack call rings or runs -- every queued reaction (the scares and the fight lines too) waits, its
+        // wait clock held so a long call never drops it, and plays after the call.
+        if (coop::jack_calls::HostCallBusy()) {
+            for (Reaction& q : g_queue)
+                if (q.dueAt < now) q.dueAt = now;
+            return;
+        }
         const bool held = now < g_freeAt || HC::Busy() || HV::StoryActive();
         if (held) {
             if (now - r.dueAt > kMaxWaitMs) {

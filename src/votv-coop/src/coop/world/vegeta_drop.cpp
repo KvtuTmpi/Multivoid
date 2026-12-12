@@ -39,6 +39,7 @@
 #include "coop/player/goku_quirks.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/ki_fx.h"
 #include "coop/player/local_body.h"
 #include "coop/player/player_hit.h"
@@ -3562,7 +3563,7 @@ void PollTest() {
                     : g_testEnv == 3 ? "nobody counts as coming: the 20 s wait, the throw and the blast"
                                      : "the save's scene");
     }
-    if (!g_testEnv || !g_worldIn || g_testDone) return;
+    if (!g_testEnv || !g_worldIn || g_testDone || coop::jack_calls::HostCallBusy()) return;
     const std::vector<Player> gokus = LiveGokus();   // first: DroneBay walks every object
     if (gokus.empty()) return;
     const Pt bay = DroneBay();
@@ -3586,7 +3587,7 @@ void PollPkTest(int64_t now) {
             UE_LOGI("vegeta_drop: VOTVCOOP_PK_TEST=1 -- Piccolo + Krillin come ~%lld s after each world load",
                     static_cast<long long>(kPkTestDelayMs / 1000));
     }
-    if (!g_pkTestEnv || !g_worldIn || g_pkTestDone || now < g_pkTestAt) return;
+    if (!g_pkTestEnv || !g_worldIn || g_pkTestDone || now < g_pkTestAt || coop::jack_calls::HostCallBusy()) return;
     g_pkTestDone = true;
     const std::vector<Player> gokus = LiveGokus();
     const Pt bay = DroneBay();
@@ -3600,7 +3601,8 @@ void PollPkTest(int64_t now) {
 void PollWeek() {
     // Update 7 stability: Teto's and Yamcha's visits are stories too (their lines and story priority would overlap his).
     if (!g_worldIn || !RowOn() || coop::perfect_cell::Active() || coop::majin_buu::Active() ||
-        coop::teto_visit::Active() || coop::yamcha_visit::Active())
+        coop::teto_visit::Active() || coop::yamcha_visit::Active() ||
+        coop::jack_calls::HostCallBusy())   // Kam 12-12: a Jack call rings or runs -- the visit (or PK's) comes after it
         return;
     int hour = -1;
     const int day = ReadDay(&hour);
@@ -3735,7 +3737,7 @@ void SecretTick(int64_t now) {
             g_secret = Secret{};
             return;
         }
-        if (coop::perfect_cell::Active() || g_c.active || HV::StoryActive()) {
+        if (coop::perfect_cell::Active() || g_c.active || HV::StoryActive() || coop::jack_calls::HostCallBusy()) {
             g_secret.quietSince = 0;
             return;
         }

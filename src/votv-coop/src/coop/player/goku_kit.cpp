@@ -18,6 +18,7 @@
 #include "coop/net/session.h"
 #include "coop/player/goku_quirks.h"
 #include "coop/player/hero_chatter.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/ki_fx.h"
 #include "coop/player/hit_intent.h"
@@ -1435,9 +1436,10 @@ int SsPlay(int scene, int order, int slot) {
     return ms >= 0 ? ms : row.durMs;
 }
 
-// The local Goku's body is quiet: no line of his own (chatter, an event's, the fight's), no kit shout, no story event.
+// The local Goku's body is quiet: no line of his own (chatter, an event's, the fight's), no kit shout, no story event,
+// no Jack call ringing or running (Kam 12-12: the moment's lines give up as usual, the idle one waits).
 bool SsFree() {
-    return NowMs() >= g_ss.busyUntil && !HV::StoryActive() && !HV::LinePlaying(0, true) &&
+    return NowMs() >= g_ss.busyUntil && !HV::StoryActive() && !coop::jack_calls::CallBusy() && !HV::LinePlaying(0, true) &&
            !HV::KitPlaying(kLaneVoice, 0, true);
 }
 

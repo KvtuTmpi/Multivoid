@@ -4755,6 +4755,9 @@ inline constexpr uint8_t kJackCmdPat     = 10;  // the Omega's pat: a happy wigg
 //   Hit       (client to host; the host's own goes straight in): the sender hit hunter bot `id`, its body at x, y, z.
 //   CallRingFx(Tim to host, host to all; since 2925): Tim's ECHO rings at slot `slot`'s body (`result` 1) or stops
 //             (`result` 0) for call `seq`; the others play the ring loop at his body. Tim's peer drops the echo.
+//   CallState (host to all; appended 12-12, an older peer drops the op): `result` 1 while any Tim's call rings or runs
+//             (the other voiced lines wait), `cue` 1 once the save's JT_FIRST has played (Tim's rants may come). Sent
+//             on a change and every 10 s, so a joiner learns it too.
 // Pose `flags` / Drop `flags` kJackModeHunt: the bot is the hunter EXP-Loader (no radial, hit to kill).
 inline constexpr uint8_t kJackOpCallRing   = 8;
 inline constexpr uint8_t kJackOpCallReply  = 9;
@@ -4762,6 +4765,7 @@ inline constexpr uint8_t kJackOpCallLine   = 10;
 inline constexpr uint8_t kJackOpCallLoader = 11;
 inline constexpr uint8_t kJackOpHit        = 12;
 inline constexpr uint8_t kJackOpCallRingFx = 13;
+inline constexpr uint8_t kJackOpCallState  = 14;
 inline constexpr uint8_t kJackModeHunt     = 11;
 inline constexpr uint8_t kJackCallReplyAnswered = 1;
 inline constexpr uint8_t kJackCallReplyMissed   = 2;

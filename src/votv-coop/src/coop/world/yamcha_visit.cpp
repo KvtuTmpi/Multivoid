@@ -20,6 +20,7 @@
 #include "coop/net/session.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
@@ -998,7 +999,8 @@ void TrackWorld(int64_t now) {
 
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-           coop::teto_visit::Active() || HV::StoryActive();
+           coop::teto_visit::Active() || HV::StoryActive() ||
+           coop::jack_calls::HostCallBusy();   // Kam 12-12: a Jack call rings or runs -- he comes after it
 }
 
 void PollTest(int64_t now) {
@@ -1014,7 +1016,7 @@ void PollTest(int64_t now) {
     }
     if (!g_testEnv || !g_worldIn || g_testDone || now - g_worldInAt < kTestAfterMs) return;
     if (coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-        coop::teto_visit::Active())
+        coop::teto_visit::Active() || coop::jack_calls::HostCallBusy())
         return;
     g_testDone = true;
     HostStart("VOTVCOOP_YAMCHA_TEST", false);
