@@ -83,6 +83,7 @@ set(VOTVCOOP_SOURCES_UE_WRAP_2
     src/ue_wrap/world/jellyfish_path.cpp
     src/ue_wrap/world/bad_sun.cpp
     src/ue_wrap/world/red_sky.cpp
+    src/ue_wrap/world/winter_water.cpp
     src/ue_wrap/world/explosion.cpp
     src/ue_wrap/world/explosion_source.cpp
     src/ue_wrap/world/skysphere.cpp

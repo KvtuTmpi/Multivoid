@@ -735,6 +735,9 @@ msgstr ""
 msgid "ID"
 msgstr "[[ID]]"
 
+msgid "In winter the lake and the river stay liquid instead of freezing over, so swimming and boats work as in the other seasons. The snow, the winter wind and the Krampus stay. Off: the water freezes in winter as the game has it. On by default."
+msgstr "[[In winter the lake and the river stay liquid instead of freezing over, so swimming and boats work as in the other seasons. The snow, the winter wind and the Krampus stay. Off: the water freezes in winter as the game has it. On by default.]]"
+
 msgid "Install"
 msgstr "[[Install]]"
 
@@ -1922,6 +1925,9 @@ msgstr "[[When]]"
 
 msgid "Whispering"
 msgstr "[[Whispering]]"
+
+msgid "Winter: liquid water"
+msgstr "[[Winter: liquid water]]"
 
 msgid "World"
 msgstr "[[World]]"

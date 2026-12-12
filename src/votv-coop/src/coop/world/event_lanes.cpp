@@ -16,6 +16,7 @@
 #include "coop/world/agrav_sync.h"
 #include "coop/world/copy_graph_gate.h"
 #include "coop/world/custom_content_force.h"
+#include "coop/world/winter_water_thaw.h"
 #include "coop/world/basalt_pillar.h"
 #include "coop/world/easter_hunt.h"
 #include "coop/world/evil_ending.h"
@@ -74,6 +75,7 @@ void Tick(coop::net::Session& session, bool isHost) {
     coop::hunger_share::Tick(&session);  // the host's hunger rule on this peer's own player, once a second
     coop::hero_passives::Tick(&session);  // the worn hero's debuff on this peer's own player (Miku's hum, Jack's sanity); Jack's sale watch
     coop::custom_content_force::Tick();  // the host's Custom Content switch on this peer's rules, once a second
+    coop::winter_water_thaw::Tick();  // the host's winter water switch on this peer's world, once a second
     if (!isHost) return;
     namespace PP = coop::dev::perf_probe;
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:trash_fling"}; coop::trash_fling_sync::Tick(&session); }  // the props the trash prank flung
@@ -113,6 +115,7 @@ void OnDisconnect() {
     coop::hunger_share::OnDisconnect();  // this player's hunger rate is the game's again
     coop::hero_passives::OnDisconnect();  // and its sanity rate
     coop::custom_content_force::OnDisconnect();  // a Custom Content rule it turned on is off again
+    coop::winter_water_thaw::OnDisconnect();  // the next tick judges the world afresh
 }
 
 }  // namespace coop::event_lanes

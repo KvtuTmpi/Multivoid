@@ -357,6 +357,14 @@ CFG_FLAG(net_force_custom_content, "net.force_custom_content", "net", false, "VO
     "and videos play even when the save has the rule off. The save file keeps its own setting. Off by default."))
 CFG_ROWFLAGS(net_force_custom_content, kRowServer | kRowReplicated | kRowLive | kRowNotify)
 CFG_LABEL(net_force_custom_content, L10N_MARK("Force Custom Content on"))
+// Winter keeps the lake and the river liquid on every peer (coop/world/winter_water_thaw): the game's own non-winter
+// calls on the water only, after the season's load; snow, the winter ambience and the Krampus stay.
+CFG_FLAG(net_winter_liquid_water, "net.winter_liquid_water", "net", true, "VOTVCOOP_NET_WINTER_LIQUID_WATER",
+    L10N_MARK("In winter the lake and the river stay liquid instead of freezing over, so swimming and boats work as in "
+    "the other seasons. The snow, the winter wind and the Krampus stay. Off: the water freezes in winter as the game "
+    "has it. On by default."))
+CFG_ROWFLAGS(net_winter_liquid_water, kRowServer | kRowReplicated | kRowLive | kRowNotify)
+CFG_LABEL(net_winter_liquid_water, L10N_MARK("Winter: liquid water"))
 CFG_INT(voice_jitter_threshold, "voice.jitter_threshold", "voice", 3, 0, 60, nullptr,
     "Jitter buffer: late-packet tolerance in frames before a reset.")
 CFG_INT(voice_prebuffer_frames, "voice.prebuffer_frames", "voice", 5, 0, 60, nullptr,

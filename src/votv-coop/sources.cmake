@@ -197,6 +197,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/copy_graph_gate.cpp
     src/coop/world/event_lanes.cpp
     src/coop/world/custom_content_force.cpp
+    src/coop/world/winter_water_thaw.cpp
     src/coop/world/obelisk_copy.cpp
     src/coop/world/ufo_shield_sync.cpp
     src/coop/creatures/boar_sync.cpp

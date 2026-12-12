@@ -69,6 +69,26 @@ when the event ends the host sends its resting place, forty props a second `[V]`
 lifted, 129 were streamed while they floated, 545 were sent their resting place, 273 had not moved and 12 were never sent). Fireflies are the one
 peer-symmetric weather: the spawner rolls a ring around the local camera, so every peer keeps its own and shares each spawn (`coop/world/firefly_sync`).
 
+### Winter and the water
+
+The season is set once per world load: the gamemode's `Update Season`, reached from its begin-play chain after `setJolly` and two frames, picks
+the season (the weekly cycle, or the rules' permanent season), sets `isWinter` (winter, or Christmas) and does the season's work in one call:
+`intComs_triggerSnow` on every listener, the snowy foliage and pines, the `snowness` and `season` material parameters, the winter wind and night
+ambience, the snowy footsteps, `seasonUpdated`. Four of its steps are the water's `[RD]`: every `waterVolume_C`, subclasses included, gets
+`freeze(isWinter)`, which on true hides the volume's cube and surface plane, clears its nav area and shows its `iceCrust` mesh with
+query-and-physics collision, and on false shows the cube and surface again (as the volume's `visible` says) and hides the crust with no collision;
+the volume's `Box` overlap, which carries swimming, `enterWater` and buoyancy, is never touched, so the crust is what stands between a player and
+the water. The Landscape's spline meshes (the 85 `river` ribbons of the main map) get `SetVisibility(!isWinter)`, each `riverFlow_C`'s
+`water_river` sound and each ambient sound tagged `snd_lake` `SetActive(!isWinter)`. A volume's `antifreeze` makes its `freeze` return at once.
+Nothing calls `Update Season` again during play, so a season change lands at the next load, and a volume born later is never frozen. The weather's
+own `intComs_triggerSnow` (above) does not freeze the water: the volume's handler for it is empty `[RD]`.
+
+The host's rule `net.winter_liquid_water` (on by default, replicated, so each peer follows the host's) keeps the water liquid
+(`coop/world/winter_water_thaw`): once a second, on a world whose `isWinter` is set, each peer runs the game's own non-winter calls on the water
+alone, `freeze(false)` on each volume still frozen, the river ribbons shown, the river and lake sounds started; the snow, the winter ambience and
+the Krampus are the season's and stay. Turned off while winter holds, the winter calls run again on what it changed. The save is never written
+`[?]` (not yet run in game).
+
 ### Who rolls
 
 A connected client ticks no shared-world spawner and rolls no shared-world spawn (`coop/world/spawn_authority`), by one table of the bodies a client
@@ -446,6 +466,7 @@ present for is missed, by definition.
 |---|---|
 | the clock and the sky | `coop/world/time_sync`, `coop/world/day_edge`, `coop/world/sky_sync`, `ue_wrap/world/daynightcycle`, `ue_wrap/world/profile`, `ue_wrap/world/event_list`, `ue_wrap/world/skysphere` |
 | weather | `coop/world/weather_sync`, `coop/world/weather_rain`, `coop/world/weather_fog`, `coop/world/weather_lightning`, `coop/world/weather_redsky`, `coop/world/weather_badsun`, `coop/world/weather_event_births`, `ue_wrap/world/directionalwind`, `ue_wrap/world/bad_sun` |
+| winter and the water | `coop/world/winter_water_thaw`, `ue_wrap/world/winter_water` |
 | fireflies and the spawners | `coop/world/firefly_sync`, `coop/world/spawn_authority` |
 | events | `coop/world/event_fire_sync`, `coop/world/event_active_sync`, `coop/world/creature_event_relay`, `coop/world/solto_sync`, `coop/world/event_cue_sync`, `coop/world/vent_crawler_sync`, `coop/world/event_world_sync`, `coop/world/signal_spawn_copy`, `coop/dev/event_trigger`, `coop/dev/world_event_drill`, `coop/dev/signal_drill` |
 | event actors and the pyramid | `coop/world/world_actor_sync`, `coop/world/world_actor_mirror`, `coop/creatures/piramid_sync`, `coop/world/copy_graph_gate`, `coop/world/obelisk_copy` |

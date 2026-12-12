@@ -912,6 +912,10 @@ msgstr ""
 msgid "ID"
 msgstr ""
 
+#: include/coop/config/config_registry_rows.inc
+msgid "In winter the lake and the river stay liquid instead of freezing over, so swimming and boats work as in the other seasons. The snow, the winter wind and the Krampus stay. Off: the water freezes in winter as the game has it. On by default."
+msgstr ""
+
 #: src/ui/build_update_dialog.cpp
 msgid "Install"
 msgstr ""
@@ -2429,6 +2433,10 @@ msgstr ""
 
 #: src/ui/voice_icons.cpp
 msgid "Whispering"
+msgstr ""
+
+#: include/coop/config/config_registry_rows.inc
+msgid "Winter: liquid water"
 msgstr ""
 
 #: src/coop/dev/event_trigger.cpp src/ui/dev_menu.cpp
