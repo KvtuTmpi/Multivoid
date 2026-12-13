@@ -144,7 +144,7 @@ constexpr int64_t kVisitCapMs = 8 * 60 * 1000;
 constexpr float kSeeCm = 2000.f, kSeeDzCm = 400.f;
 constexpr int64_t kSeeEveryMs = 300;
 constexpr int64_t kLoseMs = 8000;            // a chased player out of sight this long: back to his business
-constexpr int64_t kBiteEveryMs = 2500;
+constexpr int64_t kBiteEveryMs = 3200;   // Kam 12-13 "He tried to merk me again": at least ~3 s, and a re-close between
 constexpr float kBiteReachCm = 70.f;         // past his half-length (x scale)
 constexpr float kBiteDzCm = 200.f;
 constexpr float kAssumedMaxHp = 100.f;
@@ -312,7 +312,12 @@ struct Run {
     // a player he could not reach is let be for a while
     int ignoreSlot = -1;
     int64_t ignoreUntil = 0;
-    float recoilX = 0.f, recoilY = 0.f, recoilLeft = 0.f;   // a hit's recoil still to cover (cm)
+    float recoilX = 0.f, recoilY = 0.f, recoilLeft = 0.f;
+    // two bites anywhere and he breaks off: no chase or bite until noChaseUntil; outside he flees to fleeTo first
+    int64_t noChaseUntil = 0, fleeUntil = 0;
+    Pt fleeTo{};
+    bool fleeing = false;
+    bool biteArmed = true;            // a bite needs him to have backed off and closed in again   // a hit's recoil still to cover (cm)
     // in the base only once he has passed an OPEN door's opening (Kam 12-13 "he somehow weaseled himself inside")
     bool inside = false;
     int64_t nearOpenEntranceAt = -100000;
@@ -1450,8 +1455,8 @@ void HostDamage(int slot, float dmg, const char* why) {
     }
     // struck while he flees: he scuttles to another hiding place
     if (g_r.retreat && g_c.phase == kPhInside) { g_r.haveHide = false; return; }
-    // struck: he turns on the one who hit him
-    if (g_c.phase != kPhLeave && slot >= 0 && BodyOf(slot)) {
+    // struck: he turns on the one who hit him (not in the 40 s after he broke off)
+    if (g_c.phase != kPhLeave && EventMs() >= g_r.noChaseUntil && slot >= 0 && BodyOf(slot)) {
         if (g_c.phase != kPhChase) g_r.backPhase = g_c.phase;
         g_r.preySlot = slot;
         g_r.preySeenAt = EventMs();
@@ -1715,8 +1720,38 @@ bool PickHide(Pt& out) {
     return best >= 0.f;
 }
 
+// HOST: two bites outside -- he runs 15-25 m off, away from the player, then back to his patrol; no chase for 40 s.
+void StartFleeOut(const Pt& from) {
+    g_r.bites = 0;
+    g_r.noChaseUntil = EventMs() + kHideMs;
+    float dx = g_c.pos.x - from.x, dy = g_c.pos.y - from.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len > 1.f) { dx /= len; dy /= len; } else { dx = 1.f; dy = 0.f; }
+    Pt best = g_c.pos;
+    bool have = false;
+    for (int i = 0; i < 10 && !have; ++i) {   // straight away first, then fanned out
+        const float a = (i == 0 ? 0.f : Rand(-1.2f, 1.2f));
+        const float r = Rand(1500.f, 2500.f);
+        const float fx = dx * std::cos(a) - dy * std::sin(a), fy = dx * std::sin(a) + dy * std::cos(a);
+        Pt p{g_c.pos.x + fx * r, g_c.pos.y + fy * r, g_c.pos.z};
+        if (!OnNav(p, p, 400.f) || InBase(p)) continue;
+        std::vector<ue_wrap::FVector> path;
+        if (!NavPathTo(p, path)) continue;
+        best = p;
+        have = true;
+    }
+    g_r.fleeing = have;
+    g_r.fleeTo = best;
+    g_r.fleeUntil = EventMs() + 12000;
+    g_r.patrol = -1;
+    SetPhase(kPhSeek, "two bites outside");
+    UE_LOGI("roach_entity: two bites -- he flees %s to (%.0f, %.0f), no chase for %lld s", have ? "off" : "(nowhere found)",
+            best.x, best.y, static_cast<long long>(kHideMs / 1000));
+}
+
 void StartRetreat(const char* why) {
     g_r.bites = 0;
+    g_r.noChaseUntil = EventMs() + kHideMs;
     g_r.retreat = true;
     g_r.ateThisRetreat = false;
     g_r.haveHide = false;
@@ -1731,6 +1766,7 @@ void StartRetreat(const char* why) {
 
 // HOST: back from hiding (or nothing left to eat): he hunts the nearest player, seen or not, for kHuntGraceMs.
 bool StartHunt(const char* why) {
+    if (EventMs() < g_r.noChaseUntil) return false;
     float best = 1e30f;
     int slot = -1;
     for (const Target& t : LivePlayers()) {
@@ -1792,7 +1828,7 @@ void HostRun(int64_t dtMs) {
     if (ms >= kVisitCapMs && g_c.phase != kPhLeave) StartLeave("his time is up");
 
     // sight: a player he sees is barked at and chased (not while leaving)
-    if (g_c.phase != kPhLeave && !g_r.retreat && ms >= g_r.nextSee) {
+    if (g_c.phase != kPhLeave && !g_r.retreat && ms >= g_r.noChaseUntil && ms >= g_r.nextSee) {
         g_r.nextSee = ms + kSeeEveryMs;
         Target t;
         const int seen = SeenPlayer(t);
@@ -1827,6 +1863,12 @@ void HostRun(int64_t dtMs) {
             break;
         }
         ListDoors();
+        if (g_r.fleeing) {
+            const Walk w = WalkTo(g_r.fleeTo, kSpeedChase, dtMs, 150.f, false);
+            if (w == Walk::kMoving && ms < g_r.fleeUntil) break;
+            g_r.fleeing = false;
+            UE_LOGI("roach_entity: his flee ends (%s) -- back to the patrol", w == Walk::kArrived ? "far enough" : "cut short");
+        }
         if (ms >= g_r.seekCapMs) { StartLeave("no way in after his patrols"); break; }
         if (TickRush(ms, dtMs)) break;
         TickPatrol(ms, dtMs);
@@ -1849,19 +1891,30 @@ void HostRun(int64_t dtMs) {
         if (GroundZ(prey.at, fz)) feet.z = fz;
         else feet.z -= 90.f;
         const float reach = HalfLength() + kBiteReachCm;
+        if (Dist2D(g_c.pos, feet) > reach + 40.f) g_r.biteArmed = true;
+        if (g_r.recoilLeft > 0.f) break;   // backing off from a bite
         if (Dist2D(g_c.pos, feet) <= reach && std::fabs(g_c.pos.z - feet.z) <= kBiteDzCm) {
             g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, feet), dtMs);
             g_c.loop = kLoopIdle;
-            if (ms - g_r.biteAt >= kBiteEveryMs) {
+            if (g_r.biteArmed && ms - g_r.biteAt >= kBiteEveryMs) {
                 g_r.biteAt = ms;
                 g_r.biteShowUntil = ms + 400;
+                g_r.biteArmed = false;
                 HostShot(kShotAttack);
                 Bite(prey);
-                if (g_r.inside) {
-                    ++g_r.bites;
-                    UE_LOGI("roach_entity: inside bite %d of %d", g_r.bites, kBitesBeforeFlee);
-                    if (g_r.bites >= kBitesBeforeFlee) { StartRetreat("two bites"); break; }
+                ++g_r.bites;
+                UE_LOGI("roach_entity: bite %d of %d (%s)", g_r.bites, kBitesBeforeFlee, g_r.inside ? "inside" : "outside");
+                if (g_r.bites >= kBitesBeforeFlee) {
+                    if (g_r.inside) StartRetreat("two bites");
+                    else StartFleeOut(prey.at);
+                    break;
                 }
+                // he backs off after a bite, and must close in again before the next
+                float dx = g_c.pos.x - feet.x, dy = g_c.pos.y - feet.y;
+                const float len = std::max(std::sqrt(dx * dx + dy * dy), 1.f);
+                g_r.recoilX = dx / len;
+                g_r.recoilY = dy / len;
+                g_r.recoilLeft = 90.f;
             }
             break;
         }
@@ -1964,6 +2017,7 @@ void HostRun(int64_t dtMs) {
         if (ms - g_r.insideBusyAt > kInsideIdleMs) {
             // no food left: he still comes back to bite while a player is inside; else he goes
             if (StartHunt("no food left")) { g_r.insideBusyAt = ms; break; }
+            if (ms < g_r.noChaseUntil) { g_r.insideBusyAt = ms; break; }   // still lying low after two bites
             StartLeave("no food left inside, nobody inside");
             break;
         }
