@@ -1172,8 +1172,56 @@ bool OtherStoryOn() {
            (HV::StoryActive() && !g_c.active && g_seq == 0 && g_testEnv != 1);   // under the test her own hold is up   // another's story flag (hers is down while she is idle)
 }
 
+// ---- HOST: her grudges (Kam 12-13: "target random players and bully them ... especially hates the person who
+// took her gold") ----
+// Whoever stood nearest her box when a valuable left it is her thief: she picks them as her victim far more often.
+// A victim is kept for a few bursts, then she may turn on someone else.
+int g_thief = -1;
+int g_victim = -1, g_victimBursts = 0;
+void* BoxPtr();
+void NoteThief() {
+    void* box = BoxPtr();
+    if (!box) return;
+    const Pt b = PlaceOf(box);
+    float best = 500.f;
+    int slot = -1;
+    for (const Target& t : LivePlayers()) {
+        const float d = Dist3D(t.at, b);
+        if (d < best) { best = d; slot = t.slot; }
+    }
+    if (slot < 0) return;
+    if (g_thief != slot) UE_LOGI("ls_entity: slot %d took from her box -- she will not forget it", slot);
+    g_thief = slot;
+}
+void PickVictim() {
+    if (g_victim >= 0 && --g_victimBursts > 0) return;
+    const auto all = LivePlayers();
+    if (all.empty()) { g_victim = -1; return; }
+    float sum = 0.f;
+    for (const Target& t : all) sum += t.slot == g_thief ? 4.f : 1.f;
+    float r = Rand(0.f, sum);
+    int pick = all.back().slot;
+    for (const Target& t : all) {
+        const float w = t.slot == g_thief ? 4.f : 1.f;
+        if (r < w) { pick = t.slot; break; }
+        r -= w;
+    }
+    if (pick != g_victim)
+        UE_LOGI("ls_entity: she turns on slot %d%s", pick, pick == g_thief ? " (her thief)" : "");
+    g_victim = pick;
+    g_victimBursts = 2 + RandInt(4);
+}
+bool VictimTarget(Target& out) {
+    if (g_victim < 0) return false;
+    for (const Target& t : LivePlayers())
+        if (t.slot == g_victim) { out = t; return true; }
+    g_victimBursts = 0;   // gone: someone else next burst
+    return false;
+}
+
 // ---- HOST: the crate ----
 bool BoxLive() { return g_box && R::IsLiveByIndex(g_box, g_boxIdx); }
+void* BoxPtr() { return BoxLive() ? g_box : nullptr; }
 void* LoadClassPath(const wchar_t* path) {
     void* c = ue_wrap::asset_load::LoadObjectByPath(path);
     return c && R::IsLive(c) ? c : nullptr;
@@ -1581,6 +1629,7 @@ void PollBox(int64_t now) {
         return;
     }
     if (g_relicsSeen < 0) g_relicsSeen = relics;
+    if (relics < g_relicsSeen) NoteThief();
     if (relics < g_relicsSeen && !g_s.armed) {
         g_s.armed = true;
         StoreState();
@@ -1785,6 +1834,7 @@ void TestAllLightsOn(int64_t now) {
 }
 bool PickPrey(Target& t) {
     if (InHerDark(t)) return true;   // whoever is in a room she darkened
+    if (Rand(0.f, 1.f) < 0.75f && VictimTarget(t)) return true;   // the one she is bullying
     if (SomeoneInBase(t)) return true;
     const auto all = LivePlayers();
     if (all.empty()) return false;
@@ -2252,7 +2302,7 @@ void HostClock(int64_t now) {
     // between bursts ~120 s on night 1, ~45 s on night 4, ~15 s on night 7 (+-35%, a third of that under the test).
     if (now < g_nextAct || now < g_busyUntil) return;
     if (LivePlayers().empty()) { g_nextAct = now + 5000; return; }
-    if (g_burstLeft <= 0) { g_burstLeft = 3; g_burstUsed = 0; g_burstTries = 0; }
+    if (g_burstLeft <= 0) { g_burstLeft = 3; g_burstUsed = 0; g_burstTries = 0; PickVictim(); }
     const int what = HostAct(night, g_burstUsed);
     if (what >= 0) {
         g_burstUsed |= 1u << ActType(what);
