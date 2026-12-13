@@ -4921,6 +4921,9 @@ inline constexpr uint8_t kStoryEventRoach = 6;  // coop/world/roach_entity
 // effect every peer plays (`scene` = the effect, `order` its take, `speaker` its argument, x,y,z its place).
 inline constexpr uint8_t kStoryEventLs = 7;  // coop/world/ls_entity
 inline constexpr uint8_t kLsOpFx  = 20;
+// VOTVCOOP_LS_TEST only: her debug readout, host to all once a second (`phase` her state, `order` her night, `clip` her
+// last act, `speaker` her opacity x255, `scene` the manifestation up now, `eventMs` the ms to her next act). Old peers drop it.
+inline constexpr uint8_t kLsOpDbg = 21;
 inline constexpr uint8_t kYamBranchNone = 0, kYamBranchGet = 1, kYamBranchOut = 2, kYamBranchNoGoku = 3;
 struct StoryEventPayload {
     uint8_t  event;      // 1 -- kStoryEvent*

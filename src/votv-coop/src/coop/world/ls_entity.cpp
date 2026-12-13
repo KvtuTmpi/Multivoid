@@ -38,6 +38,7 @@
 #include "ue_wrap/actors/inventory_item.h"
 #include "ue_wrap/actors/notebook.h"
 #include "ue_wrap/core/asset_load.h"
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/gc_pin.h"
@@ -46,6 +47,7 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/core/script_gate.h"
+#include "ue_wrap/core/sdk_profile.h"
 #include "ue_wrap/core/trace.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/desk/comp_pane.h"
@@ -61,6 +63,7 @@
 #include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/engine_nav.h"
 #include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/engine/engine_widget.h"
 #include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/daynightcycle.h"
 #include "ue_wrap/world/votv_lib.h"
@@ -260,6 +263,13 @@ struct San {
     int beats = 0;
 };
 San g_san;
+// VOTVCOOP_LS_TEST's on-screen readout (Kam 12-13): the host's view of her, every peer drawing it.
+struct Dbg {
+    uint8_t state = 0, night = 0, last = 0;
+    uint32_t nextActMs = 0;
+    int64_t lastAt = 0, gotAt = 0, sentAt = 0, drawnAt = 0;
+};
+Dbg g_dbg;
 struct Copy {
     bool active = false;
     int64_t startAt = 0;
@@ -962,11 +972,12 @@ std::vector<std::string> Split(const std::string& s, char sep) {
     }
     return out;
 }
-constexpr const wchar_t* kRelicRows[] = {L"goldingot", L"goldingot", L"goldingot", L"gravgun"};
+constexpr const wchar_t* kRelicRows[] = {L"goldingot", L"goldingot", L"goldingot", L"truffle_B_L", L"truffle_B_L"};
 bool BadRelic(const std::wstring& row) {
     const std::wstring l = Lower(row);
     return l.rfind(L"rad", 0) == 0 || l.find(L"uran") != std::wstring::npos || l.find(L"radcrystal") != std::wstring::npos ||
-           l.find(L"floortv") != std::wstring::npos || l.find(L"argem") != std::wstring::npos || l == L"core";
+           l.find(L"floortv") != std::wstring::npos || l.find(L"argem") != std::wstring::npos || l == L"core" ||
+           l == L"gravgun";   // Kam 12-13: "Take out the Grav gun"
 }
 void LoadState() {
     g_saveRead = true;
@@ -1084,6 +1095,7 @@ void ReadEnv() {
 // VOTVCOOP_LS_NIGHT any hour counts as that day's night.
 int NightIndex(int day, int hour) {
     if (day < 0 || hour < 0) return -1000;
+    if (g_testEnv == 1) return day * 24 + hour;   // VOTVCOOP_LS_TEST (Kam 12-13): each in-game hour is her next night
     if (hour >= kNightFrom) return day;
     if (hour < kNightTo) return day - 1;
     return g_nightEnv > 0 ? day : -1000;
@@ -1098,7 +1110,7 @@ bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
            coop::teto_visit::Active() || coop::yamcha_visit::Active() || coop::flight23_entity::Active() ||
            coop::roach_entity::Active() || coop::jack_calls::HostCallBusy() ||
-           (HV::StoryActive() && !g_c.active && g_seq == 0);   // another's story flag (hers is down while she is idle)
+           (HV::StoryActive() && !g_c.active && g_seq == 0 && g_testEnv != 1);   // under the test her own hold is up   // another's story flag (hers is down while she is idle)
 }
 
 // ---- HOST: the crate ----
@@ -1159,11 +1171,12 @@ void FindBox() {
 }
 // The valuables (list_props prices, read from the game's table 12-13): the dearest sellable rows are goldingot 1500,
 // gravgun 500, rad 375 (RADIOACTIVE -- Kam's first test nearly killed Goku), the floor TVs 300 (too big for a box),
-// large truffles 225. Hers: three gold ingots and a gravity gun, 5000 points, all small. Nothing radioactive or big
+// large truffles 225. Hers: three gold ingots and two large truffles (plain props: no rot), 4950 points, all small
+// (Kam 12-13 took the gravity gun out). Nothing radioactive or big
 // ever: a stored list from an older build that holds one is replaced.
 std::vector<std::wstring> PickRelics() {
     std::vector<std::wstring> out(std::begin(kRelicRows), std::end(kRelicRows));
-    UE_LOGI("ls_entity: her valuables -- 3 gold ingots + a gravity gun (5000 points)");
+    UE_LOGI("ls_entity: her valuables -- 3 gold ingots + 2 large truffles (4950 points)");
     return out;
 }
 void* SpawnRow(void* gm, void* fn, const std::wstring& name, const Pt& at) {
@@ -1232,6 +1245,26 @@ bool BoxSpot(Pt& out) {
     out = p;
     return true;
 }
+struct FillItem { void* a; int32_t idx; std::wstring row; };
+struct Fill { std::vector<FillItem> items; int64_t at = 0; };
+Fill g_fill;
+void FileBox(int64_t now) {
+    if (g_fill.at == 0 || now < g_fill.at) return;
+    void* inv = BoxLive() ? CI::InventoryOf(g_box) : nullptr;
+    int filed = 0;
+    for (const FillItem& f : g_fill.items) {
+        const bool live = f.a && R::IsLiveByIndex(f.a, f.idx);
+        if (!live) continue;
+        E::SetActorEnableCollision(f.a, true);
+        E::SetActorHiddenInGame(f.a, false);
+        if (inv && CI::AddItemAsObject(inv, f.a)) { ++filed; continue; }
+        if (R::IsLive(f.a)) E::DestroyActor(f.a);   // never left loose beside the box (Kam's spilled TVs)
+        UE_LOGW("ls_entity: '%ls' did not fit her box -- not placed", f.row.c_str());
+    }
+    UE_LOGI("ls_entity: %d of %zu things filed into her box", filed, g_fill.items.size());
+    g_fill = Fill{};
+    g_relicsSeen = -1;
+}
 void PlaceBox(const char* why, bool withRelics) {
     void* gm = ue_wrap::world_singleton::Gamemode();
     void* spawnFn = gm ? R::FindFunction(R::ClassOf(gm), L"spawnPropThroughGamemode") : nullptr;
@@ -1246,7 +1279,7 @@ void PlaceBox(const char* why, bool withRelics) {
         return;
     }
     const Pt where{at.x, at.y, at.z + 40.f};
-    void* box = E::SpawnActor(cls, V(where));
+    void* box = E::SpawnActor(cls, V(where));   // by class: the row's spawn could roll its own loot (a battery cures her)
     void* inv = box ? CI::InventoryOf(box) : nullptr;
     if (box) {   // never locked (prop_container's own `locked`; the old crate defaults it on)
         int32_t off = -1;
@@ -1260,31 +1293,46 @@ void PlaceBox(const char* why, bool withRelics) {
         return;
     }
     if (g_s.relics.empty()) g_s.relics = PickRelics();
-    int filed = 0;
+    // Kam 12-13: items filed the frame they spawned showed the placeholder icon, "[goldingot]" and volume 0 -- so they
+    // are spawned now (held still, hidden, over the box) and filed by FileBox ~2 s later, fully begun.
+    g_fill = Fill{};
     for (const std::wstring& r : g_s.relics) {
         if (!withRelics) break;
         void* item = SpawnRow(gm, spawnFn, r, {where.x, where.y, where.z + 80.f});
-        if (item && CI::AddItemAsObject(inv, item)) { ++filed; continue; }
-        if (item && R::IsLive(item)) E::DestroyActor(item);   // never left loose beside the box (Kam's spilled TVs)
-        UE_LOGW("ls_entity: '%ls' did not fit her box -- not placed", r.c_str());
-    }
-    // Her note, a sheet of paper with two pages of her warning.
-    bool noted = false;
-    if (void* pc = LoadClassPath(kPaperClassPath)) {
-        if (void* paper = E::SpawnActor(pc, ue_wrap::FVector{where.x, where.y, where.z + 100.f})) {
-            const std::vector<std::wstring> pages(std::begin(kNotePages), std::end(kNotePages));
-            const bool written = ue_wrap::notebook::WritePages(paper, pages);
-            noted = written && CI::AddItemAsObject(inv, paper);
-            if (!noted) UE_LOGW("ls_entity: her note was %s -- it lies by the crate", written ? "not taken in" : "not written");
+        if (item && R::IsLive(item)) {
+            E::SetActorHiddenInGame(item, true);
+            E::SetActorEnableCollision(item, false);
+            g_fill.items.push_back({item, R::InternalIndexOf(item), r});
+        } else {
+            UE_LOGW("ls_entity: '%ls' did not spawn -- not placed", r.c_str());
         }
     }
+    // Her note, a sheet of paper with two pages of her warning.
+    void* paper = SpawnRow(gm, spawnFn, L"paper", {where.x, where.y, where.z + 100.f});
+    if (!paper || !R::IsLive(paper)) {
+        paper = nullptr;
+        if (void* pc = LoadClassPath(kPaperClassPath)) paper = E::SpawnActor(pc, ue_wrap::FVector{where.x, where.y, where.z + 100.f});
+    }
+    if (paper) {
+        const std::vector<std::wstring> pages(std::begin(kNotePages), std::end(kNotePages));
+        if (ue_wrap::notebook::WritePages(paper, pages)) {
+            E::SetActorHiddenInGame(paper, true);
+            E::SetActorEnableCollision(paper, false);
+            g_fill.items.push_back({paper, R::InternalIndexOf(paper), L"(her note)"});
+        } else {
+            UE_LOGW("ls_entity: her note was not written -- it lies by the box");
+        }
+    }
+    g_fill.at = NowMs() + 2000;
+    const int filed = 0;
+    const bool noted = paper != nullptr;
     g_box = box;
     g_boxIdx = R::InternalIndexOf(box);
     g_boxSeenLive = true;
     if (!g_s.box) g_s.boxAt0 = where;
     g_s.box = true;
     g_s.boxAt = where;
-    g_relicsSeen = filed;
+    g_relicsSeen = -1;   // counted once FileBox has filed them
     StoreState();
     UE_LOGI("ls_entity: her crate is placed (%s) at (%.0f, %.0f, %.0f) with %d of %zu valuables, note %d", why, where.x,
             where.y, where.z, filed, g_s.relics.size(), noted ? 1 : 0);
@@ -1345,6 +1393,8 @@ void StartManifest(uint8_t kind, const Pt& atIn, float opacity, uint8_t clip, co
     g_c.clip = clip;
     g_c.opacity = g_c.wantOpacity = opacity;
     HV::SetStory("ls", true);
+    g_dbg.last = static_cast<uint8_t>(8 + kind);
+    g_dbg.lastAt = NowMs();
     Send(PoseNow(N::kStoryOpStart));
     UE_LOGI("ls_entity: she manifests (%s) kind %u at (%.0f, %.0f, %.0f), opacity %.2f", why, kind, at.x, at.y, at.z, opacity);
 }
@@ -1375,6 +1425,8 @@ void PowerCut(const char* why) {
         }
     }
     HostFx(kFxCut, kBaseCentre);
+    g_dbg.last = 13;
+    g_dbg.lastAt = NowMs();
     UE_LOGI("ls_entity: she cuts the power (%s) -- panel %p, solar %d, breakers now 0x%02X", why, panel, solar ? 1 : 0, mask);
 }
 bool PowerBack() {
@@ -1398,6 +1450,8 @@ void Trigger(const char* why) {
     g_seqAt = NowMs() + (ms > 0 ? ms : 17300) + 400;
     HostFx(kFxLament, kBaseCentre);
     UE_LOGI("ls_entity: SHE WAKES (%s) -- the lament, then the dark", why);
+    g_dbg.last = 12;
+    g_dbg.lastAt = NowMs();
 }
 void TickSeq(int64_t now) {
     if (g_seq != kSeqLament || now < g_seqAt) return;
@@ -1416,6 +1470,8 @@ void TickSeq(int64_t now) {
 
 // ---- HOST: watching the crate ----
 void PollBox(int64_t now) {
+    FileBox(now);
+    if (g_fill.at != 0) return;   // her things are not in yet
     if (now < g_nextBoxPoll) return;
     g_nextBoxPoll = now + kPollBoxMs;
     FindBox();
@@ -1718,6 +1774,8 @@ void HostAct(int night) {
         if (r < w.w) { what = w.what; break; }
         r -= w.w;
     }
+    g_dbg.last = static_cast<uint8_t>(1 + what);
+    g_dbg.lastAt = NowMs();
     switch (what) {
     case 0: ActLight(night); break;
     case 1: ActScream(night); break;
@@ -1942,8 +2000,13 @@ void HostClock(int64_t now) {
     const int day = ReadDay(&hour);
     if (!g_nightEnvApplied) {
         g_nightEnvApplied = true;
+        if (g_testEnv == 1 && day >= 0 && hour >= 0) {   // a stored cycle in days becomes one in hours (test only)
+            const int at = day * 24 + hour;
+            if (g_s.cycleStart > -1000 && g_s.cycleStart <= day) g_s.cycleStart = std::min(g_s.cycleStart * 24 + kNightFrom, at);
+            if (g_s.lastAttack > -1000 && g_s.lastAttack <= day) g_s.lastAttack = g_s.lastAttack * 24 + kNightFrom;
+        }
         if (g_nightEnv > 0 && !g_s.cured && day >= 0) {
-            g_s.cycleStart = day - g_nightEnv + 1;
+            g_s.cycleStart = (g_testEnv == 1 ? day * 24 + std::max(hour, 0) : day) - g_nightEnv + 1;
             g_s.armed = true;
             g_s.lastAttack = -1000;
             UE_LOGI("ls_entity: VOTVCOOP_LS_NIGHT -- her night %d starts now (day %d)", g_nightEnv, day);
@@ -1969,11 +2032,11 @@ void HostClock(int64_t now) {
     }
     // night 7: the attack, once a cycle, late in the night (any hour under VOTVCOOP_LS_NIGHT)
     if (night >= kNights && g_s.lastAttack < g_s.cycleStart && !OtherStoryOn()) {
-        const bool late = g_nightEnv > 0 || hour >= 22 || hour < 4;
+        const bool late = g_nightEnv > 0 || g_testEnv == 1 || hour >= 22 || hour < 4;
         static int64_t s_roll = 0;
         if (late && now >= s_roll) {
             s_roll = now + 30000;
-            if (g_nightEnv > 0 ? now - g_worldInAt > 45000 : Rand(0.f, 1.f) < 0.2f) {
+            if (g_testEnv == 1 || (g_nightEnv > 0 ? now - g_worldInAt > 45000 : Rand(0.f, 1.f) < 0.2f)) {
                 StartAttack(idx);
                 g_s.cycleStart = idx + 1;   // a week without an attack: night 1 again tomorrow
                 StoreState();
@@ -1984,7 +2047,7 @@ void HostClock(int64_t now) {
     if (now < g_nextAct) return;
     const float f = static_cast<float>(night - 1) / (kNights - 1);
     const float every = static_cast<float>(kActEveryMs) + (static_cast<float>(kActEvery7Ms) - kActEveryMs) * f;
-    g_nextAct = now + static_cast<int64_t>(every * Rand(0.65f, 1.35f));
+    g_nextAct = now + static_cast<int64_t>(every * Rand(0.65f, 1.35f) * (g_testEnv == 1 ? 0.3f : 1.f));
     if (LivePlayers().empty()) return;
     HostAct(night);
 }
@@ -2058,9 +2121,90 @@ void Install(coop::net::Session* session) {
         UE_LOGW("ls_entity: the sellObject watch was refused -- a sold valuable will not wake her");
 }
 
+// ---- VOTVCOOP_LS_TEST: her state on screen (every peer), the host's view sent once a second ----
+constexpr const wchar_t* kDbgStates[] = {L"dormant (no box yet)", L"box placed, not robbed", L"ARMED (robbed, waits for a sale)",
+                                         L"TRIGGERED (lament / blackout)", L"night", L"cooldown (between cycles)", L"CURED"};
+constexpr const wchar_t* kDbgActs[] = {L"-", L"light switch", L"scream", L"whisper (near)", L"push", L"door", L"PC off",
+                                       L"whisper (behind)", L"phantom sound", L"by her box", L"APPARITION", L"ATTACK",
+                                       L"woke (lament)", L"power cut"};
+ue_wrap::CachedObjRef g_dbgRoot;
+void* g_dbgText = nullptr;
+uint32_t g_dbgSerial = 0;
+void TickDebug() {
+    auto* s = Sess();
+    const bool host = !s || !s->running() || s->role() == N::Role::Host;
+    const int64_t now = NowMs();
+    const bool heard = g_dbg.gotAt != 0 && now - g_dbg.gotAt < 3000;
+    if (g_testEnv != 1 && !heard) {
+        if (g_dbgRoot.Raw() && g_dbgRoot.Alive()) E::RemoveWidgetFromViewport(g_dbgRoot.Raw());
+        g_dbgRoot.Reset();
+        g_dbgText = nullptr;
+        return;
+    }
+    if (host && g_worldIn) {
+        int hour = -1;
+        const int day = ReadDay(&hour);
+        const int night = NightNumber(NightIndex(day, hour));
+        g_dbg.state = g_s.cured ? 6 : g_seq != kSeqNone ? 3 : night > 0 ? 4 : g_s.cycleStart > -1000 ? 5 : g_s.armed ? 2
+                    : g_s.box ? 1 : 0;
+        g_dbg.night = static_cast<uint8_t>(std::max(night, 0));
+        g_dbg.nextActMs = static_cast<uint32_t>(std::max<int64_t>(0, g_nextAct - now));
+        if (s && s->connected() && now - g_dbg.sentAt >= 1000) {
+            g_dbg.sentAt = now;
+            N::StoryEventPayload p{};
+            p.event = N::kStoryEventLs;
+            p.op = N::kLsOpDbg;
+            p.phase = g_dbg.state;
+            p.order = g_dbg.night;
+            p.clip = g_dbg.last;
+            p.scene = g_c.active ? g_c.phase : 0;
+            p.speaker = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(g_c.opacity * 255.f)), 0, 255));
+            p.eventMs = g_dbg.nextActMs;
+            Send(p);
+        }
+    }
+    if (now - g_dbg.drawnAt < 250) return;
+    g_dbg.drawnAt = now;
+    if (g_dbgRoot.Raw() && !g_dbgRoot.Alive()) { g_dbgRoot.Reset(); g_dbgText = nullptr; }
+    if (!g_dbgRoot.Raw()) {
+        void* gi = R::FindObjectByClass(ue_wrap::profile::name::GameInstanceClass);
+        if (!gi) return;
+        void* root = nullptr;
+        if (!E::SpawnScreenTextWidget(gi, 96, ue_wrap::FVector2D{0.f, 0.f}, ue_wrap::FVector2D{40.f, 160.f}, 0, 16,
+                                      ue_wrap::FLinearColor{1.f, 0.35f, 0.35f, 1.f}, &root, &g_dbgText) ||
+            !root || !g_dbgText) {
+            g_dbgText = nullptr;
+            return;
+        }
+        g_dbgRoot.Set(root);
+        g_dbgSerial = g_worldSerial;
+    } else if (g_dbgSerial != g_worldSerial) {   // a level load drops its Slate tree: put it back
+        g_dbgSerial = g_worldSerial;
+        E::RemoveWidgetFromViewport(g_dbgRoot.Raw());
+        E::AddWidgetToViewport(g_dbgRoot.Raw(), 96);
+    }
+    const uint8_t st = std::min<uint8_t>(g_dbg.state, 6), la = std::min<uint8_t>(g_dbg.last, 13);
+    wchar_t state[64];
+    if (st == 4) std::swprintf(state, 64, L"NIGHT %u of 7", static_cast<unsigned>(g_dbg.night));
+    else std::swprintf(state, 64, L"%ls", kDbgStates[st]);
+    const wchar_t* up = !g_c.active ? L"no" : g_c.phase == kMfAttack ? L"YES - ATTACK" : g_c.phase == kMfApparition
+                       ? L"YES - apparition" : L"YES - by her box";
+    wchar_t buf[512];
+    std::swprintf(buf, 512,
+                  L"LIGHT SWITCH DEBUG (VOTVCOOP_LS_TEST: 1 in-game hour = 1 night, any hour)\n"
+                  L"State: %ls\nActive now: %ls   opacity %.2f\nLast act: %ls (%lld s ago)\nNext act in: %u s%ls",
+                  state, up, static_cast<double>(g_c.opacity), kDbgActs[la],
+                  static_cast<long long>(g_dbg.lastAt ? (now - g_dbg.lastAt) / 1000 : 0),
+                  static_cast<unsigned>(g_dbg.nextActMs / 1000), host ? L"" : (heard ? L"" : L"\n(no word from the host)"));
+    E::SetWidgetText(g_dbgText, buf);
+}
+
 void Tick() {
     // Her story flag: the other visitors wait while it is up (and she waits for theirs). On the host her waking counts.
-    HV::SetStory("ls", g_c.active || g_seq != 0);
+    ReadEnv();
+    // VOTVCOOP_LS_TEST (Kam 12-13, Buu came in his test): her flag stays up, so the other visitors never start.
+    HV::SetStory("ls", g_c.active || g_seq != 0 || g_testEnv == 1);
+    TickDebug();
     TickWideWish();
     TickShotWish(NowMs());
     TickSteps(NowMs());
@@ -2133,6 +2277,13 @@ void OnCue(const coop::net::StoryEventPayload& p) {
     const Pt at{p.x, p.y, p.z};
     switch (p.op) {
     case N::kLsOpFx: PlayFx(p.scene, p.order, p.speaker, at); return;
+    case N::kLsOpDbg:
+        g_dbg.state = p.phase;
+        g_dbg.night = p.order;
+        if (p.clip != g_dbg.last) { g_dbg.last = p.clip; g_dbg.lastAt = NowMs(); }
+        g_dbg.nextActMs = p.eventMs;
+        g_dbg.gotAt = NowMs();
+        return;
     case N::kStoryOpEnd: EndLocal("the host's manifestation ended"); return;
     case N::kStoryOpStart:
     case N::kStoryOpPose: break;
