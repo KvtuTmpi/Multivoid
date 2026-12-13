@@ -1699,7 +1699,7 @@ void ActLight(int night) {
     if (g_switches.empty()) return;
     Target t{};
     if (!PickPrey(t)) return;
-    const bool wantOn = Rand(0.f, 1.f) >= 0.8f;
+    const bool wantOn = Rand(0.f, 1.f) >= 0.9f;
     struct C { void* sw; void* root; float d; };
     std::vector<C> cs;
     for (auto& [sw, idx] : g_switches) {
@@ -1729,7 +1729,9 @@ void ActLight(int night) {
     UE_LOGI("ls_entity: night %d -- she turns the lights %s near slot %d (%.0f cm away)", night, now ? "ON" : "OFF",
             t.slot, static_cast<double>(c.d));
     HoldSound(700);   // the switch's own click
-    if (was && !now && Rand(0.f, 1.f) < 0.2f + 0.08f * static_cast<float>(night)) Apparition(c.sw, c.root, night);
+    if (was && !now && Rand(0.f, 1.f) < 0.45f + 0.08f * static_cast<float>(night) &&
+        !Apparition(c.sw, c.root, night))
+        UE_LOGI("ls_entity: night %d -- no spot for her in that dark room (or she is already out)", night);
 }
 // Test aid (Kam 12-13 "launch with all lights on the base"): VOTVCOOP_LS_LIGHTS_ON=1 turns every base light on once,
 // a few seconds after a world loads, on the host (every peer lands it through kFxSwitch).
@@ -1896,7 +1898,8 @@ int HostAct(int night, uint32_t used) {
     struct W { int what; float w; };
     const float n = static_cast<float>(night);
     // Early nights mostly phantom sounds (subtle); screams and whispers grow with the night.
-    const W ws[] = {{0, 3.f}, {1, 0.3f + 0.6f * n}, {2, 0.8f + 0.3f * n}, {3, night >= 2 ? 0.5f * n : 0.f},
+    const W ws[] = {{0, 5.f + 0.8f * n},   // Kam 12-13: lights out far more often
+                     {1, 0.3f + 0.6f * n}, {2, 0.8f + 0.3f * n}, {3, night >= 2 ? 0.5f * n : 0.f},
                     {4, night >= 2 ? 0.4f * n : 0.f}, {5, night >= 3 ? 0.35f * n : 0.f}, {6, 0.5f + 0.6f * n},
                     {7, std::max(1.5f, 9.f - 1.1f * n)}};
     float sum = 0.f;
