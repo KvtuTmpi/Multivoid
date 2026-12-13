@@ -70,6 +70,7 @@
 #include "ue_wrap/world/world_singleton.h"
 
 #include <algorithm>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -954,6 +955,7 @@ struct Save {
     bool cured = false;
     bool revealed = false;
     std::vector<std::wstring> relics;
+    std::string lockedDoors;    // her night-7 lock: "key:wasActive|..." while it holds (a save made then keeps it)
 };
 Save g_s;
 bool g_saveRead = false;
@@ -1020,6 +1022,7 @@ void LoadState() {
         if (f.size() >= 14)
             g_s.boxAt0 = {std::strtof(f[11].c_str(), nullptr), std::strtof(f[12].c_str(), nullptr),
                           std::strtof(f[13].c_str(), nullptr)};
+        if (f.size() >= 15) g_s.lockedDoors = f[14];
     }
     UE_LOGI("ls_entity: this save's record -- crate %d at (%.0f, %.0f, %.0f), %zu valuables, armed %d, night 1 = %d, "
             "last attack %d, cured %d", g_s.box ? 1 : 0, g_s.boxAt.x, g_s.boxAt.y, g_s.boxAt.z, g_s.relics.size(),
@@ -1041,7 +1044,7 @@ void StoreState() {
     for (const std::wstring& r : g_s.relics) relics += (relics.empty() ? "" : ",") + coop::text::ToUtf8(r);
     char tail[96];
     std::snprintf(tail, sizeof(tail), "\t%.0f\t%.0f\t%.0f", g_s.boxAt0.x, g_s.boxAt0.y, g_s.boxAt0.z);
-    bytes += key + head + relics + tail + "\n";
+    bytes += key + head + relics + tail + "\t" + g_s.lockedDoors + "\n";
     const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
                                                                  coop::atomic_file::Mode::Replace,
                                                                  coop::atomic_file::Sync::ToDisk);
@@ -1709,6 +1712,7 @@ void LockDoors(bool lock, const char* why) {
             if (l.d && R::IsLiveByIndex(l.d, l.idx)) { ue_wrap::door::WriteActive(l.d, l.wasActive); ++n; }
         g_locked.clear();
         g_lockedAt = 0;
+        if (IsHost() && !g_s.lockedDoors.empty()) { g_s.lockedDoors.clear(); StoreState(); }
         UE_LOGI("ls_entity: the base's outside doors are let go (%s): %d", why, n);
         return;
     }
@@ -1726,6 +1730,16 @@ void LockDoors(bool lock, const char* why) {
     }
     g_lockedAt = NowMs();
     g_lockTickAt = 0;
+    if (IsHost()) {   // kept with her record, so a save made while they are held is put right at the next load
+        std::string rec;
+        for (const LockedDoor& l : g_locked) {
+            const std::wstring k = ue_wrap::door::GetKeyString(l.d);
+            if (k.empty() || k == L"None") continue;
+            rec += (rec.empty() ? "" : "|") + coop::text::ToUtf8(k) + (l.wasActive ? ":1" : ":0");
+        }
+        g_s.lockedDoors = rec;
+        StoreState();
+    }
     UE_LOGI("ls_entity: %zu outside doors of the base LOCKED (%s)", g_locked.size(), why);
 }
 void TickDoors(int64_t now) {
@@ -2278,6 +2292,23 @@ int64_t g_nextState = 0;
 void HostClock(int64_t now) {
     if (!g_worldIn || now - g_worldInAt < 15000) return;
     if (!g_saveRead) LoadState();
+    if (!g_s.lockedDoors.empty() && g_locked.empty() && !g_c.active) {   // a save made during her lock: undo it
+        std::map<std::wstring, bool> want;
+        for (const std::string& e : Split(g_s.lockedDoors, '|')) {
+            const size_t c = e.rfind(':');
+            if (c != std::string::npos) want[coop::text::FromUtf8Lossy(e.substr(0, c).c_str())] = e.substr(c + 1) == "1";
+        }
+        int n = 0;
+        if (ue_wrap::door::EnsureResolved())
+            for (void* dr : R::FindObjectsByClass(L"door_C")) {
+                if (!dr || !R::IsLive(dr)) continue;
+                const auto it = want.find(ue_wrap::door::GetKeyString(dr));
+                if (it != want.end()) { ue_wrap::door::WriteActive(dr, it->second); ++n; }
+            }
+        UE_LOGI("ls_entity: this save was made while her lock held -- %d of %zu doors given their power back", n, want.size());
+        g_s.lockedDoors.clear();
+        StoreState();
+    }
     ReadEnv();
     int hour = -1;
     const int day = ReadDay(&hour);
