@@ -261,7 +261,7 @@ void StartRun(int64_t now) {
         if (!g_spentSaid) { g_spentSaid = true; UE_LOGI("miku_quirks: run -- today's song (day %d) is spent", day); }
         return;
     }
-    if (!TakeSleep(kRunStartSleep)) { SaySleepy(now); return; }   // Kam 12-12: too sleepy for PoPiPo
+    if (!Ready()) { SaySleepy(now); return; }   // too sleepy for PoPiPo; plain running costs nothing (Kam 12-13)
     g_running = true;
     g_runAt = now;
     coop::hero_voice::PlayEvent(HV::Song);
@@ -299,7 +299,10 @@ void TickRun(void* me, bool miku, int64_t now) {
     if (!g_running) { PublishHud(false, 0.f, false); return; }
     const int64_t t = now - g_runAt;
     if (t >= kSongMs) { EndRun(me, "song done", true); PublishHud(false, 0.f, false); return; }
-    if (!g_boosted && t >= kChargeMs) BoostOn(me);
+    if (!g_boosted && t >= kChargeMs) {   // the power itself: its start cost lands when the boost kicks in
+        if (TakeSleep(kRunStartSleep)) BoostOn(me);
+        else { SaySleepy(now); EndRun(me, "too sleepy", false); PublishHud(false, 0.f, false); return; }
+    }
     if (!g_boosted) g_drainAt = 0;
     else if (g_drainAt == 0) g_drainAt = now;
     else if (now - g_drainAt >= kBoostDrainStepMs) {   // the boost drains her sleep while it is on
