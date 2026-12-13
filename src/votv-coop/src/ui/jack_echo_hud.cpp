@@ -120,14 +120,15 @@ void DrawBotMenu() {
         const float mid = -pi * 0.5f + i * slice;
         const float a0 = mid - slice * 0.5f + gap, a1 = mid + slice * 0.5f - gap;
         const bool sel = i == m.sel;
+        const bool off = m.off[i];   // greyed, as The Boss in the shop (Fix Power with nothing broken)
         dl->PathClear();
         dl->PathArcTo(c, r1, a0, a1, 32);
         dl->PathArcTo(c, r0, a1, a0, 32);
-        dl->PathFillConcave(sel ? IM_COL32(235, 235, 235, 215) : IM_COL32(12, 12, 12, 165));
+        dl->PathFillConcave(sel ? (off ? IM_COL32(110, 108, 104, 200) : IM_COL32(235, 235, 235, 215)) : IM_COL32(12, 12, 12, off ? 110 : 165));
         dl->PathClear();
         dl->PathArcTo(c, r1, a0, a1, 32);
         dl->PathArcTo(c, r0, a1, a0, 32);
-        dl->PathStroke(IM_COL32(235, 235, 235, sel ? 255 : 120), std::max(1.f, S(1.5f)), ImDrawFlags_Closed);
+        dl->PathStroke(IM_COL32(235, 235, 235, sel ? (off ? 150 : 255) : off ? 60 : 120), std::max(1.f, S(1.5f)), ImDrawFlags_Closed);
         const float rm = (r0 + r1) * 0.5f;
         const ImVec2 at(c.x + std::cos(mid) * rm, c.y + std::sin(mid) * rm);
         size_t longest = 0;   // the longest line of the label ("Fix\nTransformers")
@@ -145,7 +146,8 @@ void DrawBotMenu() {
             char line[20] = {};
             std::memcpy(line, l, std::min<size_t>(sizeof(line) - 1, static_cast<size_t>(e - l)));
             const ImVec2 lt = Font()->CalcTextSizeA(fs, FLT_MAX, 0.f, line);
-            Text(dl, fs, ImVec2(at.x - lt.x * 0.5f, ly), sel ? IM_COL32(15, 15, 15, 255) : IM_COL32(235, 235, 235, 255), line, !sel);
+            const ImU32 ink = off ? IM_COL32(150, 145, 130, 255) : sel ? IM_COL32(15, 15, 15, 255) : IM_COL32(235, 235, 235, 255);
+            Text(dl, fs, ImVec2(at.x - lt.x * 0.5f, ly), ink, line, !sel || off);
             ly += fs;
         }
         if (m.cmd[i] == m.mode)   // the mode it is in now

@@ -26,8 +26,12 @@
 #include "coop/world/explosion_sync.h"
 #include "coop/world/visitor_body.h"
 #include "coop/props/prop_hold.h"
+#include "coop/props/prop_key_index.h"
 #include "coop/props/remote_prop.h"
+#include "ue_wrap/actors/container_inventory.h"
+#include "ue_wrap/actors/inventory_item.h"
 #include "ue_wrap/actors/prop.h"
+#include "ue_wrap/actors/save_record.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/types.h"
@@ -104,14 +108,26 @@ constexpr ClipDef kClapClips[kCClips] = {
 // sync (birth, hold stream, release, destroy, join snapshot) shows it carried everywhere. Every peer draws the folded
 // copy on its own cube. Pose while folded: x, y, z / yaw the folded unit's feet and facing, `price` its pitch and roll
 // (int16 hundredths of a degree, high / low), `seq` 1 = the host asks whoever carries it to let go (Turn On).
+// The cube IS him (Kam 12-12: "He gives infinite cubes" -- no spare box is ever made): pocketed it is him in that
+// pack, dropped it is him again, and it keeps its prop key all the way (a pack's or a container's entry carries it,
+// and a drop's spawn takes it back). Pose while folded also: `eventMs` the key's hash (a pack's cube is found by it),
+// `seq` bit 2 = in a pack or a container (the folded copy hidden), `result` whose pack (kInChest: a container).
+// Every CL4P Pose: `seq` bit 4 = a generator is broken (Fix Power lit in the radial).
 constexpr const wchar_t* kBoxRow = L"cube";
 constexpr float kBoxX = 64.f, kBoxY = 52.f, kBoxZ = 84.f;   // its block, a little inside the folded mesh (67 x 56 x 88)
 constexpr float kFoldCx = -2.f, kFoldCz = 44.f;            // the folded mesh's middle over its feet (mesh space, cm)
-constexpr int64_t kBoxRetryMs = 2000;                      // the cube gone (pocketed, fell out of the world): a new one
+constexpr int64_t kBoxRetryMs = 2000;                      // the FIRST cube did not spawn: tried again (never a second one)
 constexpr int64_t kDropWaitMs = 4000;                      // Turn On while carried: the hand has this long to let go
 constexpr int64_t kBoxLookMs = 400;                        // CLIENT: the mirror cube looked for this often
 constexpr float kBoxFindCm = 250.f;
 constexpr int64_t kAdoptAfterMs = 15000;                   // HOST: a loaded world's leftover CL4P cubes, looked for once
+constexpr uint8_t kNoPack = 0xFF, kInChest = 0xFE;         // whose pack holds the cube: none known / a container
+constexpr int64_t kAwayCheckMs = 1000;                     // HOST: the cube out of the world -- where it is, this often
+constexpr int64_t kClaimFreshMs = 3000;                    // HOST: a client's "it is in my pack" holds this long
+constexpr int64_t kLostMs = 8000;                          // HOST: nowhere (no world, pack, container) this long: lost
+constexpr int64_t kPackSweepMs = 1000;                     // every peer: its own pack looked through for the cube
+constexpr int64_t kDropFindMs = 6000;                      // HOST: a carrier's keyless drop is looked for this long
+constexpr float kDropFindCm = 400.f;
 
 // ---- the sounds (bl2_loader.<kind><N>.wav: jack_shop/scripts/make_jack_clips.py) ----
 constexpr const char* kSfx = "bl2_loader";
@@ -408,6 +424,13 @@ struct Bot {
     int boxFails = 0;          // HOST: cube spawns that failed in a row (5: it stays folded where it is, no box)
     FVector lastRest{};        // HOST: the cube's last place at rest on the ground
     bool haveRest = false;
+    std::wstring boxKey;       // HOST: the cube's prop key (kept in a pack, a container, and back in the world)
+    uint32_t boxHash = 0;      // every peer: its hash (HOST from the key, CLIENT from the Pose); kept after it unfolds
+    bool pocketed = false;     // every peer: the cube is in a pack or a container (the folded copy hidden)
+    uint8_t packSlot = kNoPack;   // every peer: whose pack (kInChest: a container)
+    uint8_t claimSlot = kNoPack;  // HOST: the client whose pack last said it holds the cube
+    int64_t claimAt = 0, awaySince = 0, awayCheckAt = 0, packSweepAt = 0;
+    bool copyHidden = false;   // every peer: the copy hidden (pocketed)
 };
 std::vector<Bot> g_bots;
 uint32_t g_nextId = 1;
@@ -417,6 +440,8 @@ int g_sceneRows[kSceneCount];
 bool g_sceneSaid[kSceneCount] = {};
 bool g_rowsInit = false;
 uint32_t g_wheelBot = 0;   // the unit the wheel loop follows (0: none)
+bool g_powerBroken = false;   // every peer: a generator is broken (HOST reads it; CLIENT from a CL4P Pose's seq bit 4)
+int64_t g_powerAt = 0;        // HOST: next read
 int64_t g_lastTick = 0;
 
 const ClipDef& Clip(const Bot& b, uint8_t c) {
@@ -485,7 +510,11 @@ N::JackShopPayload PoseOf(const Bot& b, uint8_t op) {
         const auto h = [](float d) { return static_cast<uint16_t>(static_cast<int16_t>(std::clamp(d, -180.f, 180.f) * 100.f)); };
         p.price = static_cast<int32_t>((static_cast<uint32_t>(h(b.pitch)) << 16) | h(b.roll));
         p.seq = b.onAt ? 1u : 0u;
+        p.eventMs = b.boxHash;
+        if (b.pocketed) p.seq |= 2u;
+        p.result = b.pocketed ? b.packSlot : kNoPack;
     }
+    if (b.item == N::kJackItemClaptrap && g_powerBroken) p.seq |= 4u;
     return p;
 }
 
@@ -573,6 +602,86 @@ bool IsClapBox(void* box) {
            std::fabs((mx.Z - mn.Z) * s.Z - kBoxZ) < 1.5f;
 }
 
+// The cube's identity: its prop key (None / empty: not keyed yet) and that key's hash (never 0).
+std::wstring KeyOf(void* box) {
+    std::wstring k = box && R::IsLive(box) ? ue_wrap::prop::GetInteractableKeyString(box) : std::wstring{};
+    if (k == L"None") k.clear();
+    return k;
+}
+uint32_t KeyHash(const std::wstring& k) {
+    if (k.empty()) return 0;
+    uint32_t h = 2166136261u;
+    for (wchar_t c : k) { h ^= static_cast<uint32_t>(c); h *= 16777619u; }
+    return h ? h : 1u;
+}
+
+// ---- the local player's pack (hotbar slotArray_A, bag canvasInventory): the cube found by its key's hash ----
+namespace II = ue_wrap::inventory_item;
+namespace CI = ue_wrap::container_inventory;
+void* PackComp() {
+    void* me = coop::players::Registry::Get().Local();
+    if (!me || !R::IsLive(me)) return nullptr;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(me), L"inventoryComponent_player");
+    void* c = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(me) + off) : nullptr;
+    return c && ue_wrap::save_record::PlausibleObjPtr(c) && R::IsLive(c) ? c : nullptr;
+}
+struct PackHit { bool hotbar = false; int32_t index = -1; };
+bool PackFind(uint32_t hash, PackHit& out) {
+    void* comp = PackComp();
+    if (!hash || !comp || !II::Resolve()) return false;
+    const int32_t stride = II::Stride();
+    const wchar_t* arrs[2] = {L"slotArray_A", L"canvasInventory"};
+    for (int k = 0; k < 2; ++k) {
+        const int32_t off = R::FindPropertyOffset(R::ClassOf(comp), arrs[k]);
+        if (off < 0 || stride <= 0) continue;
+        const ue_wrap::save_record::Arr a = ue_wrap::save_record::ReadArr(comp, off);
+        if (!a.data || a.num < 0 || a.num > 4096) continue;
+        for (int32_t i = 0; i < a.num; ++i) {
+            II::Item it;
+            if (II::Read(a.data + static_cast<size_t>(i) * stride, it) && !II::IsEmpty(it) && KeyHash(it.key) == hash) {
+                out.hotbar = k == 0;
+                out.index = i;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+// VotV's own removal, the one the inventory screen and a container take call: removeInventoryItem(indexToRemove,
+// slotbar) on the component (slotbar: the hotbar's array).
+bool RemoveAt(void* comp, int32_t index, bool slotbar) {
+    void* fn = comp ? R::FindDispatchFunctionCached(R::ClassOf(comp), L"removeInventoryItem") : nullptr;
+    ue_wrap::ParamFrame f(fn);
+    return fn && f.valid() && f.Set<int32_t>(L"indexToRemove", index) && f.Set<bool>(L"slotbar", slotbar) && ue_wrap::Call(comp, f);
+}
+bool PackRemove(const PackHit& h) { return RemoveAt(PackComp(), h.index, h.hotbar); }
+
+// HOST: a container holding the cube by its key: the world containers (cheap), or every container component (`all`:
+// a drone's cargo, an ATV's trunk; a whole object walk, so only before a loss is called). `inv` / `idx` its entry.
+bool ChestFind(const std::wstring& key, bool all, void** inv = nullptr, int32_t* idx = nullptr) {
+    if (key.empty()) return false;
+    std::vector<void*> invs;
+    if (all) {
+        invs = R::FindObjectsByClass(L"inventoryComponent_C");
+    } else if (void* gm = ue_wrap::world_singleton::Gamemode()) {
+        static void* buf[2048];
+        const size_t n = CI::AllContainers(gm, buf, 2048);
+        for (size_t i = 0; i < n; ++i)
+            if (void* v = CI::InventoryOf(buf[i])) invs.push_back(v);
+    }
+    std::vector<II::Item> items;
+    for (void* v : invs) {
+        if (!v || !R::IsLive(v) || !CI::ReadContents(v, items, 4096)) continue;
+        for (size_t i = 0; i < items.size(); ++i)
+            if (!II::IsEmpty(items[i]) && items[i].key == key) {
+                if (inv) *inv = v;
+                if (idx) *idx = static_cast<int32_t>(i);
+                return true;
+            }
+    }
+    return false;
+}
+
 // The folded unit's feet / facing / tilt from where its cube is. False when the cube's place does not read.
 bool FromBox(Bot& b) {
     FVector at{}, s{}, mid{};
@@ -643,27 +752,55 @@ void DropBox(Bot& b) {
     b.boxIdx = -1;
 }
 
-// CLIENT, folded: its own mirror of the host's cube (the prop sync's, found by its row near the host's pose), hidden
-// and scaled here too; the host's let-go ask drops it from this peer's hand.
+// HOST: a cube that is his cube again (back in the world under its key, or a carrier's fresh drop): he rides it.
+void AdoptBox(Bot& b, void* a, const char* why) {
+    b.box = a;
+    b.boxIdx = R::InternalIndexOf(a);
+    DressBox(a);
+    JA::TraceIgnore(a, true);
+    if (const std::wstring k = KeyOf(a); !k.empty()) { b.boxKey = k; b.boxHash = KeyHash(k); }
+    b.pocketed = false;
+    b.packSlot = b.claimSlot = kNoPack;
+    b.awaySince = 0;
+    FromBox(b);
+    b.nextPose = 0;
+    UE_LOGI("hyperion_bots: HOST the CL4P unit %u rides its cube again (%s) %p at (%.0f, %.0f, %.0f)", b.id, why, a, b.pos.X,
+            b.pos.Y, b.pos.Z);
+}
+
+// CLIENT, folded: its own mirror of the host's cube (the prop sync's, found by its row near the host's pose and by its
+// key's hash -- never a hand's display cube or a plain cube lying by), hidden and scaled here too; the host's let-go
+// ask drops it from this peer's hand. In a pack or a container there is no mirror to ride.
 void ClientBox(Bot& b, int64_t now) {
-    if (b.item != N::kJackItemClaptrap || b.mode != N::kJackCmdOff || b.clip != kCFolded) {
+    if (b.item != N::kJackItemClaptrap || b.mode != N::kJackCmdOff || b.clip != kCFolded || b.pocketed) {
         b.box = nullptr;   // the host's destroy takes the mirror away
         return;
     }
     if (!BoxLive(b)) b.box = nullptr;
     if (now >= b.boxLookAt) {
         b.boxLookAt = now + kBoxLookMs;
+        if (b.box && b.boxHash && KeyHash(KeyOf(b.box)) != b.boxHash) {
+            UE_LOGI("hyperion_bots: the CL4P unit %u's cube %p is not his (its key differs) -- let go", b.id, b.box);
+            if (BoxLive(b)) E::SetActorHiddenInGame(b.box, false);
+            b.box = nullptr;
+        }
         if (!b.box) {
             const FVector m = Turn(ue_wrap::FRotator{b.targetPitch, b.targetYaw, b.targetRoll}, FVector{kFoldCx, 0.f, kFoldCz});
             std::vector<void*> taken;
             for (const Bot& o : g_bots)
                 if (o.box && &o != &b) taken.push_back(o.box);
-            const ue_wrap::prop::NearbyExclusion ex{taken.data(), taken.size()};
-            if (void* c = ue_wrap::prop::FindNearbySameClass(L"prop_C", FVector{b.target.X + m.X, b.target.Y + m.Y, b.target.Z + m.Z},
-                                                             kBoxFindCm, kBoxRow, ex)) {
-                b.box = c;
-                b.boxIdx = R::InternalIndexOf(c);
-                UE_LOGI("hyperion_bots: the CL4P unit %u rides this peer's cube %p", b.id, c);
+            for (int tries = 0; tries < 8; ++tries) {
+                const ue_wrap::prop::NearbyExclusion ex{taken.data(), taken.size()};
+                void* c = ue_wrap::prop::FindNearbySameClass(L"prop_C", FVector{b.target.X + m.X, b.target.Y + m.Y, b.target.Z + m.Z},
+                                                             kBoxFindCm, kBoxRow, ex);
+                if (!c) break;
+                if (!b.boxHash || KeyHash(KeyOf(c)) == b.boxHash) {
+                    b.box = c;
+                    b.boxIdx = R::InternalIndexOf(c);
+                    UE_LOGI("hyperion_bots: the CL4P unit %u rides this peer's cube %p", b.id, c);
+                    break;
+                }
+                taken.push_back(c);
             }
         }
         if (BoxLive(b)) DressBox(b.box);   // hidden and scaled (again: the mirror may be remade)
@@ -740,10 +877,17 @@ void ShowCopy(Bot& b) {
         b.body = coop::visitor_body::Add(b.copy.actor, b.copy.comp, loader ? kLoaderRadiusCm : kClapRadiusCm,
                                          loader ? kLoaderHalfCm : kClapHalfCm, b.copy.feetOffset, 1.f, IsHost());
         UE_LOGI("hyperion_bots: %s %u hitbox %s", ItemName(b.item), b.id, b.body.comp ? "on" : "NOT made");
+        b.copyHidden = false;
     }
     const bool folded = b.item == N::kJackItemClaptrap && b.mode == N::kJackCmdOff;
     coop::visitor_body::Set(b.body, !folded);   // folded: no capsule, the cube is what the hand and the world touch
-    if (folded) PlaceFolded(b);
+    const bool hide = folded && b.pocketed;     // in a pack or a container: not drawn anywhere
+    if (hide != b.copyHidden) {
+        E::SetActorHiddenInGame(b.copy.actor, hide);
+        b.copyHidden = hide;
+    }
+    if (hide) {
+    } else if (folded) PlaceFolded(b);
     else JA::Place(b.copy, b.pos, b.yaw, kYawOffset);
     if (b.copy.shownClip != b.clip) {
         const float rate = b.item == N::kJackItemClaptrap && b.clip == kCMove && b.walking ? 1.3f
@@ -965,9 +1109,9 @@ void QueueCmdLine(const Bot& b, uint8_t scene, bool pair, int64_t now) {
     QueueScene(b, scene, pair, now, kCmdWaitMs);
 }
 // Jack's WANDER_OFF one-liner, picked at random among the rows that fit the botched order: row 4 ("I said the
-// GENERATORS!") only when the order was Repair Generators or Fix Transformers (Kam 12-12).
+// GENERATORS!") only when the order was Fix Power (Kam 12-12; the old Fix Transformers id is taken as it).
 bool WanderOffRowFits(int row, uint8_t cmd) {
-    if (row == 4) return cmd == N::kJackCmdRepair || cmd == N::kJackCmdTransf;
+    if (row == 4) return cmd == N::kJackCmdRepair;
     return true;
 }
 bool QueueWanderOff(const Bot& b, uint8_t cmd, int64_t now) {
@@ -1596,6 +1740,19 @@ bool RunTask(Bot& b, float dt, int64_t now) {
     return true;
 }
 
+// HOST: whether any generator is broken (Fix Power has work). The generator rows, as BrainRepair reads them.
+bool AnyGenBroken() {
+    namespace G = ue_wrap::generator;
+    std::vector<void*> gens;
+    if (!G::EnsureResolved()) return false;
+    G::ReadGenerators(gens);
+    for (void* g : gens) {
+        G::Row r{};
+        if (g && G::ReadRow(g, r) && r.broken) return true;
+    }
+    return false;
+}
+
 // HOST, the CL4P unit on Repair: the next broken generator, or done and back to following.
 void BrainRepair(Bot& b, float dt, int64_t now) {
     if (RunTask(b, dt, now)) return;
@@ -1617,7 +1774,7 @@ void BrainRepair(Bot& b, float dt, int64_t now) {
     }
     if (best && StartTask(b, kTaskGen, best, -1, bestAt, now)) return;
     UE_LOGI("hyperion_bots: %s %u repairs done (%d mended) -- following again", ItemName(b.item), b.id, b.repaired);
-    if (b.repaired > 0) QueueScene(b, b.mode == N::kJackCmdTransf ? kSCTransfDone : kSCRepairDone, false, now);
+    if (b.repaired > 0) QueueScene(b, Roll(0, 1) ? kSCTransfDone : kSCRepairDone, false, now);   // Fix Power: one pool
     b.repaired = 0;
     b.mode = N::kJackCmdFollow;
     b.nextPose = 0;
@@ -1957,13 +2114,24 @@ void BrainWander(Bot& b, float dt, int64_t now) {
 
 // HOST: Turn On, the box let go: it unfolds where the box came to rest -- on the NavMesh by it (in water or over a
 // ledge: the nearest walkable spot, else the box's last rest on the ground, else a digistruct beside who asked) --
-// the cube goes, Unfold plays, then it follows who asked from that spot with a fresh path.
-void Unfold(Bot& b, int64_t now) {
+// the cube goes, Unfold plays, then it follows who asked from that spot with a fresh path. `beside` >= 0: it
+// digistructs beside that player instead (Turn On in a pack; a lost cube, beside the host), `why` said in the log.
+void Unfold(Bot& b, int64_t now, int beside = -1, const char* why = nullptr) {
     void* ctx = JA::WorldCtx();
     FVector at = b.pos, on{};
     const char* how = "where the box lies (no NavMesh near)";
     bool digi = false;
-    if (ctx && E::ProjectToNav(ctx, b.pos, FVector{300.f, 300.f, 600.f}, &on)) {
+    if (beside >= 0) {
+        void* body = BodyOf(beside);
+        if (!body) body = BodyOf(coop::players::Registry::Get().LocalPeerId());   // gone: beside the host
+        FVector him{};
+        if (body && E::TryGetActorLocation(body, him)) {
+            at = FVector{him.X, him.Y, him.Z - 90.f};
+            if (ctx && E::ProjectToNav(ctx, at, FVector{400.f, 400.f, 600.f}, &on)) at = on;
+        }
+        how = why ? why : "beside a player";
+        digi = true;
+    } else if (ctx && E::ProjectToNav(ctx, b.pos, FVector{300.f, 300.f, 600.f}, &on)) {
         at = on;
         how = "by the box";
     } else if (ctx && b.haveRest && E::ProjectToNav(ctx, b.lastRest, FVector{400.f, 400.f, 600.f}, &on)) {
@@ -1987,6 +2155,10 @@ void Unfold(Bot& b, int64_t now) {
     }
     b.box = nullptr;
     b.boxIdx = -1;
+    b.boxKey.clear();   // boxHash stays: a pack still holding that cube gives it up (TickPack)
+    b.pocketed = false;
+    b.packSlot = b.claimSlot = kNoPack;
+    b.awaySince = 0;
     b.pos = at;
     b.pitch = b.roll = 0.f;
     b.mode = N::kJackCmdFollow;
@@ -2007,8 +2179,82 @@ void Unfold(Bot& b, int64_t now) {
             at.Y, at.Z, static_cast<unsigned>(b.leader));
 }
 
-// HOST, mode Off: the fold, then the box. The cube's place is the unit's (the hand and the world move it); a cube gone
-// (pocketed, out of the world) comes back at its last rest. Turn On waits for the hand to let go (asked to).
+// HOST: the cube is out of the world. Back under its key (dropped, taken out of a container): him again. In a pack
+// (the host's own, read here; a client's, by its claim) or a container: he is in there, hidden, nothing spawned.
+// Nowhere for kLostMs (destroyed, sold, its carrier gone with it): a true loss, he digistructs back beside the host.
+// He never comes back while his cube exists anywhere, and no second cube is ever made.
+void BoxAway(Bot& b, int64_t now) {
+    if (now < b.boxLookAt) return;
+    b.boxLookAt = now + 250;   // the key read a few times a second (a miss catches the object index up)
+    if (void* a = coop::prop_key_index::Find(b.boxKey)) {
+        AdoptBox(b, a, b.pocketed ? (b.packSlot == kInChest ? "taken out of a container" : "dropped from a pack") : "found again");
+        return;
+    }
+    if (now < b.awayCheckAt) return;
+    b.awayCheckAt = now + kAwayCheckMs;
+    const uint8_t me = static_cast<uint8_t>(coop::players::Registry::Get().LocalPeerId());
+    uint8_t where = kNoPack;
+    PackHit h;
+    void* chest = nullptr;
+    int32_t chestIdx = -1;
+    if (PackFind(b.boxHash, h)) where = me;
+    else if (b.claimSlot < coop::players::kMaxPeers && now - b.claimAt < kClaimFreshMs && BodyOf(b.claimSlot)) where = b.claimSlot;
+    else if (ChestFind(b.boxKey, false, &chest, &chestIdx)) where = kInChest;
+    // a client's drop whose spawn did not keep the key: a fresh cube at that carrier's feet, just after
+    if (where == kNoPack && b.pocketed && b.packSlot < coop::players::kMaxPeers && b.packSlot != me &&
+        now - b.claimAt < kClaimFreshMs + kDropFindMs) {
+        FVector feet{};
+        if (void* body = BodyOf(b.packSlot); body && E::TryGetActorLocation(body, feet)) {
+            std::vector<void*> taken;
+            for (const Bot& o : g_bots)
+                if (o.box && &o != &b) taken.push_back(o.box);
+            const ue_wrap::prop::NearbyExclusion ex{taken.data(), taken.size()};
+            if (void* c = ue_wrap::prop::FindNearbySameClass(L"prop_C", feet, kDropFindCm, kBoxRow, ex); c && !IsClapBox(c)) {
+                AdoptBox(b, c, "a fresh cube at its carrier's feet");
+                return;
+            }
+        }
+    }
+    if (where == kInChest) b.awayCheckAt = now + 3 * kAwayCheckMs;   // the containers' read is the dear one
+    if (where != kNoPack) {
+        if (!b.pocketed || b.packSlot != where) {
+            if (where == kInChest) UE_LOGI("hyperion_bots: HOST the CL4P unit %u is in a container (its cube, key kept)", b.id);
+            else UE_LOGI("hyperion_bots: HOST the CL4P unit %u is in slot %u's pack (its cube, key kept)", b.id, static_cast<unsigned>(where));
+            b.nextPose = 0;
+        }
+        b.pocketed = true;
+        b.packSlot = where;
+        b.awaySince = 0;
+        FVector feet{};
+        if (where < coop::players::kMaxPeers)
+            if (void* body = BodyOf(where); body && E::TryGetActorLocation(body, feet)) b.pos = FVector{feet.X, feet.Y, feet.Z - 90.f};
+        if (b.onAt) {   // Turn On in a pack: up beside its carrier, the pack's cube gone (a client's own sweep takes its)
+            if (where == me && !PackRemove(h)) UE_LOGW("hyperion_bots: HOST the host's pack kept the CL4P unit %u's cube", b.id);
+            if (where == kInChest && !RemoveAt(chest, chestIdx, false))
+                UE_LOGW("hyperion_bots: HOST the container kept the CL4P unit %u's cube", b.id);
+            Unfold(b, now, where < coop::players::kMaxPeers ? where : b.onBy, "beside its carrier (Turn On in a pack)");
+        }
+        return;
+    }
+    if (!b.awaySince) {
+        b.awaySince = now;
+        UE_LOGI("hyperion_bots: HOST the CL4P unit %u's cube is in no pack, container or world -- %lld s before it counts as lost",
+                b.id, static_cast<long long>(kLostMs / 1000));
+    }
+    if (now - b.awaySince < kLostMs) return;
+    if (ChestFind(b.boxKey, true)) {   // a drone's cargo, an ATV's trunk
+        b.pocketed = true;
+        b.packSlot = kInChest;
+        b.awaySince = 0;
+        b.nextPose = 0;
+        return;
+    }
+    b.onBy = me;
+    Unfold(b, now, me, "beside the host (its cube is gone: destroyed, sold, or its carrier left)");
+}
+
+// HOST, mode Off: the fold, then its one cube. The cube's place is the unit's (the hand and the world move it); out of
+// the world, BoxAway. Turn On waits for the hand to let go (asked to).
 void BrainOff(Bot& b, int64_t now) {
     b.walking = false;
     if (b.clip != kCFold && b.clip != kCFolded) {
@@ -2023,24 +2269,35 @@ void BrainOff(Bot& b, int64_t now) {
         b.haveRest = true;
         if (b.onAt) { Unfold(b, now); return; }   // Turn On while it folded: straight back up
         b.boxFails = 0;
+        b.boxKey.clear();
+        b.pocketed = false;
+        b.packSlot = b.claimSlot = kNoPack;
+        b.awaySince = 0;
         if (SpawnBox(b)) JA::TraceIgnore(b.box, true);   // the bots' ground traces never stand on it
         else { b.boxRetryAt = now + kBoxRetryMs; ++b.boxFails; }
         return;
     }
     if (!BoxLive(b)) {
         b.box = nullptr;
+        if (!b.boxKey.empty()) { BoxAway(b, now); return; }
+        // its cube never came (the spawn failed, or went before its key was read): its first one, a few tries
         if (b.onAt) { Unfold(b, now); return; }
         if (now < b.boxRetryAt || b.boxFails >= 5) return;
         b.boxRetryAt = now + kBoxRetryMs;
-        if (b.haveRest) b.pos = b.lastRest;
-        b.pitch = b.roll = 0.f;
-        UE_LOGI("hyperion_bots: HOST the CL4P unit %u's box is gone (pocketed or out of the world) -- a new one at (%.0f, %.0f, %.0f)",
-                b.id, b.pos.X, b.pos.Y, b.pos.Z);
         if (SpawnBox(b)) { JA::TraceIgnore(b.box, true); b.boxFails = 0; }
         else ++b.boxFails;
         b.nextPose = 0;
         return;
     }
+    if (b.boxKey.empty()) {   // the key is written in the cube's init, after the spawn returns
+        if (const std::wstring k = KeyOf(b.box); !k.empty()) {
+            b.boxKey = k;
+            b.boxHash = KeyHash(k);
+            b.nextPose = 0;
+            UE_LOGI("hyperion_bots: HOST the CL4P unit %u's cube is key %ls", b.id, k.c_str());
+        }
+    }
+    if (b.pocketed) { b.pocketed = false; b.packSlot = kNoPack; b.nextPose = 0; }
     const FVector was = b.pos;
     if (!FromBox(b)) return;
     const FVector mid = [&] { const FVector m = Turn(ue_wrap::FRotator{b.pitch, b.yaw, b.roll}, FVector{kFoldCx, 0.f, kFoldCz});
@@ -2097,6 +2354,32 @@ void BrainClaptrap(Bot& b, float dt, int64_t now) {
     Follow(b, dt, now);
 }
 
+// Every peer, the CL4P unit: its cube in this peer's own pack. Folded: a client tells the host it holds him (the
+// host reads its own pack in BoxAway). Up (Turn On, or back after a loss): the pack's cube is not him any more, so it
+// goes -- a second CL4P cube never stays.
+void TickPack(Bot& b, int64_t now, bool host) {
+    if (b.item != N::kJackItemClaptrap || !b.boxHash || now < b.packSweepAt) return;
+    b.packSweepAt = now + kPackSweepMs;
+    PackHit h;
+    if (!PackFind(b.boxHash, h)) return;
+    if (b.mode == N::kJackCmdOff) {
+        if (host) return;
+        N::JackShopPayload p{};
+        p.op = N::kJackOpBoxHeld;
+        p.item = b.item;
+        p.id = b.id;
+        p.seq = b.boxHash;
+        p.result = 1;
+        auto& reg = coop::players::Registry::Get();
+        p.slot = static_cast<uint8_t>(reg.LocalPeerId());
+        N::Session* s = Sess();
+        if (s && s->connected()) s->SendReliable(N::ReliableKind::JackShop, &p, sizeof(p));
+        return;
+    }
+    if (PackRemove(h)) UE_LOGI("hyperion_bots: the CL4P unit %u is up -- his cube leaves this peer's pack", b.id);
+    else UE_LOGW("hyperion_bots: the CL4P unit %u is up but this peer's pack kept his cube (removeInventoryItem refused)", b.id);
+}
+
 void Reveal(Bot& b, int64_t now, bool host) {
     if (b.revealed) return;
     b.revealed = true;
@@ -2150,6 +2433,8 @@ void Remove(uint32_t id, bool destroyed) {
             g_wheelBot = 0;
         }
         DropBox(*it);
+        if (PackHit h; it->boxHash && PackFind(it->boxHash, h) && PackRemove(h))   // he left: his cube is not a spare
+            UE_LOGI("hyperion_bots: the CL4P unit %u's cube leaves this peer's pack with him", id);
         JA::Kill(it->copy);
         UE_LOGI("hyperion_bots: %s %u %s", ItemName(it->item), id, destroyed ? "destroyed" : "gone");
         g_bots.erase(it);
@@ -2336,21 +2621,22 @@ int Options(const Bot& b, int cmd[kMaxOpts], const char* name[kMaxOpts]) {
     add(N::kJackCmdStay, "Stay");
     add(N::kJackCmdPatrol, "Patrol");
     add(N::kJackCmdServers, "Fix\nServers");
-    add(N::kJackCmdTransf, "Fix\nTransformers");
-    add(N::kJackCmdRepair, "Repair\nGenerators");
+    add(N::kJackCmdRepair, "Fix\nPower");   // Kam 12-12: Repair Generators + Fix Transformers, one order
     add(N::kJackCmdPat, "Pat");
     add(N::kJackCmdOff, "Turn Off");
     return n;
 }
+// A slice shown but not pickable: Fix Power while no generator is broken (Kam 12-12: "he wont do it if its not needed").
+bool Greyed(const Bot& b, int cmd) { return b.item == N::kJackItemClaptrap && cmd == N::kJackCmdRepair && !g_powerBroken; }
 const char* CmdName(uint8_t c) {
     switch (c) {
     case N::kJackCmdPatrol: return "Patrol";
     case N::kJackCmdFollow: return "Follow";
     case N::kJackCmdStay: return "Stay";
-    case N::kJackCmdRepair: return "Repair Generators";
+    case N::kJackCmdRepair: return "Fix Power";
     case N::kJackModeWander: return "Wander";
     case N::kJackCmdServers: return "Fix Servers";
-    case N::kJackCmdTransf: return "Fix Transformers";
+    case N::kJackCmdTransf: return "Fix Power (old id)";
     case N::kJackCmdOff: return "Turn Off";
     case N::kJackCmdOn: return "Turn On";
     case N::kJackCmdPat: return "Pat";
@@ -2369,6 +2655,7 @@ uint32_t AimedBot() {
     float bestT = kUseReachCm;
     for (const Bot& b : g_bots) {
         if (!b.revealed || !b.copy.Live() || b.mode == 0) continue;   // a wandering unit is aimed at, for its busy hint
+        if (b.pocketed) continue;                                       // in a pack: nothing to aim at
         const bool loader = b.item == N::kJackItemLoader;
         const bool folded = !loader && b.mode == N::kJackCmdOff;   // its box: the folded block's middle
         const float half = folded ? kBoxZ * 0.5f : loader ? kLoaderHalfCm : kClapHalfCm;
@@ -2484,7 +2771,8 @@ void TickMenu() {
             const Bot* b = Find(g_menuBot);
             int cmd[kMaxOpts] = {};
             const char* nm[kMaxOpts] = {};
-            if (b && g_menuSel >= 0 && g_menuSel < Options(*b, cmd, nm)) SendCommand(*b, static_cast<uint8_t>(cmd[g_menuSel]));
+            if (b && g_menuSel >= 0 && g_menuSel < Options(*b, cmd, nm) && !Greyed(*b, cmd[g_menuSel]))
+                SendCommand(*b, static_cast<uint8_t>(cmd[g_menuSel]));
             CloseRadial();
         } else if (k == kKeyEsc && g_menuOpen) {
             CloseRadial();
@@ -2527,6 +2815,7 @@ void TickMenu() {
         for (int i = 0; i < n; ++i) {
             std::snprintf(h.opts[i], sizeof(h.opts[i]), "%s", nm[i]);
             h.cmd[i] = cmd[i];
+            h.off[i] = Greyed(*show, cmd[i]);
         }
         h.mode = show->mode;
         h.busy = show->mode == N::kJackModeWander;
@@ -2654,10 +2943,20 @@ void OnAttackClick() {
     if (const Bot* b = Find(g_huntAim); b && b->hunter && b->revealed && b->copy.Live()) SendHit(*b);
 }
 
-void OnCommand(const N::JackShopPayload& p, int senderSlot) {
+void OnCommand(const N::JackShopPayload& in, int senderSlot) {
     if (!IsHost() || senderSlot < 0 || senderSlot >= coop::players::kMaxPeers) return;
+    N::JackShopPayload p = in;
+    if (p.op == N::kJackOpCommand && p.cue == N::kJackCmdTransf) p.cue = N::kJackCmdRepair;   // an older peer's Fix Transformers
     if (p.op == N::kJackOpHit) {
         HostHit(p.id, senderSlot);
+        return;
+    }
+    if (p.op == N::kJackOpBoxHeld) {   // a client's pack holds the folded CL4P unit's cube (its key's hash in `seq`)
+        Bot* hb = Find(p.id);
+        if (hb && hb->item == N::kJackItemClaptrap && hb->mode == N::kJackCmdOff && hb->boxHash && p.seq == hb->boxHash) {
+            hb->claimSlot = static_cast<uint8_t>(senderSlot);
+            hb->claimAt = NowMs();
+        }
         return;
     }
     Bot* b = Find(p.id);
@@ -2733,6 +3032,22 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         UE_LOGI("hyperion_bots: HOST %s %u: Turn On by slot %d -- following", ItemName(b->item), b->id, senderSlot);
         return;
     }
+    if (clap && p.cue == N::kJackCmdRepair && !AnyGenBroken()) {   // Fix Power with nothing broken (a race with the grey-out)
+        if (b->task != kTaskNone) EndTask(*b);
+        b->mode = N::kJackCmdFollow;
+        b->leader = static_cast<uint8_t>(senderSlot);
+        b->walking = false;
+        b->nav = Nav{};
+        b->busyUntil = 0;
+        b->repaired = 0;
+        HostCue(*b, kCueServoUp);
+        b->nextPose = 0;
+        QueueScene(*b, Roll(0, 1) ? kSCTransfDone : kSCRepairDone, false, now);   // "done" -- nothing needed it
+        g_powerBroken = false;
+        UE_LOGI("hyperion_bots: HOST %s %u: Fix Power by slot %d -- no generator is broken, following", ItemName(b->item), b->id,
+                senderSlot);
+        return;
+    }
     if (clap && Roll(1, 100) <= kConfusePct) {   // BAD: it got it wrong, and wanders off
         if (b->task != kTaskNone) EndTask(*b);
         b->prevMode = was == N::kJackCmdOff ? N::kJackCmdStay : was;   // turned on wrong: it comes back on, idle
@@ -2781,8 +3096,7 @@ void OnCommand(const N::JackShopPayload& p, int senderSlot) {
         case N::kJackCmdFollow:  cmdLine = kSCFollow; break;
         case N::kJackCmdStay:    cmdLine = kSCStay; break;
         case N::kJackCmdPatrol:  cmdLine = kSCPatrol; break;
-        case N::kJackCmdRepair:  start = kSCRepairStart; break;
-        case N::kJackCmdTransf:  start = kSCTransfStart; break;
+        case N::kJackCmdRepair:  start = Roll(0, 1) ? kSCTransfStart : kSCRepairStart; break;   // Fix Power: one pool
         case N::kJackCmdServers: start = kSCServersStart; break;
         case N::kJackCmdOn:      start = kSCOn; break;
         default: break;
@@ -2854,10 +3168,16 @@ void OnWire(const N::JackShopPayload& p) {
             b->targetPitch = static_cast<float>(static_cast<int16_t>(t >> 16)) / 100.f;
             b->targetRoll = static_cast<float>(static_cast<int16_t>(t & 0xFFFFu)) / 100.f;
             b->dropAsk = (p.seq & 1u) != 0;
+            if (p.eventMs) b->boxHash = p.eventMs;   // an older host sends 0: no hash, the nearest cube
+            b->pocketed = (p.seq & 2u) != 0;
+            b->packSlot = b->pocketed ? p.result : kNoPack;
         } else {
             b->targetPitch = b->targetRoll = 0.f;
             b->dropAsk = false;
+            b->pocketed = false;
+            b->packSlot = kNoPack;
         }
+        if (p.item == N::kJackItemClaptrap) g_powerBroken = (p.seq & 4u) != 0;
         b->mode = p.flags;
         if (p.flags == N::kJackModeHunt) b->hunter = true;
         SetClip(*b, p.clip);
@@ -2882,6 +3202,14 @@ void Tick() {
     const bool host = IsHost();
     if (host) TickSays(now);
     if (host) TickAdopt(now);
+    if (host && now >= g_powerAt) {   // Fix Power lit or greyed in every peer's radial (CL4P Poses carry it)
+        g_powerAt = now + 2000;
+        const bool was = g_powerBroken;
+        g_powerBroken = AnyGenBroken();
+        if (was != g_powerBroken)
+            for (Bot& b : g_bots)
+                if (b.item == N::kJackItemClaptrap) b.nextPose = 0;
+    }
     if (g_bots.empty()) {
         if (g_menuOpen) CloseRadial();
         g_aimA.store(0, std::memory_order_release);
@@ -2958,6 +3286,7 @@ void Tick() {
             PlayCue(b);
             ClientBox(b, now);
         }
+        TickPack(b, now, host);
         ShowCopy(b);
         TickLamp(b, dark && b.mode != N::kJackCmdOff, dt);
         TickFuse(b, now);

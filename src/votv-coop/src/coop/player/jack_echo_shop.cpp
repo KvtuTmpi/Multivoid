@@ -548,6 +548,7 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
         break;
     case N::kJackOpCommand:
     case N::kJackOpHit:   // a hit on the hunter EXP-Loader (jack_calls' missed call)
+    case N::kJackOpBoxHeld:   // a client's pack holds the folded CL4P unit's cube
         if (host) coop::hyperion_bots::OnCommand(p, senderSlot);
         break;
     case N::kJackOpCallRing:

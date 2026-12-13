@@ -4735,11 +4735,11 @@ inline constexpr uint8_t kJackOpCommand = 7;
 inline constexpr uint8_t kJackCmdPatrol = 1;
 inline constexpr uint8_t kJackCmdFollow = 2;
 inline constexpr uint8_t kJackCmdStay   = 3;
-inline constexpr uint8_t kJackCmdRepair = 4;   // the CL4P unit: mend every broken generator, then follow again
+inline constexpr uint8_t kJackCmdRepair = 4;   // the CL4P unit's Fix Power: mend every broken generator, then follow again
 inline constexpr uint8_t kJackModeWander = 5;  // Pose `flags` only: the CL4P unit got an order wrong and wanders off (no commands)
 // Since 2919, the CL4P unit's Omega actions (kerfurOmega's radial). 5 is the wander mode above, so they start at 6.
 inline constexpr uint8_t kJackCmdServers = 6;   // mend every broken signal server (serverBox fix), then follow again
-inline constexpr uint8_t kJackCmdTransf  = 7;   // the Omega's fix_transformers: the base's generators, as Repair (its own lines)
+inline constexpr uint8_t kJackCmdTransf  = 7;   // the old Fix Transformers: since 12-12 the host takes it as Repair (Fix Power)
 inline constexpr uint8_t kJackCmdOff     = 8;   // powered down where it stands (also its mode); Turn On wakes it
 inline constexpr uint8_t kJackCmdOn      = 9;   // only while off: back on, idle (Stay)
 inline constexpr uint8_t kJackCmdPat     = 10;  // the Omega's pat: a happy wiggle, its mode unchanged
@@ -4766,6 +4766,9 @@ inline constexpr uint8_t kJackOpCallLoader = 11;
 inline constexpr uint8_t kJackOpHit        = 12;
 inline constexpr uint8_t kJackOpCallRingFx = 13;
 inline constexpr uint8_t kJackOpCallState  = 14;
+// BoxHeld (client to host; appended 12-12, an older host drops the op): the sender's pack holds folded CL4P unit `id`'s
+// cube, `seq` that cube's key hash (the folded Pose's `eventMs`). Sent every second while it does.
+inline constexpr uint8_t kJackOpBoxHeld    = 15;
 inline constexpr uint8_t kJackModeHunt     = 11;
 inline constexpr uint8_t kJackCallReplyAnswered = 1;
 inline constexpr uint8_t kJackCallReplyMissed   = 2;
