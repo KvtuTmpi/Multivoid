@@ -1674,6 +1674,25 @@ bool Apparition(void* sw, void* root, int night) {
     return false;
 }
 bool PickPrey(Target& t);
+// Kam 12-13 "make her smart": the rooms she darkened (switches she put out). While a player is in one and its light
+// is still off, she works faster there and picks that player first.
+struct Dark { void* sw; int32_t idx; void* root; };
+std::vector<Dark> g_dark;
+bool InHerDark(Target& out) {
+    for (size_t i = 0; i < g_dark.size();) {
+        const Dark& d = g_dark[i];
+        bool on = true;
+        if (!R::IsLiveByIndex(d.sw, d.idx) || !d.root || !LS::TryReadActive(d.root, on) || on) {
+            g_dark.erase(g_dark.begin() + static_cast<std::ptrdiff_t>(i));   // a player put it back on
+            continue;
+        }
+        ++i;
+    }
+    for (const Target& t : LivePlayers())
+        for (const Dark& d : g_dark)
+            if (Dist3D(PlaceOf(d.sw), t.at) < 1000.f) { out = t; return true; }
+    return false;
+}
 // A client lands her flip: the switch nearest x,y,z through its own use() (the switch moves and its lamps with it),
 // then the group set outright if the breaker gate held use() back.
 void ApplySwitch(const Pt& at, bool on) {
@@ -1726,6 +1745,7 @@ void ActLight(int night) {
         LS::TryReadActive(c.root, now);
     }
     if (now == was) return;
+    if (!now) g_dark.push_back({c.sw, R::InternalIndexOf(c.sw), c.root});
     HostFx(kFxSwitch, PlaceOf(c.sw), now ? 1 : 0);
     UE_LOGI("ls_entity: night %d -- she turns the lights %s near slot %d (%.0f cm away)", night, now ? "ON" : "OFF",
             t.slot, static_cast<double>(c.d));
@@ -1764,6 +1784,7 @@ void TestAllLightsOn(int64_t now) {
             static_cast<int>(g_switches.size()));
 }
 bool PickPrey(Target& t) {
+    if (InHerDark(t)) return true;   // whoever is in a room she darkened
     if (SomeoneInBase(t)) return true;
     const auto all = LivePlayers();
     if (all.empty()) return false;
@@ -2243,13 +2264,17 @@ void HostClock(int64_t now) {
         return;
     }
     const int64_t after = std::max(now, g_busyUntil);
+    Target dk{};
+    const bool dark = InHerDark(dk);   // someone is in a room she darkened: she is quicker there
     if (g_burstLeft > 0) {
-        g_nextAct = after + static_cast<int64_t>(Rand(1000.f, 4000.f));
+        g_nextAct = after + static_cast<int64_t>(dark ? Rand(500.f, 1500.f) : Rand(1000.f, 4000.f));
         return;
     }
     const float f = static_cast<float>(night - 1) / (kNights - 1);
     const float gap = static_cast<float>(kActEveryMs) * std::pow(static_cast<float>(kActEvery7Ms) / kActEveryMs, f);
-    g_nextAct = after + static_cast<int64_t>(gap * Rand(0.65f, 1.35f) * (g_testEnv == 1 ? (1.f / 3.f) : 1.f));
+    g_nextAct = after + static_cast<int64_t>(gap * Rand(0.65f, 1.35f) * (g_testEnv == 1 ? (1.f / 3.f) : 1.f) *
+                                             (dark ? 0.35f : 1.f));
+    if (dark) UE_LOGI("ls_entity: night %d -- slot %d is in a room she darkened: her next burst comes sooner", night, dk.slot);
 }
 
 // ---- every peer: its own player's flashlight on her ----
