@@ -70,8 +70,8 @@ constexpr float kMinSleepHours = 1.f;
 // kSleepFloor. At or under it she is too sleepy: every power refuses until the meter is over kSleepReady again.
 constexpr float   kSleepFloor = 10.f;
 constexpr float   kSleepReady = 30.f;
-constexpr float   kRunStartSleep = 5.f;
-constexpr float   kBoostSleepPerS = 2.f;
+[[maybe_unused]] constexpr float kRunStartSleep = 5.f;
+constexpr float   kBoostSleepPerS = 1.f / 3.f;   // Kam 12-13: "only use 1% every 3 sec when running"
 constexpr int64_t kBoostDrainStepMs = 250;   // the boost's drain is written this often
 constexpr int64_t kSleepySayMs = 8000;       // the "Too sleepy" line, at most this often
 
@@ -272,6 +272,7 @@ void StartRun(int64_t now) {
 void EndRun(void* me, const char* why, bool playedOut) {
     if (!g_running) return;
     g_running = false;
+    g_drainAt = 0;
     if (!playedOut) coop::hero_voice::PlayEvent(HV::SongStop);
     BoostOff(me);
     if (playedOut) {
@@ -299,12 +300,9 @@ void TickRun(void* me, bool miku, int64_t now) {
     if (!g_running) { PublishHud(false, 0.f, false); return; }
     const int64_t t = now - g_runAt;
     if (t >= kSongMs) { EndRun(me, "song done", true); PublishHud(false, 0.f, false); return; }
-    if (!g_boosted && t >= kChargeMs) {   // the power itself: its start cost lands when the boost kicks in
-        if (TakeSleep(kRunStartSleep)) BoostOn(me);
-        else { SaySleepy(now); EndRun(me, "too sleepy", false); PublishHud(false, 0.f, false); return; }
-    }
-    if (!g_boosted) g_drainAt = 0;
-    else if (g_drainAt == 0) g_drainAt = now;
+    if (!g_boosted && t >= kChargeMs) BoostOn(me);
+    // the whole run (charging and boosted) drains 1 every 3 s; no start cost (Kam 12-13)
+    if (g_drainAt == 0) g_drainAt = now;
     else if (now - g_drainAt >= kBoostDrainStepMs) {   // the boost drains her sleep while it is on
         const float pts = kBoostSleepPerS * static_cast<float>(now - g_drainAt) / 1000.f;
         g_drainAt = now;
