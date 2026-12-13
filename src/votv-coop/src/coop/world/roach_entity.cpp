@@ -285,6 +285,8 @@ struct Run {
         bool exterior = false;        // one side in the base, one out: an entrance
         bool open = false;
         float angle = 0.f;            // round the base's middle, for the patrol order
+        float halfW = 0.f;            // half its opening's width
+        bool thinX = false;           // the way through runs along X (the opening lies along Y)
     };
     std::vector<DoorAt> doors;
     std::vector<int> entrances;       // indices into doors, in patrol order
@@ -302,6 +304,9 @@ struct Run {
     // a player he could not reach is let be for a while
     int ignoreSlot = -1;
     int64_t ignoreUntil = 0;
+    // in the base only once he has passed an OPEN door's opening (Kam 12-13 "he somehow weaseled himself inside")
+    bool inside = false;
+    int64_t nearOpenEntranceAt = -100000;
     int64_t wanderPauseUntil = 0;
     int64_t nextSee = 0;
     int preySlot = -1;
@@ -901,6 +906,25 @@ float TurnToward(float yaw, float want, int64_t dtMs) {
     return std::fabs(d) <= step ? want : yaw + (d > 0 ? step : -step);
 }
 
+// Does the floor segment a..b cross a CLOSED door's opening (its door line, a little wider than the door)?
+bool CrossesClosedDoor(const Pt& a, const Pt& b) {
+    for (const Run::DoorAt& d : g_r.doors) {
+        if (d.open || !R::IsLiveByIndex(d.door, d.idx)) continue;
+        if (std::fabs(a.z - d.mid.z) > 220.f && std::fabs(b.z - d.mid.z) > 220.f) continue;
+        const float w = d.halfW + 40.f;
+        // the door line p..q, and a 2D segment intersection
+        const float px = d.thinX ? d.mid.x : d.mid.x - w, py = d.thinX ? d.mid.y - w : d.mid.y;
+        const float qx = d.thinX ? d.mid.x : d.mid.x + w, qy = d.thinX ? d.mid.y + w : d.mid.y;
+        auto cross = [](float ox, float oy, float ax, float ay, float bx, float by) {
+            return (ax - ox) * (by - oy) - (ay - oy) * (bx - ox);
+        };
+        const float d1 = cross(px, py, qx, qy, a.x, a.y), d2 = cross(px, py, qx, qy, b.x, b.y);
+        const float d3 = cross(a.x, a.y, b.x, b.y, px, py), d4 = cross(a.x, a.y, b.x, b.y, qx, qy);
+        if (((d1 > 0) != (d2 > 0)) && ((d3 > 0) != (d4 > 0))) return true;
+    }
+    return false;
+}
+
 bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
     out.clear();
     void* ctx = coop::players::Registry::Get().Local();
@@ -915,6 +939,17 @@ bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
         if (pa || pb) ok = E::FindNavPath(ctx, a2, b2, pts);
     }
     if (!ok || pts.size() < 2) return false;
+    // never a path through a shut door (the NavMesh runs through doors)
+    Pt from = g_c.pos;
+    for (size_t i = 1; i < pts.size(); ++i) {
+        const Pt to{pts[i].X, pts[i].Y, pts[i].Z};
+        if (CrossesClosedDoor(from, to)) {
+            static int s_said = 0;
+            if (s_said < 10) { ++s_said; UE_LOGI("roach_entity: the path to (%.0f, %.0f) runs through a shut door -- refused", goal.x, goal.y); }
+            return false;
+        }
+        from = to;
+    }
     out = std::move(pts);
     return true;
 }
@@ -932,6 +967,10 @@ enum class Walk { kMoving, kArrived, kBlocked, kNoPath };
 
 // Something solid between his feet at `from` and `to` (feet places), at his knees or at his shell's top?
 bool BodyBlocked(const Pt& from, const Pt& to, std::wstring* what) {
+    if (CrossesClosedDoor(from, to)) {
+        if (what) *what = L"a shut door";
+        return true;
+    }
     for (const float lift : {KneeCm(), 8.f + 0.9f * BodyTallCm()}) {
         if (Blocked(Pt{from.x, from.y, from.z + lift}, Pt{to.x, to.y, to.z + lift}, what)) return true;
     }
@@ -1425,6 +1464,8 @@ void ListDoors() {
         if (a.exterior && InBase(a.sideA)) std::swap(a.sideA, a.sideB);   // sideA outside, sideB in
         ue_wrap::door::TryReadOpenIntent(d, a.open);
         a.angle = std::atan2(a.mid.y - kBaseCentre.y, a.mid.x - kBaseCentre.x);
+        a.halfW = std::max(ext.X, ext.Y);
+        a.thinX = thinX;
         g_r.doors.push_back(a);
     }
     for (int i = 0; i < static_cast<int>(g_r.doors.size()); ++i)
@@ -1464,6 +1505,7 @@ void WatchDoors(int64_t ms) {
             if (s_said < 40) { ++s_said; UE_LOGI("roach_entity: door at (%.0f, %.0f)%s %s", d.mid.x, d.mid.y,
                                                  d.exterior ? " (entrance)" : "", open ? "OPENS" : "closes"); }
         }
+        if (open && d.exterior && Dist2D(d.mid, g_c.pos) < HalfLength() + d.halfW + 120.f) g_r.nearOpenEntranceAt = ms;
         if (g_r.rush >= 0 || !open) continue;
         if (outside && d.exterior) {
             g_r.rush = i;
@@ -1489,6 +1531,7 @@ bool TickRush(int64_t ms, int64_t dtMs) {
     if (g_r.rush < 0) return false;
     const Walk w = WalkTo(g_r.rushTo, kSpeedSprint, dtMs, 90.f, true);
     if (w == Walk::kMoving && ms < g_r.rushUntil) return true;
+    if (w == Walk::kArrived && g_r.doors[g_r.rush].exterior && InBase(g_c.pos)) g_r.nearOpenEntranceAt = ms;
     UE_LOGI("roach_entity: his door rush ends (%s)", w == Walk::kArrived ? "through" : ms >= g_r.rushUntil ? "too long" : "shut");
     g_r.rush = -1;
     ResetPath();
@@ -1545,7 +1588,10 @@ void TickPatrol(int64_t ms, int64_t dtMs) {
         g_c.loop = kLoopIdle;
         g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, d.mid), dtMs);
     } else if (t < 2600) {
-        WalkTo(d.mid, kSpeedSeek * 0.6f, dtMs, HalfLength() + 20.f, true);
+        // the bump stops short of the door line: a lunge at it, never into it
+        const float dd = std::max(Dist2D(d.sideA, d.mid), 1.f), keep = std::min(HalfLength() + 40.f, dd);
+        const Pt at{d.mid.x + (d.sideA.x - d.mid.x) * keep / dd, d.mid.y + (d.sideA.y - d.mid.y) * keep / dd, d.sideA.z};
+        WalkTo(at, kSpeedSeek * 0.6f, dtMs, 30.f, true);
     } else {
         next("probed");
     }
@@ -1657,10 +1703,15 @@ void HostRun(int64_t dtMs) {
 
     ListDoors();
     WatchDoors(ms);
+    if (!g_r.inside && g_c.phase != kPhLeave && InBase(g_c.pos) && ms - g_r.nearOpenEntranceAt < 4000) {
+        g_r.inside = true;
+        UE_LOGI("roach_entity: he is in through an open entrance");
+    }
     g_c.loop = kLoopWalk;
     switch (g_c.phase) {
     case kPhSeek: {
-        if (InBase(g_c.pos)) {
+        if (!g_r.inside && InBase(g_c.pos) && ms - g_r.nearOpenEntranceAt < 4000) g_r.inside = true;
+        if (g_r.inside) {
             g_r.insideSince = ms;
             g_r.insideBusyAt = ms;
             SetPhase(kPhInside, "he got in");
@@ -1678,7 +1729,7 @@ void HostRun(int64_t dtMs) {
         for (const Target& t : LivePlayers())
             if (t.slot == g_r.preySlot) { prey = t; have = true; }
         if (!have || ms - g_r.preySeenAt > kLoseMs) {
-            const bool inside = InBase(g_c.pos) || g_r.backPhase == kPhInside;
+            const bool inside = g_r.inside;
             SetPhase(inside ? static_cast<uint8_t>(kPhInside) : static_cast<uint8_t>(kPhSeek),
                      have ? "he lost sight of his prey" : "his prey is gone");
             if (g_c.phase == kPhInside) g_r.insideBusyAt = ms;
@@ -1697,7 +1748,11 @@ void HostRun(int64_t dtMs) {
                 g_r.biteShowUntil = ms + 400;
                 HostShot(kShotAttack);
                 Bite(prey);
-                if (InBase(g_c.pos) && ++g_r.bites >= kBitesBeforeFlee) StartRetreat("two bites");
+                if (g_r.inside) {
+                    ++g_r.bites;
+                    UE_LOGI("roach_entity: inside bite %d of %d", g_r.bites, kBitesBeforeFlee);
+                    if (g_r.bites >= kBitesBeforeFlee) { StartRetreat("two bites"); break; }
+                }
             }
             break;
         }
@@ -1705,7 +1760,7 @@ void HostRun(int64_t dtMs) {
             // he cannot reach them (a shut door, a wall): let them be a while and go about his business
             g_r.ignoreSlot = g_r.preySlot;
             g_r.ignoreUntil = ms + 12000;
-            const bool inside = InBase(g_c.pos) || g_r.backPhase == kPhInside;
+            const bool inside = g_r.inside;
             SetPhase(inside ? static_cast<uint8_t>(kPhInside) : static_cast<uint8_t>(kPhSeek), "his prey is out of reach");
             g_r.insideBusyAt = ms;
         }
