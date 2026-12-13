@@ -625,6 +625,161 @@ void TickSanity(int64_t now, int64_t dtMs) {
     if (step > 0.f) coop::hero_passives::AddSanity(step);
 }
 
+// ---- her face on the computer screen (Kam 12-13): when she turns the PC off, a player looking at its screen from
+// within 4 m sees ~0.8 s of her face (MI_LS_Scare_<n> on T_LS_Scare_<n>, the frames in ls.pak; Kam's own image swaps
+// in by that texture name) on a thin quad over the laptop's screen widget, then the screen is black. Each peer its own.
+constexpr int kScareFrames = 3;
+constexpr int64_t kScareFrameMs = 260;
+struct Scare {
+    void* quad = nullptr;
+    int32_t quadIdx = -1;
+    void* mats[kScareFrames] = {};
+    bool tried = false;
+    int64_t startAt = 0;
+    int shown = -1;
+};
+Scare g_scare;
+bool ScareQuadLive() {
+    return g_scare.quad && g_scare.quadIdx >= 0 && R::IsLive(g_scare.quad) &&
+           R::InternalIndexOf(g_scare.quad) == g_scare.quadIdx;
+}
+bool ScareReady() {
+    if (ScareQuadLive()) return true;
+    g_scare.quad = nullptr;
+    static ue_wrap::GcPin s_pins[kScareFrames + 1];
+    int n = 0;
+    for (int i = 0; i < kScareFrames; ++i) {
+        wchar_t path[96];
+        std::swprintf(path, 96, L"/Game/Mods/VOTVCoop/ls/MI_LS_Scare_%d.MI_LS_Scare_%d", i, i);
+        g_scare.mats[i] = ue_wrap::asset_load::LoadObjectByPath(path);
+        if (g_scare.mats[i]) { s_pins[i].Pin(g_scare.mats[i]); ++n; }
+    }
+    void* mesh = ue_wrap::asset_load::LoadObjectByPath(L"/Engine/BasicShapes/Cube.Cube");
+    void* cls = R::FindClass(L"StaticMeshActor");
+    if (n == 0 || !mesh || R::ClassNameOf(mesh) != L"StaticMesh" || !cls) {
+        if (!g_scare.tried) UE_LOGW("ls_entity: her screen frames (%d) or the engine cube did not load -- no PC jumpscare", n);
+        g_scare.tried = true;
+        return false;
+    }
+    s_pins[kScareFrames].Pin(mesh);
+    void* q = E::SpawnActor(cls, ue_wrap::FVector{0.f, 0.f, -100000.f});
+    void* comp = q ? E::GetStaticMeshComponent(q) : nullptr;
+    if (!q || !comp) {
+        if (q) E::DestroyActor(q);
+        return false;
+    }
+    E::SetComponentMobility(comp, 2);
+    E::SetStaticMesh(comp, mesh);
+    E::SetActorEnableCollision(q, false);
+    E::SetActorHiddenInGame(q, true);
+    g_scare.quad = q;
+    g_scare.quadIdx = R::InternalIndexOf(q);
+    return true;
+}
+void ScareHide() {
+    if (ScareQuadLive()) E::SetActorHiddenInGame(g_scare.quad, true);
+    g_scare.startAt = 0;
+    g_scare.shown = -1;
+}
+// The laptop's screen widget: its centre, world rotation and size (cm); false when it does not resolve.
+bool ScreenOf(void* laptop, ue_wrap::FVector& at, ue_wrap::FRotator& rot, float& w, float& h) {
+    static void* s_cls = nullptr;
+    static int32_t s_off = -1;
+    if (void* c = R::ClassOf(laptop); c != s_cls) {
+        s_cls = c;
+        s_off = c ? R::FindPropertyOffset(c, L"screen") : -1;
+        if (s_off < 0) UE_LOGW("ls_entity: laptop_C.screen did not resolve -- no PC jumpscare");
+    }
+    if (s_off < 0) return false;
+    void* scr = *reinterpret_cast<void**>(static_cast<uint8_t*>(laptop) + s_off);
+    if (!scr || !R::IsLive(scr)) return false;
+    static void* s_wcls = nullptr;
+    static int32_t s_size = -1, s_pivot = -1;
+    if (void* c = R::ClassOf(scr); c != s_wcls) {
+        s_wcls = c;
+        s_size = c ? R::FindPropertyOffset(c, L"DrawSize") : -1;
+        s_pivot = c ? R::FindPropertyOffset(c, L"Pivot") : -1;
+    }
+    if (s_size < 0 || !E::TryGetComponentLocation(scr, at) || !E::TryGetComponentWorldRotation(scr, rot)) return false;
+    const int32_t* ds = reinterpret_cast<const int32_t*>(static_cast<uint8_t*>(scr) + s_size);
+    float sx = 1.f, sy = 1.f, sz = 1.f;
+    static void* s_scaleFn = nullptr;
+    if (!s_scaleFn) {
+        if (void* c = R::FindClass(L"SceneComponent")) s_scaleFn = R::FindFunction(c, L"GetComponentScale");
+    }
+    if (s_scaleFn) {
+        ue_wrap::ParamFrame f(s_scaleFn);
+        if (f.valid() && ue_wrap::Call(scr, f)) {
+            const ue_wrap::FVector s = f.Get<ue_wrap::FVector>(L"ReturnValue");
+            if (s.Y > 0.f && s.Z > 0.f) { sx = s.X; sy = s.Y; sz = s.Z; }
+        }
+    }
+    (void)sx;
+    w = static_cast<float>(ds[0]) * sy;
+    h = static_cast<float>(ds[1]) * sz;
+    if (!(w > 1.f && h > 1.f && w < 1000.f && h < 1000.f)) return false;
+    float px = 0.5f, py = 0.5f;
+    if (s_pivot >= 0) {
+        const float* pv = reinterpret_cast<const float*>(static_cast<uint8_t*>(scr) + s_pivot);
+        if (std::isfinite(pv[0]) && std::isfinite(pv[1])) { px = pv[0]; py = pv[1]; }
+    }
+    // the widget's quad spans local Y (width) and Z (height) around its pivot: move to its centre
+    const float r = rot.Roll * 3.14159265f / 180.f, p = rot.Pitch * 3.14159265f / 180.f, y = rot.Yaw * 3.14159265f / 180.f;
+    const float cy = std::cos(y), sy_ = std::sin(y), cp = std::cos(p), sp = std::sin(p), cr = std::cos(r), sr = std::sin(r);
+    const ue_wrap::FVector fwd{cp * cy, cp * sy_, sp};
+    const ue_wrap::FVector right{sr * sp * cy - cr * sy_, sr * sp * sy_ + cr * cy, -sr * cp};
+    const ue_wrap::FVector up{-(cr * sp * cy + sr * sy_), cy * sr - cr * sp * sy_, cr * cp};
+    const float oy = (px - 0.5f) * w, oz = (py - 0.5f) * h;
+    at.X += right.X * oy - up.X * oz + fwd.X * 0.4f;
+    at.Y += right.Y * oy - up.Y * oz + fwd.Y * 0.4f;
+    at.Z += right.Z * oy - up.Z * oz + fwd.Z * 0.4f;
+    return true;
+}
+// kFxPc on this machine: the scare starts for a player looking at the screen within 4 m.
+void PcScareStart() {
+    if (!coop::players::Registry::Get().Local()) return;
+    void* lap = ue_wrap::laptop::Instance();
+    if (!lap || !R::IsLive(lap)) return;
+    ue_wrap::FVector at{};
+    ue_wrap::FRotator rot{};
+    float w = 0.f, h = 0.f;
+    if (!ScreenOf(lap, at, rot, w, h)) return;
+    const ue_wrap::FVector cam = E::GetCameraLocation();
+    const ue_wrap::FRotator cr = E::GetCameraRotation();
+    const float dx = at.X - cam.X, dy = at.Y - cam.Y, dz = at.Z - cam.Z;
+    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+    const float p = cr.Pitch * 3.14159265f / 180.f, y = cr.Yaw * 3.14159265f / 180.f;
+    const float look = d > 1.f ? (std::cos(p) * std::cos(y) * dx + std::cos(p) * std::sin(y) * dy + std::sin(p) * dz) / d : 1.f;
+    if (d > 400.f || look < 0.75f) {
+        UE_LOGI("ls_entity: the PC went off -- no jumpscare here (%.0f cm, look %.2f)", static_cast<double>(d),
+                static_cast<double>(look));
+        return;
+    }
+    if (!ScareReady()) return;
+    E::SetActorLocation(g_scare.quad, at);
+    E::SetActorRotation(g_scare.quad, rot);
+    E::SetActorScale3D(g_scare.quad, ue_wrap::FVector{0.004f, w / 100.f, h / 100.f});
+    g_scare.startAt = NowMs();
+    g_scare.shown = -1;
+    UE_LOGI("ls_entity: her face on the PC screen (%.0f cm, %.0f x %.0f cm)", static_cast<double>(d),
+            static_cast<double>(w), static_cast<double>(h));
+}
+void TickPcScare(int64_t now) {
+    if (g_scare.startAt == 0) return;
+    if (!ScareQuadLive()) { ScareHide(); return; }
+    const int64_t t = now - g_scare.startAt;
+    const int frame = static_cast<int>(t / kScareFrameMs);
+    if (frame >= kScareFrames) { ScareHide(); return; }   // the screen is black: the laptop is off
+    if (frame == g_scare.shown) return;
+    g_scare.shown = frame;
+    int k = frame;
+    while (k > 0 && !g_scare.mats[k]) --k;
+    if (void* m = g_scare.mats[k]) {
+        if (void* comp = E::GetStaticMeshComponent(g_scare.quad)) E::SetComponentMaterial(comp, 0, m);
+    }
+    E::SetActorHiddenInGame(g_scare.quad, false);
+}
+
 // A one-shot whose clips were not warm yet is tried again for a few seconds (the Roach's first sound was lost so).
 struct ShotWish { uint8_t fx = 0, order = 0, speaker = 0; Pt at{}; int64_t until = 0, nextAt = 0; };
 ShotWish g_shotWish;
@@ -692,6 +847,7 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         if (HV::WorldPlay(kChShot, kClipName, HV::Event::Pc, n > 0 ? order % n : -1, false, at.x, at.y, at.z, 1.f, 0) < 0)
             return false;
         HV::WorldRange(kChShot, kShotRangeCm);
+        PcScareStart();
         break;
     }
     case kFxChase: {
@@ -1932,8 +2088,13 @@ void Tick() {
             Send(PoseNow(N::kStoryOpPose));
         }
     }
-    if (coop::players::Registry::Get().Local()) TickSanity(now, dt);   // her mark on this player's sanity, also after she goes
-    else g_san = San{};                                                  // a world unloaded: nothing to give back
+    if (coop::players::Registry::Get().Local()) {
+        TickSanity(now, dt);   // her mark on this player's sanity, also after she goes
+        TickPcScare(now);
+    } else {
+        g_san = San{};         // a world unloaded: nothing to give back
+        g_scare.startAt = 0;
+    }
     if (!g_c.active) return;
     static int64_t s_noLocalSince = 0;
     if (!coop::players::Registry::Get().Local()) {
