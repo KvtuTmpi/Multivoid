@@ -1783,12 +1783,9 @@ void TestAllLightsOn(int64_t now) {
 }
 bool PickPrey(Target& t) {
     if (InHerDark(t)) return true;   // whoever is in a room she darkened
-    if (Rand(0.f, 1.f) < 0.75f && VictimTarget(t)) return true;   // the one she is bullying
-    if (SomeoneInBase(t)) return true;
-    const auto all = LivePlayers();
-    if (all.empty()) return false;
-    t = all[RandInt(static_cast<int>(all.size()))];
-    return true;
+    if (Rand(0.f, 1.f) < 0.75f && VictimTarget(t) && NearBase(t.at)) return true;   // the one she is bullying
+    // Kam 12-13: "ONLY harasses ... when people are in the base; out of the base she won't follow them".
+    return SomeoneInBase(t);
 }
 // A point just behind a player (their back, 0.8-1.6 m, +-40 degrees), else beside them; head height.
 Pt BehindPlayer(const Target& t) {
@@ -1980,9 +1977,9 @@ int HostAct(int night, uint32_t used) {
 }
 
 // ---- HOST: the night-7 attack ----
-void StartAttack(int nightIdx) {
+bool StartAttack(int nightIdx) {
     Target t{};
-    if (LivePlayers().empty() || !Nearest(kBaseCentre, t)) return;
+    if (!SomeoneInBase(t)) return false;   // she only strikes inside the base: she waits for them to come home
     PowerCut("her attack");
     HostFx(kFxDay7Start, kBaseCentre);
     Pt at = AroundPlayer(t, 1500.f, 2200.f);
@@ -1993,6 +1990,7 @@ void StartAttack(int nightIdx) {
     g_m.nextTake = NowMs() + (ms > 0 ? ms : 6000);
     g_s.lastAttack = nightIdx;
     StoreState();
+    return true;
 }
 void NextChaseTake(int64_t now) {
     int n = HV::WorldClipCount(kClipName, HV::Event::Day7);
@@ -2020,6 +2018,11 @@ void TickChase(int64_t now, int64_t dtMs) {
         if (t.slot == g_m.prey) { prey = t; have = true; }
     if (!have && Nearest(g_c.pos, prey)) { g_m.prey = prey.slot; have = true; }
     if (!have) { StartFade("nobody left to chase"); return; }
+    if (!NearBase(prey.at)) {   // they got out of the base: she does not follow
+        HostFx(kFxChaseStop, g_c.pos);
+        StartFade("her prey left the base");
+        return;
+    }
     g_c.clip = kClipRun;
     if (Dist2D(g_c.pos, prey.at) < kCatchCm && std::fabs(g_c.pos.z - prey.at.z) < 200.f) {
         g_m.caught = true;
@@ -2242,7 +2245,7 @@ void HostClock(int64_t now) {
         if (late && now >= s_roll) {
             s_roll = now + 30000;
             if (g_testEnv == 1 || (g_nightEnv > 0 ? now - g_worldInAt > 45000 : Rand(0.f, 1.f) < 0.2f)) {
-                StartAttack(idx);
+                if (!StartAttack(idx)) return;   // nobody in the base: she tries again in 30 s
                 g_s.cycleStart = idx + 1;   // a week without an attack: night 1 again tomorrow
                 StoreState();
                 return;
@@ -2252,7 +2255,7 @@ void HostClock(int64_t now) {
     // Kam 12-13: a burst of 3 different acts, each after the last one's sound ended + 1-4 s, never two sounds at once;
     // between bursts ~120 s on night 1, ~45 s on night 4, ~15 s on night 7 (+-35%, a third of that under the test).
     if (now < g_nextAct || now < g_busyUntil) return;
-    if (LivePlayers().empty()) { g_nextAct = now + 5000; return; }
+    { Target in{}; if (!SomeoneInBase(in)) { g_nextAct = now + 5000; return; } }   // nobody home: she waits
     if (g_burstLeft <= 0) { g_burstLeft = 3; g_burstUsed = 0; g_burstTries = 0; PickVictim(); }
     const int what = HostAct(night, g_burstUsed);
     if (what >= 0) {
