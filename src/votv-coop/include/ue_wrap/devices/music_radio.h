@@ -46,4 +46,14 @@ std::wstring DefaultAssetFolder();
 // the call does not run.
 bool ImportRadio();
 
+// The radio's `mediaPlayer` member, or null. Every radio (the music radio, the ATV's, the walkie) holds the one
+// shared /Game/test/mediaPlayer_radio there, and its ReceiveBeginPlay binds its MediaSound to it, then Closes it.
+void* Player(void* radio);
+
+// Write the radio's `mediaPlayer` member raw (null allowed). False when the member is not found.
+bool SetPlayerMember(void* radio, void* player);
+
+// The radio's MediaSound component handed `player` (MediaSoundComponent::SetMediaPlayer), as its BeginPlay does.
+bool BindSound(void* radio, void* player);
+
 }  // namespace ue_wrap::music_radio

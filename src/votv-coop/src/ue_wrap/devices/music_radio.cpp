@@ -107,4 +107,21 @@ bool ImportRadio() {
     return f.valid() && ue_wrap::Call(gm, f);
 }
 
+void* Player(void* radio) { return IsRadio(radio) ? Member(radio, L"MediaPlayer") : nullptr; }
+
+bool SetPlayerMember(void* radio, void* player) {
+    const int32_t off = IsRadio(radio) ? Off(radio, L"MediaPlayer") : -1;
+    if (off < 0) return false;
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(radio) + off) = player;
+    return true;
+}
+
+bool BindSound(void* radio, void* player) {
+    void* sound = IsRadio(radio) ? Member(radio, L"MediaSound") : nullptr;
+    void* fn = sound ? R::FindDispatchFunctionCached(R::ClassOf(sound), L"SetMediaPlayer") : nullptr;
+    if (!fn) return false;
+    ue_wrap::ParamFrame f(fn);
+    return f.valid() && f.Set<void*>(L"NewMediaPlayer", player) && ue_wrap::Call(sound, f);
+}
+
 }  // namespace ue_wrap::music_radio

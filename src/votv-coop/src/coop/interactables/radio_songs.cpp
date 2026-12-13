@@ -8,7 +8,10 @@
 #include "coop/player/skin_registry.h"  // PakDirs: the pack's songs sit beside its skins
 
 #include "ue_wrap/core/log.h"
+#include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/devices/music_radio.h"
+#include "ue_wrap/devices/tv.h"
+#include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/world_singleton.h"
 
 #ifndef NOMINMAX
@@ -247,8 +250,59 @@ std::vector<std::wstring> PackList() {
     return out;
 }
 
+namespace {
+
+namespace SG = ue_wrap::script_gate;
+
+// Every radio holds the one shared media player, and its ReceiveBeginPlay Closes that player: any radio, ATV or
+// walkie that begins play mid-song (a spawn, a peer's copy, a prop put down) cut the song playing on another radio.
+// Around that BeginPlay the radio's player member is nulled while another radio of this world has a track open, so
+// its Close lands on nothing; after it, the member is put back and its sound bound as the BeginPlay would have.
+UE_FACT_FN(kRowRadioBeginPlay, "radio_songs", L"prop_radio_internet_C", L"ReceiveBeginPlay", Declared);
+constexpr int kTagBeginPlay = 0x52444C10;
+bool g_beginWatched = false;
+struct Kept {
+    void* radio;
+    void* player;
+};
+std::vector<Kept> g_kept;  // radios inside their BeginPlay with the player member nulled
+
+SG::Verdict OnRadioBeginPlayPre(const SG::Call& call) {
+    void* radio = call.object;
+    void* player = MR::Player(radio);
+    if (!player) return SG::Verdict::Run;
+    bool other = false;
+    for (void* r : MR::FindAll())
+        if (r != radio && MR::Player(r) == player) other = true;
+    if (!other || !(ue_wrap::tv::Duration(radio) > 0.0)) return SG::Verdict::Run;  // nothing open: the Close is harmless
+    if (!MR::SetPlayerMember(radio, nullptr)) return SG::Verdict::Run;
+    g_kept.push_back({radio, player});
+    return SG::Verdict::Run;
+}
+
+void OnRadioBeginPlayPost(const SG::Call& call) {
+    for (size_t i = g_kept.size(); i-- > 0;) {
+        if (g_kept[i].radio != call.object) continue;
+        const Kept k = g_kept[i];
+        g_kept.erase(g_kept.begin() + static_cast<std::ptrdiff_t>(i));
+        MR::SetPlayerMember(k.radio, k.player);
+        const bool bound = MR::BindSound(k.radio, k.player);
+        UE_LOGI("radio_songs: a radio began play mid-song -- its BeginPlay's Close skipped, the song plays on (sound "
+                "bound %d)", bound ? 1 : 0);
+        return;
+    }
+}
+
+}  // namespace
+
 void Tick() {
     if (!On()) return;
+    if (!g_beginWatched) {
+        g_beginWatched = true;
+        if (!SG::WatchName(kRowRadioBeginPlay, kTagBeginPlay, &OnRadioBeginPlayPre, &OnRadioBeginPlayPost))
+            UE_LOGW("radio_songs: the radio's BeginPlay watch was refused -- a radio that begins play mid-song still "
+                    "cuts the song");
+    }
     if (g_job.load(std::memory_order_acquire) == 0) {
         for (const std::wstring& dir : coop::skins::PakDirs())
             if (IsDir(dir + L"\\radio_music")) g_sources.push_back(dir + L"\\radio_music");

@@ -10,6 +10,8 @@
 // world started before the copy was done (or uses its own asset folder), the gamemode's list is rebuilt, at most once
 // a world and only when a copy wrote a file since the last rebuild.
 // The walkie talkie never opens the radio's list, so it never plays them. `radio_links=0` turns the copy off.
+// Every radio (music, ATV, walkie) shares one media player and Closes it in its ReceiveBeginPlay: Tick also watches
+// that BeginPlay so a radio beginning play mid-song (a spawn, a peer's copy) no longer cuts the song on another.
 // Game thread, except where said.
 
 #pragma once
