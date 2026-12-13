@@ -14,6 +14,9 @@
 // GetSkinTexture, a slot-0 'tex' MID) for her mesh, built like a hero skin (heroes/fit.py onto the anthro-kerfur
 // skeleton), so the game's own kerfurOmegaV1 clips drive her with no retarget. miku_quirks' song clip (<skin>.song<N>)
 // on a hero_voice world channel for the duet. engine_attach's socket snap (the Killer Wisp grab) holds her bread.
+// The song's follow (Kam 12-12): hyperion_bots' Follow (engine_nav path, start/stop distances, catch-up step-in); its
+// glow: skin_effects' state glow on a body and visitor_light's on a copy (scs_rig point lights); its guard:
+// revive_protection's flag (mainPlayer_C.startInvinc) held by Miku's own peer.
 
 #include "coop/world/teto_visit.h"
 
@@ -28,6 +31,7 @@
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
+#include "coop/player/revive_protection.h"
 #include "coop/save/save_transfer.h"
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
@@ -37,6 +41,7 @@
 #include "coop/world/visitor_light.h"
 #include "coop/world/yamcha_visit.h"
 
+#include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
@@ -49,7 +54,10 @@
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_attach.h"
 #include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_mainplayer.h"
+#include "ue_wrap/engine/engine_nav.h"
 #include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/engine/scs_rig.h"
 #include "ue_wrap/world/daynightcycle.h"
 #include "ue_wrap/world/votv_lib.h"
 #include "ue_wrap/world/world_singleton.h"
@@ -140,6 +148,29 @@ constexpr float kSongRangeCm = 4000.f;
 constexpr int64_t kSongDefaultMs = 178800;   // miku_quirks' kSongMs
 constexpr int64_t kSongMaxMs = 185000;
 constexpr int64_t kSongNoClipMs = 6000;      // no song clip on the host after this long: skipped
+// Kam 12-12 ("ill give you the song they sing"): the duet's own track, a world clip of a name no body wears, found like
+// Miku's song beside the paks -- <LogicMods>\multivoid\teto_duet.song1.wav (16-bit PCM WAV, up to 190 s / 24 MB; the
+// pak folders are listed once a session, so it is seen after a game restart). When a peer has it, that peer plays it
+// instead of Miku's own song; when the host has it, its length is the song's.
+constexpr const char* kDuetSong = "teto_duet";
+
+// ---- the song's follow, glow and guard (Kam 12-12: "When they sing have Teto Follow Miku, make her invulnerable
+// and Glow (Red+Blue) in a large radius") -- from the duet's lines to the song's end ----
+constexpr float kFollowKeepCm = 200.f;       // she stays about 2 m from Miku
+constexpr float kFollowStartCm = 300.f;      // she sets off when Miku is further than this...
+constexpr float kFollowStopCm = 230.f;       // ...and stops inside this
+constexpr float kFollowRunCm = 600.f;        // further than this she hurries, up to kFollowFastSpeed
+constexpr float kFollowFastSpeed = 420.f;    // cm/s: keeps up with a running player
+constexpr float kFollowWarpCm = 2500.f;      // left this far behind for kFollowWarpMs: she steps in beside Miku
+constexpr int64_t kFollowWarpMs = 3000;
+constexpr int64_t kFollowRepathMs = 700;
+// The glow: Teto's red on her copy, Miku's blue on Miku's body, on every peer, pulsing against each other.
+constexpr uint32_t kTetoGlowColor = 0xFFFF2020u;   // FColor packed 0xAARRGGBB (skin_effects' packing)
+constexpr uint32_t kMikuGlowColor = 0xFF20B4FFu;   // a teal blue
+constexpr float kGlowIntensity = 30000.f;          // goku_kit's full Kamehameha ball is 24000 at 12 m
+constexpr float kGlowRadiusCm = 1800.f;            // "a large radius": ~18 m
+constexpr float kGlowPulseHz = 0.5f;
+constexpr float kGlowPulseLow = 0.6f;              // the dim end of a pulse, a share of kGlowIntensity
 
 // ---- the rule ----
 constexpr const char* kMikuPrefix = "hatsune_miku";
@@ -190,6 +221,19 @@ struct Copy {
     int64_t songStartAt = 0;     // this peer's clock at the song's 0 (0: not started here)
     bool songOn = false;
     bool eventSet = false;       // setEvent(true) ran on her actor (Perfect Cell's way)
+    // the song's glow (every peer): her red light, and the blue on Miku's body here
+    void* redLight = nullptr;
+    int32_t redIdx = -1;
+    void* redFor = nullptr;      // the copy the red light was tried on (once per copy)
+    void* blueLight = nullptr;
+    int32_t blueIdx = -1;
+    void* blueOn = nullptr;      // the Miku body it hangs on
+    int32_t blueOnIdx = -1;
+    void* blueFor = nullptr;     // the body it was tried on (once per body)
+    // the song's guard (Miku's own peer): the game's startInvinc held on her pawn
+    void* invincPawn = nullptr;
+    int32_t invincIdx = -1;
+    int64_t nextInvincAt = 0;
 };
 Copy g_c;
 ue_wrap::GcPin g_meshPin, g_texPin, g_breadPin;
@@ -212,6 +256,13 @@ struct Run {
     int64_t noMikuSince = 0;
     int64_t songMs = kSongDefaultMs;
     bool songKnown = false;
+    // the song's follow
+    bool following = false;
+    int64_t farSince = 0;
+    int64_t pathAt = 0;
+    Pt pathGoal{};
+    std::vector<ue_wrap::FVector> path;
+    size_t pathIdx2 = 1;
 };
 Run g_r;
 
@@ -456,6 +507,120 @@ void StopSong() {
     g_c.songStartAt = 0;
 }
 
+// ---- the song's glow and guard (every peer) ----
+bool SingPhase(uint8_t ph) { return ph == kPhDuet || ph == kPhSong; }
+
+// The Miku she sings with, as a body on this peer (her own pawn, or her puppet), or null.
+void* MikuBodyHere() {
+    if (g_c.mikuSlot >= coop::players::kMaxPeers) return nullptr;
+    for (const Target& t : LivePlayers())
+        if (t.slot == g_c.mikuSlot) return t.body;
+    return nullptr;
+}
+
+bool RedLive() { return g_c.redLight && R::IsLiveByIndex(g_c.redLight, g_c.redIdx); }
+bool BlueLive() {
+    return g_c.blueLight && g_c.blueOn && R::IsLiveByIndex(g_c.blueOn, g_c.blueOnIdx) &&
+           R::IsLiveByIndex(g_c.blueLight, g_c.blueIdx);
+}
+
+void DropBlue() {
+    if (BlueLive()) E::DestroyComponent(g_c.blueLight, g_c.blueOn);
+    g_c.blueLight = nullptr;
+    g_c.blueIdx = -1;
+    g_c.blueOn = nullptr;
+    g_c.blueOnIdx = -1;
+}
+
+void DropSongGlow() {
+    const bool had = RedLive() || BlueLive();
+    if (RedLive() && ActorLive()) E::DestroyComponent(g_c.redLight, g_c.actor);
+    g_c.redLight = nullptr;
+    g_c.redIdx = -1;
+    g_c.redFor = nullptr;
+    DropBlue();
+    g_c.blueFor = nullptr;
+    if (had) UE_LOGI("teto_visit: the song's red and blue glow is off");
+}
+
+// skin_effects' state glow and visitor_light's light on a copy (scs_rig's point light), each made once per copy / body
+// while the duet and the song run, pulsing against each other.
+void TickSongGlow() {
+    if (!g_c.active || !SingPhase(g_c.phase)) {
+        if (g_c.redLight || g_c.blueLight || g_c.redFor || g_c.blueFor) DropSongGlow();
+        return;
+    }
+    if (ActorLive() && g_c.comp && !RedLive() && g_c.redFor != g_c.actor) {
+        g_c.redFor = g_c.actor;
+        const float relZ = (kChestAboveFeet - g_c.feetOffset) / kScale;   // the component carries her scale
+        g_c.redLight = ue_wrap::scs_rig::AddGlowLightAt(g_c.actor, g_c.comp, kTetoGlowColor, kGlowIntensity,
+                                                        kGlowRadiusCm, 0.f, 0.f, relZ);
+        g_c.redIdx = g_c.redLight ? R::InternalIndexOf(g_c.redLight) : -1;
+        UE_LOGI("teto_visit: Teto's red glow %s (radius %.0f cm)", g_c.redLight ? "on" : "NOT made",
+                static_cast<double>(kGlowRadiusCm));
+    }
+    void* body = MikuBodyHere();
+    if (g_c.blueOn && (body != g_c.blueOn || !BlueLive())) DropBlue();   // her body changed or went
+    if (body && !g_c.blueOn && g_c.blueFor != body) {
+        g_c.blueFor = body;
+        void* mesh = ue_wrap::puppet::GetMeshPlayerVisibleComponent(body);
+        if (!mesh) mesh = ue_wrap::puppet::GetNativeBodyMeshComponent(body);
+        void* c = mesh ? ue_wrap::scs_rig::AddGlowLight(body, mesh, kMikuGlowColor, kGlowIntensity, kGlowRadiusCm, 100.f)
+                       : nullptr;
+        if (c) {
+            g_c.blueLight = c;
+            g_c.blueIdx = R::InternalIndexOf(c);
+            g_c.blueOn = body;
+            g_c.blueOnIdx = R::InternalIndexOf(body);
+        }
+        UE_LOGI("teto_visit: Miku's blue glow %s on %p", c ? "on" : "NOT made", body);
+    }
+    static int64_t s_nextPulse = 0;
+    const int64_t now = NowMs();
+    if (now < s_nextPulse) return;
+    s_nextPulse = now + 50;
+    const float t = static_cast<float>(now % 100000) / 1000.f;
+    const float s = 0.5f + 0.5f * std::sin(t * kGlowPulseHz * 6.2831853f);
+    const float span = 1.f - kGlowPulseLow;
+    if (RedLive()) E::SetLightIntensity(g_c.redLight, kGlowIntensity * (kGlowPulseLow + span * s));
+    if (BlueLive()) E::SetLightIntensity(g_c.blueLight, kGlowIntensity * (kGlowPulseLow + span * (1.f - s)));
+}
+
+// Miku's own peer (damage is the victim's machine's): the game's spawn invulnerability, mainPlayer_C.startInvinc
+// (revive_protection's flag, which Add Player Damage and kill refuse on), held on her pawn while the host's phase is
+// the duet's or the song's. Teto's copy has no health and no collision: nothing can harm her.
+void ReleaseInvinc(const char* why) {
+    if (!g_c.invincPawn) return;
+    const bool live = R::IsLiveByIndex(g_c.invincPawn, g_c.invincIdx);
+    // a revive's own window holds the same flag: left to it
+    const bool cleared = live && !coop::revive_protection::Active() && E::WriteMainPlayerStartInvinc(g_c.invincPawn, false);
+    UE_LOGI("teto_visit: Miku's song guard off (%s), flag cleared %d", why, cleared ? 1 : 0);
+    g_c.invincPawn = nullptr;
+    g_c.invincIdx = -1;
+}
+
+void TickInvinc() {
+    auto& reg = coop::players::Registry::Get();
+    const bool want = g_c.active && SingPhase(g_c.phase) && g_c.mikuSlot < coop::players::kMaxPeers &&
+                      static_cast<int>(g_c.mikuSlot) == static_cast<int>(reg.LocalPeerId());
+    void* me = reg.Local();
+    if (!want || !me || !R::IsLive(me)) {
+        if (g_c.invincPawn) ReleaseInvinc(want ? "her body is gone" : "the song is over");
+        return;
+    }
+    if (g_c.invincPawn && g_c.invincPawn != me) ReleaseInvinc("a new body");
+    const int64_t now = NowMs();
+    if (now < g_c.nextInvincAt) return;
+    g_c.nextInvincAt = now + 250;
+    bool on = false;
+    if (g_c.invincPawn == me && E::ReadMainPlayerStartInvinc(me, on) && on) return;
+    if (E::WriteMainPlayerStartInvinc(me, true)) {
+        if (g_c.invincPawn != me) UE_LOGI("teto_visit: Miku's song guard on (startInvinc held on %p)", me);
+        g_c.invincPawn = me;
+        g_c.invincIdx = R::InternalIndexOf(me);
+    }
+}
+
 void BeginLocal(const Pt& feet, uint32_t eventMs) {
     if (g_c.active) return;
     g_c = Copy{};
@@ -465,6 +630,7 @@ void BeginLocal(const Pt& feet, uint32_t eventMs) {
     g_c.yaw = g_c.targetYaw = YawTo(kDoorSpot, kFrontDoor);
     SpawnCopy(feet);
     HV::WorldWarm(kSongFallback);
+    HV::WorldWarm(kDuetSong);
     UE_LOGI("teto_visit: the visit began here at %u ms of its clock", eventMs);
 }
 
@@ -472,6 +638,8 @@ void EndLocal(const char* why) {
     if (!g_c.active) return;
     if (g_c.placedVoice) HV::ChatStopAt();
     StopSong();
+    DropSongGlow();
+    ReleaseInvinc(why);
     if (BreadLive()) E::DestroyActor(g_c.bread);
     const bool eventCleared = ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, true, g_c.actor);
     if (ActorLive()) E::DestroyActor(g_c.actor);
@@ -537,7 +705,9 @@ void TickSong() {
     }
     if (!name.empty()) HV::WorldWarm(name.c_str());
     HV::WorldWarm(kSongFallback);
-    const char* use = !name.empty() && HV::WorldClipCount(name.c_str(), HV::Event::Song) > 0 ? name.c_str()
+    HV::WorldWarm(kDuetSong);
+    const char* use = HV::WorldClipCount(kDuetSong, HV::Event::Song) > 0                      ? kDuetSong
+                      : !name.empty() && HV::WorldClipCount(name.c_str(), HV::Event::Song) > 0 ? name.c_str()
                       : HV::WorldClipCount(kSongFallback, HV::Event::Song) > 0                ? kSongFallback
                                                                                               : nullptr;
     if (!use) return;   // warming: tried again next tick
@@ -558,6 +728,8 @@ void TickCopy(int64_t dtMs, bool host) {
         g_c.actor = nullptr;
         g_c.comp = nullptr;
         g_c.eventSet = false;   // the event state went with the world; the new copy sets it again
+        g_c.redLight = nullptr; // her red glow went with the copy; the new copy gets its own
+        g_c.redIdx = -1;
         g_c.bread = nullptr;
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;
@@ -583,6 +755,8 @@ void TickCopy(int64_t dtMs, bool host) {
     if (g_c.placedVoice) HV::ChatMoveAt(g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet);
     if (g_c.songOn) HV::WorldMove(kSongChannel, g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet);
     TickSong();
+    TickSongGlow();
+    TickInvinc();
 }
 
 // ---- the wire ----
@@ -707,6 +881,83 @@ void HostLeaveBread(const Pt& at, const char* where) {
     else UE_LOGW("teto_visit: the gamemode made no '%ls' -- no bread left %s", kBreadRow, where);
 }
 
+// HOST, the duet and the song: she walks after Miku and keeps about 2 m off (hyperion_bots' Follow, cut down: the
+// NavMesh path from engine_nav, straight at her when there is none, feet on a floor trace; left far behind, she steps
+// in beside her). Her copy has no collision, so no doors. A one-shot (the give, a wave) finishes first.
+void FollowMiku(int64_t ms, int64_t dtMs, const Pt& miku) {
+    Pt feet = miku;   // a player's place is the capsule's middle: her feet are on the floor under it
+    float fz = 0.f;
+    if (GroundZ(miku, fz)) feet.z = fz;
+    const float d = Dist2D(g_c.pos, feet);
+    if (d > kFollowWarpCm) {
+        if (g_r.farSince == 0) g_r.farSince = ms;
+        if (ms - g_r.farSince >= kFollowWarpMs) {
+            g_r.farSince = 0;
+            const float k = kFollowKeepCm / d;
+            g_c.pos = {feet.x + (g_c.pos.x - feet.x) * k, feet.y + (g_c.pos.y - feet.y) * k, feet.z};
+            float z = 0.f;
+            Pt probe = g_c.pos;
+            probe.z = feet.z;
+            if (GroundZ(probe, z)) g_c.pos.z = z;
+            g_c.yaw = YawTo(g_c.pos, feet);
+            g_r.pathAt = 0;
+            UE_LOGI("teto_visit: left %.0f m behind -- she steps in beside Miku", static_cast<double>(d / 100.f));
+            return;
+        }
+    } else {
+        g_r.farSince = 0;
+    }
+    if (g_c.clip != kWalk && g_c.clip != kIdle) return;   // a one-shot finishes first
+    if (!g_r.following && d > kFollowStartCm) g_r.following = true;
+    if (g_r.following && d < kFollowStopCm) g_r.following = false;
+    if (!g_r.following) {
+        if (g_c.clip == kWalk) SetClip(kIdle);
+        g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, feet), dtMs);
+        return;
+    }
+    if (g_c.clip != kWalk) SetClip(kWalk);
+    const Pt goal{feet.x + (g_c.pos.x - feet.x) * (kFollowKeepCm / d), feet.y + (g_c.pos.y - feet.y) * (kFollowKeepCm / d),
+                  feet.z};
+    void* ctx = coop::players::Registry::Get().Local();
+    if (ctx && R::IsLive(ctx) && (g_r.pathAt == 0 || ms - g_r.pathAt > kFollowRepathMs || Dist2D(goal, g_r.pathGoal) > 150.f)) {
+        g_r.pathAt = ms;
+        g_r.pathGoal = goal;
+        g_r.pathIdx2 = 1;
+        g_r.path.clear();
+        std::vector<ue_wrap::FVector> pts;
+        const ue_wrap::FVector a{g_c.pos.x, g_c.pos.y, g_c.pos.z}, b{goal.x, goal.y, goal.z};
+        bool ok = E::FindNavPath(ctx, a, b, pts);
+        if (!ok) {
+            const ue_wrap::FVector ext{150.f, 150.f, 300.f};
+            ue_wrap::FVector a2 = a, b2 = b;
+            const bool pa = E::ProjectToNav(ctx, a, ext, &a2), pb = E::ProjectToNav(ctx, b, ext, &b2);
+            if (pa || pb) ok = E::FindNavPath(ctx, a2, b2, pts);
+        }
+        if (ok && pts.size() >= 2) g_r.path = std::move(pts);
+    }
+    Pt next = goal;
+    while (g_r.pathIdx2 < g_r.path.size() &&
+           Dist2D(g_c.pos, Pt{g_r.path[g_r.pathIdx2].X, g_r.path[g_r.pathIdx2].Y, 0.f}) < 40.f)
+        ++g_r.pathIdx2;
+    if (g_r.pathIdx2 < g_r.path.size()) next = {g_r.path[g_r.pathIdx2].X, g_r.path[g_r.pathIdx2].Y, g_r.path[g_r.pathIdx2].Z};
+    const float speed = d <= kFollowRunCm ? kWalkSpeed
+                                          : std::min(kFollowFastSpeed, kWalkSpeed + (d - kFollowRunCm) * 0.8f);
+    const float step = speed * static_cast<float>(dtMs) / 1000.f;
+    const float dn = Dist2D(g_c.pos, next);
+    if (dn > 0.1f) {
+        const float m = std::min(dn, step);
+        g_c.pos.x += (next.x - g_c.pos.x) * m / dn;
+        g_c.pos.y += (next.y - g_c.pos.y) * m / dn;
+        g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, next), dtMs * 3);
+    }
+    // the floor under her, traced from the higher of her feet and Miku's (stairs up)
+    Pt probe = g_c.pos;
+    probe.z = std::max(g_c.pos.z, feet.z);
+    float z = 0.f;
+    if (GroundZ(probe, z)) g_c.pos.z = z;
+    else g_c.pos.z += (feet.z - g_c.pos.z) * 0.1f;
+}
+
 void StartWalkOut(const char* why) {
     SetPhase(kPhWalkOut);
     SetClip(kWalk, true);
@@ -817,11 +1068,12 @@ void HostRun(int64_t dtMs) {
             SetPhase(kPhDuet);
             SetClip(kGive, true);
             HV::WorldWarm(kSongFallback);
+            HV::WorldWarm(kDuetSong);
             QueueScene(N::kTetoSceneDuet);
         }
         break;
     case kPhDuet:
-        if (mikuHere) g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, miku), dtMs);
+        if (mikuHere) FollowMiku(ms, dtMs, miku);   // Kam 12-12: she follows Miku while they sing
         if (!talking) {
             SetPhase(kPhSong);
             g_c.songStartAt = NowMs();
@@ -830,13 +1082,14 @@ void HostRun(int64_t dtMs) {
         }
         break;
     case kPhSong: {
-        if (mikuHere) g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, miku), dtMs);
+        if (mikuHere) FollowMiku(ms, dtMs, miku);
         const int64_t in = ms - g_r.phaseAt;
         if (!g_r.songKnown) {
             std::string name;
             if (g_c.mikuSlot < coop::players::kMaxPeers)
                 name = SkinOf(g_c.mikuSlot, g_c.mikuSlot == coop::players::Registry::Get().LocalPeerId());
-            int len = name.empty() ? -1 : HV::WorldClipMs(name.c_str(), HV::Event::Song, 0);
+            int len = HV::WorldClipMs(kDuetSong, HV::Event::Song, 0);   // the duet's own track first
+            if (len <= 0 && !name.empty()) len = HV::WorldClipMs(name.c_str(), HV::Event::Song, 0);
             if (len <= 0) len = HV::WorldClipMs(kSongFallback, HV::Event::Song, 0);
             if (len > 0) {
                 g_r.songKnown = true;
@@ -850,6 +1103,7 @@ void HostRun(int64_t dtMs) {
             }
         }
         if (g_r.songKnown && in >= g_r.songMs + 1000) {
+            g_r.following = false;   // the song is over: she stops where she is to say goodbye
             SetPhase(kPhBye);
             QueueScene(N::kTetoSceneBye);
             SetClip(kWave, true);

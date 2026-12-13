@@ -24,6 +24,7 @@
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
+#include "coop/props/prop_drive_host.h"
 #include "coop/save/save_transfer.h"
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
@@ -35,7 +36,9 @@
 
 #include "ue_wrap/actors/sleep.h"
 #include "ue_wrap/core/asset_load.h"
+#include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/gc_pin.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/paths.h"
@@ -50,6 +53,7 @@
 #include "ue_wrap/engine/engine_physics.h"
 #include "ue_wrap/world/daynightcycle.h"
 #include "ue_wrap/world/votv_lib.h"
+#include "ue_wrap/world/world_singleton.h"
 
 #include <algorithm>
 #include <atomic>
@@ -104,6 +108,10 @@ constexpr int kEmptiesAtLeave = 3;                      // kept back for his goi
 constexpr int64_t kEmptyFirstMs = 8000;                 // after he lands
 constexpr int64_t kEmptyMinMs = 20000, kEmptyMaxMs = 40000;
 constexpr float kEmptyOverGroundCm = 40.f;              // remover_drill: a beer bottle born at floor height falls through
+constexpr float kEmptyClearCm = 15.f;                   // birth point kept this far off a wall/door the hand reaches into
+constexpr int64_t kEmptyWatchMs = 15000;                // the safety net watches each empty this long
+constexpr float kEmptyLostCm = 150.f;                   // ...and calls it lost this far under the floor at its XY
+constexpr float kEmptyRescueCm = 20.f;                  // ...and puts it back this far over that floor
 
 // ---- his body ----
 constexpr float kChestAboveFeet = 140.f;     // ~1.89 m tall
@@ -759,23 +767,163 @@ void WriteEmpty(void* ctx, void* actor) {
 
 float Rand(float lo, float hi) { return lo + (hi - lo) * static_cast<float>(g_rng() % 10001u) / 10000.f; }
 
+// The floor under (x, y), traced down from `top`: the first WorldStatic/WorldDynamic face that looks up, the players and
+// `skip` (the bottle itself) ignored. False on no floor within 600 cm below `top`.
+bool FloorUnder(float x, float y, float top, void* skip, float& z) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    const uint8_t statDyn[] = {0, 1};
+    void* ignore[coop::players::kMaxPeers + 1];
+    int n = coop::players::Registry::Get().LiveBodies(ignore, coop::players::kMaxPeers);
+    if (skip) ignore[n++] = skip;
+    ue_wrap::trace::Hit h;
+    if (ue_wrap::trace::LineHitForObjects(ctx, ue_wrap::FVector{x, y, top}, ue_wrap::FVector{x, y, top - 600.f}, statDyn,
+                                          2, ignore, n, &h) &&
+        h.blocked && h.normal.Z >= 0.7f && std::isfinite(h.point.Z)) {
+        z = h.point.Z;
+        return true;
+    }
+    return false;
+}
+
+// The birth point, clear of the world. A prop born overlapping a wall, the door or the floor is pushed out by the
+// physics on its first step and goes through the floor (remover_drill and join_prop_loss_drill: born at floor height,
+// even through the gamemode's own verb). So: a line from his chest (his body has no collision) to the hand; a hit pulls
+// the point back off the face; then the floor is traced at THAT spot (not under his feet) and the point kept
+// kEmptyOverGroundCm over it.
+ue_wrap::FVector ClearBirthPoint(const ue_wrap::FVector& hand, float& floorZ, bool& haveFloor) {
+    const ue_wrap::FVector chest{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet - 30.f};
+    ue_wrap::FVector at = hand;
+    void* ctx = coop::players::Registry::Get().Local();
+    if (ctx && R::IsLive(ctx)) {
+        const uint8_t statDyn[] = {0, 1};
+        void* ignore[coop::players::kMaxPeers + 2];
+        int n = coop::players::Registry::Get().LiveBodies(ignore, coop::players::kMaxPeers);
+        if (ActorLive()) ignore[n++] = g_c.actor;
+        ue_wrap::trace::Hit h;
+        if (ue_wrap::trace::LineHitForObjects(ctx, chest, hand, statDyn, 2, ignore, n, &h) && h.blocked &&
+            std::isfinite(h.point.X) && std::isfinite(h.point.Y) && std::isfinite(h.point.Z)) {
+            const float dx = h.point.X - chest.X, dy = h.point.Y - chest.Y, dz = h.point.Z - chest.Z;
+            const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+            const float keep = len > kEmptyClearCm ? (len - kEmptyClearCm) / len : 0.f;
+            at = ue_wrap::FVector{chest.X + dx * keep, chest.Y + dy * keep, chest.Z + dz * keep};
+        }
+    }
+    haveFloor = FloorUnder(at.X, at.Y, std::max(at.Z, chest.Z) + 50.f, nullptr, floorZ);
+    if (!haveFloor) {
+        float gz = 0.f;
+        if (GroundZ(g_c.pos, gz)) { floorZ = gz; haveFloor = true; }
+    }
+    if (haveFloor && at.Z < floorZ + kEmptyOverGroundCm) at.Z = floorZ + kEmptyOverGroundCm;
+    return at;
+}
+
+// The gamemode's own spawn of one list_props row (the spawn menu's verb; teto_visit's SpawnRow). The actor, or null.
+void* SpawnRowThroughGamemode(const R::FName& row, const ue_wrap::FVector& at) {
+    void* gm = ue_wrap::world_singleton::Gamemode();
+    void* fn = gm ? R::FindFunction(R::ClassOf(gm), L"spawnPropThroughGamemode") : nullptr;
+    if (!fn) return nullptr;
+    ue_wrap::ParamFrame f(fn);
+    if (!f.valid()) return nullptr;
+    const ue_wrap::FTransform xform = ue_wrap::MakeTransform(at);
+    if (!f.SetRaw(L"prop", &row, sizeof(row)) || !f.SetRaw(L"InputPin", &xform, sizeof(xform)) ||
+        !f.Set<int32_t>(L"Amount", 1) || !ue_wrap::Call(gm, f))
+        return nullptr;
+    return f.Get<void*>(L"actor ");  // the out pin's name carries a trailing space in the game's graph
+}
+
+// The safety net (HOST): each empty is watched for kEmptyWatchMs. One that ends up more than kEmptyLostCm under the
+// floor at its XY (traced from above its birth) is put back kEmptyRescueCm over that floor, still, and coasted so every
+// peer's copy gets the new pose. Kept outside Run: the last ones fall as he leaves, after the run is reset.
+struct EmptyWatch {
+    ue_wrap::CachedObjRef ref;
+    int64_t until = 0;
+    float topZ = 0.f;              // trace start: over his hand at the birth
+    float lastFloorZ = 0.f;        // the last floor seen under it (the birth's at first)
+    bool haveFloor = false;
+    int rescues = 0;
+};
+EmptyWatch g_emptyWatch[kEmptiesMax];
+
+void WatchEmpty(void* b, float topZ, float floorZ, bool haveFloor) {
+    EmptyWatch* slot = nullptr;
+    for (EmptyWatch& w : g_emptyWatch)
+        if (!w.ref.Alive() || NowMs() >= w.until) { slot = &w; break; }
+    if (!slot) slot = &g_emptyWatch[0];
+    *slot = EmptyWatch{};
+    slot->ref.Set(b);
+    slot->until = NowMs() + kEmptyWatchMs;
+    slot->topZ = topZ;
+    slot->lastFloorZ = floorZ;
+    slot->haveFloor = haveFloor;
+}
+
+void TickEmptyWatch(int64_t now) {
+    static int64_t s_next = 0;
+    if (now < s_next) return;
+    s_next = now + 100;
+    for (EmptyWatch& w : g_emptyWatch) {
+        if (w.until == 0) continue;
+        if (now >= w.until || !w.ref.Alive()) { w = EmptyWatch{}; continue; }
+        void* b = w.ref.Get();
+        ue_wrap::FVector p{};
+        if (!b || !E::TryGetActorLocation(b, p) || !std::isfinite(p.X) || !std::isfinite(p.Y) || !std::isfinite(p.Z))
+            continue;
+        float fz = 0.f;
+        if (FloorUnder(p.X, p.Y, std::max(w.topZ, p.Z + 50.f), b, fz)) {
+            if (p.Z >= fz - kEmptyLostCm) {           // on (or over) the floor here
+                if (p.Z >= fz - 5.f) { w.lastFloorZ = fz; w.haveFloor = true; }
+                continue;
+            }
+        } else if (w.haveFloor && p.Z >= w.lastFloorZ - kEmptyLostCm) {
+            continue;                                 // no floor read here; not under the last one
+        } else if (!w.haveFloor) {
+            continue;                                 // nothing to judge it by
+        } else {
+            fz = w.lastFloorZ;                        // under the last floor and no floor here: back over that one
+        }
+        const ue_wrap::FVector back{p.X, p.Y, fz + kEmptyRescueCm};
+        if (void* root = E::RootComponentOf(b)) {
+            E::SetComponentLinearVelocity(root, 0.f, 0.f, 0.f);
+            E::SetComponentAngularVelocity(root, 0.f, 0.f, 0.f);
+        }
+        E::SetActorLocation(b, back);
+        if (void* root = E::RootComponentOf(b)) {
+            E::SetComponentLinearVelocity(root, 0.f, 0.f, 0.f);
+            E::SetComponentAngularVelocity(root, 0.f, 0.f, 0.f);
+        }
+        coop::prop_drive_host::CoastLetGo(b, "yamcha empty put back");
+        ++w.rescues;
+        UE_LOGW("yamcha_visit: an empty went through the floor (z %.0f, floor %.0f) -- put back at (%.0f, %.0f, %.0f), "
+                "rescue %d", p.Z, fz, back.X, back.Y, back.Z, w.rescues);
+        if (w.rescues >= 3) w = EmptyWatch{};      // a floor that will not hold it: stop fighting the physics
+    }
+}
+
 // HOST: one empty out of his hand, tossed ahead of him to a random side. A host birth goes out to every peer through
-// host_spawn_watcher (its fall on the coast stream), so it is the same prop everywhere.
+// host_spawn_watcher (its fall on the coast stream), so it is the same prop everywhere. The row goes through the
+// gamemode's own spawn verb (as Teto's bread and Vegeta's food); the fallback (an opened beer) keeps the deferred spawn
+// for its `uses`/`open` writes.
 void DropEmpty(const char* why) {
     if (g_r.empties >= kEmptiesMax || !ResolveEmpty()) return;
-    ue_wrap::FVector from{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet - 30.f};
-    ue_wrap::FVector hand{};
-    if (ActorLive() && g_c.comp && E::GetBoneWorldLocationByName(g_c.comp, kHandBone, hand) && std::isfinite(hand.X) &&
-        std::isfinite(hand.Y) && std::isfinite(hand.Z) && hand.Z > g_c.pos.z + 50.f && Dist2D({hand.X, hand.Y, 0.f}, g_c.pos) < 150.f)
-        from = hand;
-    float gz = 0.f;
-    if (GroundZ(g_c.pos, gz) && from.Z < gz + kEmptyOverGroundCm) from.Z = gz + kEmptyOverGroundCm;
-    void* b = E::SpawnActor(g_empty.cls, from, false, &WriteEmpty, &g_empty);
+    ue_wrap::FVector hand{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet - 30.f};
+    ue_wrap::FVector bone{};
+    if (ActorLive() && g_c.comp && E::GetBoneWorldLocationByName(g_c.comp, kHandBone, bone) && std::isfinite(bone.X) &&
+        std::isfinite(bone.Y) && std::isfinite(bone.Z) && bone.Z > g_c.pos.z + 50.f && Dist2D({bone.X, bone.Y, 0.f}, g_c.pos) < 150.f)
+        hand = bone;
+    float floorZ = 0.f;
+    bool haveFloor = false;
+    const ue_wrap::FVector from = ClearBirthPoint(hand, floorZ, haveFloor);
+    void* b = nullptr;
+    const bool viaRow = g_empty.usesOff < 0 && g_empty.name.ComparisonIndex != 0;
+    if (viaRow) b = SpawnRowThroughGamemode(g_empty.name, from);
+    if (!b) b = E::SpawnActor(g_empty.cls, from, false, &WriteEmpty, &g_empty);
     if (!b) {
         UE_LOGW("yamcha_visit: an empty did not spawn (%s)", why);
         return;
     }
     ++g_r.empties;
+    WatchEmpty(b, std::max(from.Z, hand.Z) + 50.f, floorZ, haveFloor);
     const float a = (g_c.yaw + Rand(-80.f, 80.f)) * 3.14159265f / 180.f;
     const float v = Rand(150.f, 320.f);
     bool tossed = false;
@@ -783,7 +931,8 @@ void DropEmpty(const char* why) {
         tossed = E::SetComponentLinearVelocity(root, std::cos(a) * v, std::sin(a) * v, Rand(80.f, 200.f));
         E::SetComponentAngularVelocity(root, Rand(-400.f, 400.f), Rand(-400.f, 400.f), Rand(-200.f, 200.f));
     }
-    UE_LOGI("yamcha_visit: he drops an empty (%s) at (%.0f, %.0f, %.0f)%s -- %d of %d", why, from.X, from.Y, from.Z,
+    UE_LOGI("yamcha_visit: he drops an empty (%s) at (%.0f, %.0f, %.0f) hand z %.0f floor %s%.0f via %s%s -- %d of %d",
+            why, from.X, from.Y, from.Z, hand.Z, haveFloor ? "" : "? ", floorZ, viaRow ? "gamemode" : "deferred",
             tossed ? ", tossed" : "", g_r.empties, kEmptiesMax);
 }
 
@@ -1208,6 +1357,7 @@ void Tick() {
     const int64_t dt = s_last == 0 ? 0 : std::min<int64_t>(now - s_last, 200);
     s_last = now;
     TrackWorld(now);
+    if (host) TickEmptyWatch(now);
     if (host) {
         if (!g_c.active) {
             if (now >= g_nextPoll) {
