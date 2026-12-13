@@ -342,6 +342,46 @@ bool SpawnScreenTextWidget(void* outer, int zOrder, FVector2D alignment, FVector
     return true;
 }
 
+bool SpawnScreenImageWidget(void* outer, int zOrder, void** outRoot, void** outImage) {
+    if (outRoot) *outRoot = nullptr;
+    if (outImage) *outImage = nullptr;
+    if (!outer || !ResolveScreenWidgetFns() || !g_npWidgetTreeClass) return false;
+    static void* s_imgCls = nullptr;
+    if (!s_imgCls) s_imgCls = R::FindClass(L"Image");
+    if (!s_imgCls) return false;
+    void* root = SpawnObject(g_npUserWidgetClass, outer);
+    void* tree = root ? SpawnObject(g_npWidgetTreeClass, root) : nullptr;
+    void* img = tree ? SpawnObject(s_imgCls, tree) : nullptr;
+    if (!root || !tree || !img) {
+        UE_LOGE("engine: SpawnScreenImageWidget SpawnObject failed (root=%p tree=%p img=%p)", root, tree, img);
+        return false;
+    }
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(root) + P::off::UUserWidget_WidgetTree) = tree;
+    *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(tree) + P::off::UWidgetTree_RootWidget) = img;
+    if (g_widgetSetVisFn) { ParamFrame f(g_widgetSetVisFn); f.Set<uint8_t>(L"InVisibility", 3); Call(root, f); }
+    if (!AddWidgetToViewport(root, zOrder)) {
+        UE_LOGE("engine: SpawnScreenImageWidget -- AddToViewport failed");
+        return false;
+    }
+    if (outRoot) *outRoot = root;
+    if (outImage) *outImage = img;
+    UE_LOGI("engine: SpawnScreenImageWidget root=%p img=%p z=%d", root, img, zOrder);
+    return true;
+}
+
+bool SetImageTexture(void* image, void* texture) {
+    if (!image || !texture) return false;
+    static void* s_fn = nullptr;
+    if (!s_fn) {
+        if (void* c = R::FindClass(L"Image")) s_fn = R::FindFunction(c, L"SetBrushFromTexture");
+    }
+    if (!s_fn) return false;
+    ParamFrame f(s_fn);
+    if (!f.valid() || !f.Set<void*>(L"Texture", texture)) return false;
+    f.Set<bool>(L"bMatchSize", false);
+    return Call(image, f);
+}
+
 bool InjectCanvasButton(void* refButton, const wchar_t* label, void** outButton) {
     if (outButton) *outButton = nullptr;
     if (!refButton || !label) return false;

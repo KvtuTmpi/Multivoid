@@ -76,6 +76,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include "ue_wrap/actors/vitals.h"
 #include <cstring>
 #include <cwctype>
 #include <filesystem>
@@ -637,175 +638,106 @@ void TickSanity(int64_t now, int64_t dtMs) {
     if (step > 0.f) coop::hero_passives::AddSanity(step);
 }
 
-// ---- her face on the computer screen (Kam 12-13): when she turns the PC off, a player looking at its screen from
-// within 4 m sees ~0.8 s of her face (MI_LS_Scare_<n> on T_LS_Scare_<n>, the frames in ls.pak; Kam's own image swaps
-// in by that texture name) on a thin quad over the laptop's screen widget, then the screen is black. Each peer its own.
+// ---- her face on the computer (Kam 12-13): when she turns the PC off, a player within 4 m of the laptop and facing it
+// gets ~0.8 s of her face FULL SCREEN (T_LS_Scare_0..2 from ls.pak: Kam's image, a zoom + shake, a harder zoom with a
+// flicker; swap by name). The in-world quad over the screen widget never placed: laptop_C.screen did not resolve as a
+// widget, and the game's own boot-off screen drew over it. Each peer its own.
 constexpr int kScareFrames = 3;
 constexpr int64_t kScareFrameMs = 260;
 struct Scare {
-    void* quad = nullptr;
-    int32_t quadIdx = -1;
-    void* mats[kScareFrames] = {};
+    ue_wrap::CachedObjRef root;
+    void* img = nullptr;
+    void* tex[kScareFrames] = {};
     bool tried = false;
     int64_t startAt = 0;
     int shown = -1;
 };
 Scare g_scare;
-bool ScareQuadLive() {
-    return g_scare.quad && g_scare.quadIdx >= 0 && R::IsLive(g_scare.quad) &&
-           R::InternalIndexOf(g_scare.quad) == g_scare.quadIdx;
+// One-time: what laptop_C.screen really is (Kam's "never resolved" -- for the next look).
+void DiagScreen(void* lap) {
+    static bool s_said = false;
+    if (s_said || !lap) return;
+    s_said = true;
+    void* cls = R::ClassOf(lap);
+    for (const wchar_t* nm : {L"screen", L"screenUI", L"widget", L"boxScreen"}) {
+        const int32_t off = cls ? R::FindPropertyOffset(cls, nm) : -1;
+        void* o = off >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(lap) + off) : nullptr;
+        const bool live = o && R::IsLive(o);
+        const int32_t ds = live ? R::FindPropertyOffset(R::ClassOf(o), L"DrawSize") : -1;
+        UE_LOGI("ls_entity: laptop %ls.%ls: offset %d, object %p (%ls)%s", cls ? R::ClassNameOf(lap).c_str() : L"?", nm, off,
+                o, live ? R::ClassNameOf(o).c_str() : L"-", ds >= 0 ? " -- a widget component (DrawSize)" : "");
+    }
 }
 bool ScareReady() {
-    if (ScareQuadLive()) return true;
-    g_scare.quad = nullptr;
-    static ue_wrap::GcPin s_pins[kScareFrames + 1];
+    if (g_scare.root.Raw() && g_scare.root.Alive() && g_scare.img) return true;
+    g_scare.root.Reset();
+    g_scare.img = nullptr;
+    static ue_wrap::GcPin s_pins[kScareFrames];
     int n = 0;
     for (int i = 0; i < kScareFrames; ++i) {
-        wchar_t path[96];
-        std::swprintf(path, 96, L"/Game/Mods/VOTVCoop/ls/MI_LS_Scare_%d.MI_LS_Scare_%d", i, i);
-        g_scare.mats[i] = ue_wrap::asset_load::LoadObjectByPath(path);
-        if (g_scare.mats[i]) { s_pins[i].Pin(g_scare.mats[i]); ++n; }
+        if (!g_scare.tex[i]) {
+            wchar_t path[96];
+            std::swprintf(path, 96, L"/Game/Mods/VOTVCoop/ls/T_LS_Scare_%d.T_LS_Scare_%d", i, i);
+            g_scare.tex[i] = ue_wrap::asset_load::LoadObjectByPath(path);
+            if (g_scare.tex[i]) s_pins[i].Pin(g_scare.tex[i]);
+        }
+        if (g_scare.tex[i]) ++n;
     }
-    void* mesh = ue_wrap::asset_load::LoadObjectByPath(L"/Engine/BasicShapes/Cube.Cube");
-    void* cls = R::FindClass(L"StaticMeshActor");
-    if (n == 0 || !mesh || R::ClassNameOf(mesh) != L"StaticMesh" || !cls) {
-        if (!g_scare.tried) UE_LOGW("ls_entity: her screen frames (%d) or the engine cube did not load -- no PC jumpscare", n);
+    void* gi = R::FindObjectByClass(ue_wrap::profile::name::GameInstanceClass);
+    void* root = nullptr;
+    if (n == 0 || !gi || !E::SpawnScreenImageWidget(gi, 120, &root, &g_scare.img) || !root || !g_scare.img) {
+        if (!g_scare.tried) UE_LOGW("ls_entity: her scare frames (%d) or the screen picture did not load -- no PC jumpscare", n);
         g_scare.tried = true;
+        g_scare.img = nullptr;
         return false;
     }
-    s_pins[kScareFrames].Pin(mesh);
-    void* q = E::SpawnActor(cls, ue_wrap::FVector{0.f, 0.f, -100000.f});
-    void* comp = q ? E::GetStaticMeshComponent(q) : nullptr;
-    if (!q || !comp) {
-        if (q) E::DestroyActor(q);
-        return false;
-    }
-    E::SetComponentMobility(comp, 2);
-    E::SetStaticMesh(comp, mesh);
-    E::SetActorEnableCollision(q, false);
-    E::SetActorHiddenInGame(q, true);
-    g_scare.quad = q;
-    g_scare.quadIdx = R::InternalIndexOf(q);
+    g_scare.root.Set(root);
+    E::SetWidgetVisibility(root, 1);   // collapsed until she strikes
     return true;
 }
 void ScareHide() {
-    if (ScareQuadLive()) E::SetActorHiddenInGame(g_scare.quad, true);
+    if (g_scare.root.Raw() && g_scare.root.Alive()) E::SetWidgetVisibility(g_scare.root.Raw(), 1);
     g_scare.startAt = 0;
     g_scare.shown = -1;
 }
-// The laptop's screen widget: its centre, world rotation and size (cm); false when it does not resolve.
-bool ScreenOf(void* laptop, ue_wrap::FVector& at, ue_wrap::FRotator& rot, float& w, float& h) {
-    static void* s_cls = nullptr;
-    static int32_t s_off = -1;
-    if (void* c = R::ClassOf(laptop); c != s_cls) {
-        s_cls = c;
-        s_off = c ? R::FindPropertyOffset(c, L"screen") : -1;
-        if (s_off < 0) UE_LOGW("ls_entity: laptop_C.screen did not resolve -- no PC jumpscare");
-    }
-    if (s_off < 0) return false;
-    void* scr = *reinterpret_cast<void**>(static_cast<uint8_t*>(laptop) + s_off);
-    if (!scr || !R::IsLive(scr)) return false;
-    static void* s_wcls = nullptr;
-    static int32_t s_size = -1, s_pivot = -1;
-    if (void* c = R::ClassOf(scr); c != s_wcls) {
-        s_wcls = c;
-        s_size = c ? R::FindPropertyOffset(c, L"DrawSize") : -1;
-        s_pivot = c ? R::FindPropertyOffset(c, L"Pivot") : -1;
-    }
-    if (s_size < 0 || !E::TryGetComponentLocation(scr, at) || !E::TryGetComponentWorldRotation(scr, rot)) return false;
-    const int32_t* ds = reinterpret_cast<const int32_t*>(static_cast<uint8_t*>(scr) + s_size);
-    float sx = 1.f, sy = 1.f, sz = 1.f;
-    static void* s_scaleFn = nullptr;
-    if (!s_scaleFn) {
-        if (void* c = R::FindClass(L"SceneComponent")) s_scaleFn = R::FindFunction(c, L"GetComponentScale");
-    }
-    if (s_scaleFn) {
-        ue_wrap::ParamFrame f(s_scaleFn);
-        if (f.valid() && ue_wrap::Call(scr, f)) {
-            const ue_wrap::FVector s = f.Get<ue_wrap::FVector>(L"ReturnValue");
-            if (s.Y > 0.f && s.Z > 0.f) { sx = s.X; sy = s.Y; sz = s.Z; }
-        }
-    }
-    (void)sx;
-    w = static_cast<float>(ds[0]) * sy;
-    h = static_cast<float>(ds[1]) * sz;
-    if (!(w > 1.f && h > 1.f && w < 1000.f && h < 1000.f)) return false;
-    float px = 0.5f, py = 0.5f;
-    if (s_pivot >= 0) {
-        const float* pv = reinterpret_cast<const float*>(static_cast<uint8_t*>(scr) + s_pivot);
-        if (std::isfinite(pv[0]) && std::isfinite(pv[1])) { px = pv[0]; py = pv[1]; }
-    }
-    // the widget's quad spans local Y (width) and Z (height) around its pivot: move to its centre
-    const float r = rot.Roll * 3.14159265f / 180.f, p = rot.Pitch * 3.14159265f / 180.f, y = rot.Yaw * 3.14159265f / 180.f;
-    const float cy = std::cos(y), sy_ = std::sin(y), cp = std::cos(p), sp = std::sin(p), cr = std::cos(r), sr = std::sin(r);
-    const ue_wrap::FVector fwd{cp * cy, cp * sy_, sp};
-    const ue_wrap::FVector right{sr * sp * cy - cr * sy_, sr * sp * sy_ + cr * cy, -sr * cp};
-    const ue_wrap::FVector up{-(cr * sp * cy + sr * sy_), cy * sr - cr * sp * sy_, cr * cp};
-    const float oy = (px - 0.5f) * w, oz = (py - 0.5f) * h;
-    at.X += right.X * oy - up.X * oz + fwd.X * 0.4f;
-    at.Y += right.Y * oy - up.Y * oz + fwd.Y * 0.4f;
-    at.Z += right.Z * oy - up.Z * oz + fwd.Z * 0.4f;
-    return true;
-}
-// kFxPc on this machine: the scare starts for a player looking at the screen within 4 m.
-struct ScreenCache { bool ok = false; ue_wrap::FVector at{}; ue_wrap::FRotator rot{}; float w = 0.f, h = 0.f; };
-ScreenCache g_screenCache;
-int64_t g_screenCacheAt = 0;
-void RefreshScreenCache(int64_t now) {
-    if (now - g_screenCacheAt < 1000) return;
-    g_screenCacheAt = now;
-    void* lap = ue_wrap::laptop::Instance();
-    if (!lap || !R::IsLive(lap)) return;
-    ScreenCache c;
-    if (ScreenOf(lap, c.at, c.rot, c.w, c.h)) { c.ok = true; g_screenCache = c; }
-}
+// kFxPc on this machine: the scare for a player within 4 m of the laptop and facing it.
 void PcScareStart() {
     if (!coop::players::Registry::Get().Local()) return;
     void* lap = ue_wrap::laptop::Instance();
     if (!lap || !R::IsLive(lap)) { UE_LOGI("ls_entity: the PC went off -- no laptop here, no jumpscare"); return; }
-    ue_wrap::FVector at{};
-    ue_wrap::FRotator rot{};
-    float w = 0.f, h = 0.f;
-    // Kam 12-13 "not seeing the jumpscare": once the laptop is off its screen widget no longer resolves, so use the
-    // place it had while it was on (kept fresh by TickPcScare).
-    if (!ScreenOf(lap, at, rot, w, h)) {
-        if (!g_screenCache.ok) { UE_LOGI("ls_entity: the PC went off -- its screen never resolved, no jumpscare"); return; }
-        at = g_screenCache.at; rot = g_screenCache.rot; w = g_screenCache.w; h = g_screenCache.h;
-    }
+    DiagScreen(lap);
+    const Pt l = PlaceOf(lap);
     const ue_wrap::FVector cam = E::GetCameraLocation();
     const ue_wrap::FRotator cr = E::GetCameraRotation();
-    const float dx = at.X - cam.X, dy = at.Y - cam.Y, dz = at.Z - cam.Z;
+    const float dx = l.x - cam.X, dy = l.y - cam.Y, dz = l.z + 20.f - cam.Z;
     const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
     const float p = cr.Pitch * 3.14159265f / 180.f, y = cr.Yaw * 3.14159265f / 180.f;
     const float look = d > 1.f ? (std::cos(p) * std::cos(y) * dx + std::cos(p) * std::sin(y) * dy + std::sin(p) * dz) / d : 1.f;
-    if (d > 400.f || look < 0.75f) {
+    if (d > 400.f || look < 0.6f) {
         UE_LOGI("ls_entity: the PC went off -- no jumpscare here (%.0f cm, look %.2f)", static_cast<double>(d),
                 static_cast<double>(look));
         return;
     }
     if (!ScareReady()) return;
-    E::SetActorLocation(g_scare.quad, at);
-    E::SetActorRotation(g_scare.quad, rot);
-    E::SetActorScale3D(g_scare.quad, ue_wrap::FVector{0.004f, w / 100.f, h / 100.f});
     g_scare.startAt = NowMs();
     g_scare.shown = -1;
-    UE_LOGI("ls_entity: her face on the PC screen (%.0f cm, %.0f x %.0f cm)", static_cast<double>(d),
-            static_cast<double>(w), static_cast<double>(h));
+    UE_LOGI("ls_entity: her face FULL SCREEN (%.0f cm from the laptop, look %.2f)", static_cast<double>(d),
+            static_cast<double>(look));
 }
 void TickPcScare(int64_t now) {
-    if (g_scare.startAt == 0) { RefreshScreenCache(now); return; }
-    if (!ScareQuadLive()) { ScareHide(); return; }
+    if (g_scare.startAt == 0) return;
+    if (!g_scare.root.Raw() || !g_scare.root.Alive() || !g_scare.img) { ScareHide(); return; }
     const int64_t t = now - g_scare.startAt;
     const int frame = static_cast<int>(t / kScareFrameMs);
-    if (frame >= kScareFrames) { ScareHide(); return; }   // the screen is black: the laptop is off
+    if (frame >= kScareFrames) { ScareHide(); return; }
+    // a flicker within each frame: dips of opacity
+    E::SetWidgetRenderOpacity(g_scare.root.Raw(), (t / 60) % 4 == 3 ? 0.55f : 1.f);
     if (frame == g_scare.shown) return;
     g_scare.shown = frame;
-    int k = frame;
-    while (k > 0 && !g_scare.mats[k]) --k;
-    if (void* m = g_scare.mats[k]) {
-        if (void* comp = E::GetStaticMeshComponent(g_scare.quad)) E::SetComponentMaterial(comp, 0, m);
-    }
-    E::SetActorHiddenInGame(g_scare.quad, false);
+    int k2 = frame;
+    while (k2 > 0 && !g_scare.tex[k2]) --k2;
+    if (g_scare.tex[k2]) E::SetImageTexture(g_scare.img, g_scare.tex[k2]);
+    E::SetWidgetVisibility(g_scare.root.Raw(), 3);   // shown, input passes through
 }
 
 // A one-shot whose clips were not warm yet is tried again for a few seconds (the Roach's first sound was lost so).
@@ -904,7 +836,11 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         }
         // The game's faint (ragdollMode(true, passOut, false)): not a death, so no death/revive path runs.
         const bool ok = E::SetMainPlayerRagdollMode(me, true, true, false);
-        UE_LOGI("ls_entity: she caught this player -- passed out (the game's own pass-out) %d", ok ? 1 : 0);
+        // Kam 12-13 "her attack didn't make me sleep": she drains their sleep to nothing too, so the game's own
+        // exhaustion puts them to sleep where they lie.
+        const bool slept = ue_wrap::vitals::Write(ue_wrap::vitals::Field::Sleep, 0.f);
+        UE_LOGI("ls_entity: she caught this player -- passed out (the game's own pass-out) %d, sleep to 0 %d", ok ? 1 : 0,
+                slept ? 1 : 0);
         break;
     }
     default: break;

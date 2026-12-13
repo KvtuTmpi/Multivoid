@@ -21,6 +21,14 @@ bool SpawnScreenTextWidget(void* outer, int zOrder, FVector2D alignment, FVector
                            int justify, int fontSize, const FLinearColor& color,
                            void** outRoot, void** outText);
 
+// A full-viewport picture: a UUserWidget whose root is one UImage (it fills the viewport, its brush stretched),
+// HitTestInvisible, added at `zOrder`; outRoot for SetWidgetVisibility / RemoveWidgetFromViewport, outImage for
+// SetImageTexture. Game thread.
+bool SpawnScreenImageWidget(void* outer, int zOrder, void** outRoot, void** outImage);
+
+// UImage::SetBrushFromTexture(texture, bMatchSize=false). Game thread.
+bool SetImageTexture(void* image, void* texture);
+
 // NewObject by class: the reflected UGameplayStatics::SpawnObject(objectClass, Outer), the one way
 // this mod mints a UObject. `outer` must keep the result reachable: a widget's Outer does not root
 // it, a panel's `Slots` UPROPERTY does, so an unattached widget is collectable at the next GC.
