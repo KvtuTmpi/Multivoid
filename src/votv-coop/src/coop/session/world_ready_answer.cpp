@@ -12,6 +12,7 @@
 #include "coop/net/session.h"
 #include "coop/player/roster_ledger.h"  // PerSlotState
 #include "coop/props/prop_snapshot.h"  // HasSnapshotFor
+#include "coop/session/dimension_away.h"  // HostTakeReturn: the announce that ends an away
 #include "coop/session/player_handshake.h"  // OnClientWorldReady
 #include "coop/session/subsystems.h"  // ConnectReplayForSlot
 
@@ -81,6 +82,20 @@ uint64_t NowMs() {
 void OnAnnounce(coop::net::Session& session, int slot) {
     if (session.role() != coop::net::Role::Host) return;
     if (slot < 1 || slot >= static_cast<int>(coop::net::kMaxPeers)) return;
+
+    // The return from another dimension (coop/session/dimension_away.h): the gate closed at the away bit re-opens
+    // and the connect replay runs, the same late-join resync a joiner gets. Outside the replay budget: a trip is
+    // the game's, not a flood, and each one closed the gate the budget exists to guard against reopening. A flood
+    // of announces without trips still meets the budget below, since only a closed-for-away slot passes here.
+    if (coop::dimension_away::HostTakeReturn(slot)) {
+        UE_LOGI("dimension_away: host -- slot %d is BACK from another dimension: world-ready again, world sync "
+                "resumes, connect replay running (late-join resync; no replay budget taken)", slot);
+        session.MarkSlotWorldReady(slot, true);
+        coop::subsystems::ConnectReplayForSlot(slot);
+        ConsumeAnnounce(session, slot);
+        UE_LOGI("dimension_away: host -- slot %d resync issued (its snapshot bracket follows)", slot);
+        return;
+    }
 
     if (!session.IsSlotWorldReady(slot)) {
         // dev::HoldSlot: the answer waits for dev::Release; the announce's gate hold stays. The catch is per occupancy

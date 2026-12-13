@@ -13,6 +13,7 @@
 #include "coop/props/prop_element_tracker.h"
 #include "coop/props/prop_snapshot.h"
 #include "coop/props/save_identity_bind.h"
+#include "coop/session/dimension_away.h"
 #include "coop/session/net_pump.h"
 #include "coop/session/world_load_episode.h"
 
@@ -21,6 +22,8 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cwctype>
+#include <string>
 #include <vector>
 
 namespace coop::registry_reaper {
@@ -88,6 +91,18 @@ bool Tick(coop::net::Session& session) {
         // into MaybeRequestReAnnounce reads as a world change and arms a spurious re-announce (a
         // double snapshot and duplicate kerfurs).
         void* const world = ue_wrap::world_identity::CurrentWorld();
+        // A client in another dimension (coop/session/dimension_away): the dimension's world, and the world of a
+        // return not yet home, are not the host's. No reap, no re-seed, no re-announce, and no flee: the
+        // dimension's map is not the menu. A positive menu arrival still takes the guard below (a quit from inside a
+        // dimension that did not pass the quit decision).
+        if (coop::dimension_away::StandDown()) {
+            coop::prop_element_tracker::SetReaperInGameplayWorld(false);
+            std::wstring name = ue_wrap::world_identity::CurrentWorldName();
+            for (wchar_t& c : name) c = static_cast<wchar_t>(std::towlower(c));
+            const bool atMenu = kind == ue_wrap::world_identity::WorldKind::Other &&
+                                name.find(L"menu") != std::wstring::npos;
+            if (!atMenu) return false;
+        }
         const bool inGameplayWorld = (kind == ue_wrap::world_identity::WorldKind::Gameplay);
         // Published: computed here and never published, the re-seed gate read a false value for the
         // process's life, the scan-hub consumer dropped every candidate it collected on both peers,

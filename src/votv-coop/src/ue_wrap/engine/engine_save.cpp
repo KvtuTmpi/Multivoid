@@ -596,4 +596,32 @@ bool ReturnToMainMenu() {
     return ok;
 }
 
+bool LoadLevelViaLib(const std::wstring& level, void* worldContext) {
+    if (level.empty() || !worldContext || !R::IsLive(worldContext)) {
+        UE_LOGW("engine: LoadLevelViaLib('%ls') -- no level or no live world context", level.c_str());
+        return false;
+    }
+    // Resolved per call, never cached: lib_C is a blueprint library whose class loads with a level and whose
+    // address is not stable across a level reload, and a travel is exactly when this runs.
+    void* lib = R::FindClassDefaultObject(L"lib_C");
+    void* fn = lib ? R::FindFunction(R::ClassOf(lib), L"loadLevel") : nullptr;
+    if (!fn) {
+        UE_LOGW("engine: LoadLevelViaLib('%ls') -- lib_C::loadLevel unresolved", level.c_str());
+        return false;
+    }
+    const R::FName ln = ue_wrap::fname_utils::StringToFName(level);
+    if (ln.ComparisonIndex == 0 && ln.Number == 0) {
+        UE_LOGW("engine: LoadLevelViaLib('%ls') -- the level name did not convert", level.c_str());
+        return false;
+    }
+    ParamFrame f(fn);
+    if (!f.valid() || !f.SetRaw(L"level", &ln, sizeof(ln)) || !f.Set<void*>(L"__WorldContext", worldContext)) {
+        UE_LOGW("engine: LoadLevelViaLib('%ls') -- loadLevel's parameters did not resolve", level.c_str());
+        return false;
+    }
+    const bool ok = Call(lib, f);
+    UE_LOGI("engine: LoadLevelViaLib -- lib_C::loadLevel(\"%ls\") dispatched=%d", level.c_str(), ok ? 1 : 0);
+    return ok;
+}
+
 }  // namespace ue_wrap::engine

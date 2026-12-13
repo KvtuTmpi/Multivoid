@@ -84,6 +84,13 @@ void OnDisconnect();
 // record does not read, or when the transport refused or the profile is too large. Game thread.
 bool SendProfileNow(coop::net::Session* s);
 
+// Client: write this player's live state -- the save record (inventory, worn items), the vitals and, when one was
+// sampled, the last standing pose as playerTransform -- into the live save object, the one the game builds every
+// level it travels to from. A client never saves (save_block), so without this a trip to another dimension and back
+// would come up with the join-time record. Called before a dimension travel and before the travel home
+// (coop/session/dimension_away). False when the pawn, its record or the save object does not read. Game thread.
+bool WriteLiveProfileToSave(const char* why);
+
 // CLIENT: what the last profile the transport took looked like: how many were sent this session, the size on the wire,
 // the record's size and its FNV-64. For the profile fill drill, which compares it with what the host stored. Game thread.
 struct SendStats { uint32_t count = 0; size_t wireBytes = 0; size_t recordBytes = 0; uint64_t recordHash = 0; };

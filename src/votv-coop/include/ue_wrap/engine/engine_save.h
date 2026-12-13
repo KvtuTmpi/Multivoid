@@ -18,6 +18,12 @@ namespace ue_wrap::engine {
 // the travel so the detour does not stall the world teardown. Game thread.
 bool ReturnToMainMenu();
 
+// lib_C::loadLevel(level), the game's own travel author, called as the game's graphs call it (the level by its short
+// name, `worldContext` as __WorldContext): its writes (currentLevel, the save metadata) and then the travel. It passes
+// through every watch on loadLevel, the coop seam's included. False when lib_C or the function does not resolve, the
+// level name does not convert, or the call did not dispatch. Game thread.
+bool LoadLevelViaLib(const std::wstring& level, void* worldContext);
+
 // Load save folder `folderName` (SaveGames/<folderName>/) the way the game's slot menu does:
 // main.sav, persistent.sav and main.meta through CompressedSaveLoadLib, setSaveSlotObject, an area
 // slot swapped in when the metadata names one, the save's day, rules and mode put in force, then

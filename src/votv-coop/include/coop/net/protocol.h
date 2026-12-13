@@ -64,7 +64,9 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // Kam 12-12 Goku SS lines: 2922 -> 2923 (VegetaEvent: kVegOpScareWin, a client Goku's scare kill; HeroCue kGokuKitCueFx:
 // the picks 0x80..0xBF, the Super Saiyan's SS_* lines at his body).
 // Kam 12-12 Jack call sounds: 2924 -> 2925 (JackShop: kJackOpCallRingFx, Tim's ECHO ringing at his body for the others).
-inline constexpr uint16_t kProtocolVersion = 2925;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader); 2925 Jack call ring at Tim's body
+// Kam 12-13 dimension travel: 2925 -> 2926 (PoseSnapshot.stateBits kStateBitAway: the peer is in another dimension,
+// a VotV sub-level such as the backrooms, and stays in the session; coop/session/dimension_away.h).
+inline constexpr uint16_t kProtocolVersion = 2926;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader); 2925 Jack call ring at Tim's body; 2926 away bit
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -1620,7 +1622,9 @@ inline uint32_t NowStateTimeMs24() {
 //   stateBits    -- bit 0 in air (the source's movement mode is falling; clears the puppet's foot
 //                   IK), bit 1 ragdolled and not dead (every ragdoll cause; the receiver toggles
 //                   ragdollMode and forceGetUp on the edges), bit 2 burning (the source's burningTime
-//                   runs; the receiver shows the flame and nothing else), bits 3..7 reserved.
+//                   runs; the receiver shows the flame and nothing else), bit 3 away (the source is in
+//                   another dimension, a VotV sub-level: the receiver hides the body and marks the plate,
+//                   and the host pauses the world sync to it), bits 4..7 reserved.
 struct PoseSnapshot {
     float   x, y, z;
     float   yaw;
@@ -1644,6 +1648,11 @@ namespace match_form { constexpr uint8_t kNone = 0; constexpr uint8_t kPile = 1;
 inline constexpr uint8_t kStateBitInAir   = 0x01;
 inline constexpr uint8_t kStateBitRagdoll = 0x02;  // the source is ragdolled (faint, manual, knock-out), not dead
 inline constexpr uint8_t kStateBitBurning = 0x04;  // the source's body is on fire (its burningTime runs), display only
+// The source is in another dimension (a VotV sub-level: the backrooms, the void, ...) and stays in the session. The
+// pose carrying it is the source's last home pose, re-sent as a heartbeat; the other fields are not live. The host
+// closes its world-ready gate to the slot on the rising edge and re-opens it at the slot's re-announce
+// (coop/session/dimension_away.h).
+inline constexpr uint8_t kStateBitAway    = 0x08;
 
 // The game's vital scalars (food, sleep, the default max health) top out at 100. health is
 // normalised by the peer's own max health before quantisation; food and sleep by this.

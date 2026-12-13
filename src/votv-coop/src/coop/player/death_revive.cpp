@@ -8,6 +8,7 @@
 #include "coop/net/session.h"
 #include "coop/player/revive_protection.h"
 #include "coop/player/shelter_spot.h"
+#include "coop/session/dimension_away.h"  // a death in another dimension: revived in place, then sent home
 #include "coop/session/net_pump.h"
 #include "coop/session/teleport_client.h"
 #include "ue_wrap/actors/vitals.h"
@@ -429,7 +430,16 @@ bool RunRevive(coop::net::Session& session, void* pawn) {
     //    is just the transform at level start and can be kilometres from the corpse after a long
     //    session, and not the open-sky KPP, where the Bad Sun event kills the revived player again.
     //    The KPP is the fallback when no bed or NavMesh point is found.
-    const coop::shelter_spot::Target target = coop::shelter_spot::Choose(pawn);
+    //    In another dimension there is no bed and the KPP is not on this map: the player is revived
+    //    where they lie and sent home after (dimension_away), landing at the start point there.
+    coop::shelter_spot::Target target{};
+    if (coop::dimension_away::InDimension()) {
+        ue_wrap::FVector here{};
+        E::TryGetActorLocation(pawn, here);
+        target = {coop::shelter_spot::Kind::None, here.X, here.Y, here.Z};
+    } else {
+        target = coop::shelter_spot::Choose(pawn);
+    }
     g_lastTarget = target;
     const bool teleReported = coop::teleport_client::ApplyLocally(
         {target.x, target.y, target.z, 0.f, 0.f, 0.f});
@@ -706,6 +716,7 @@ void Tick(coop::net::Session& session, void* localPawn) {
             g_cancelAtMs = 0;
             g_cancelAtMsAtomic.store(0, std::memory_order_release);
             g_screenCleanupLeft = kScreenCleanupTicks;
+            coop::dimension_away::SendHomeAfterDeath();  // a no-op unless the death was in another dimension
         } else {
             GiveUpAndLeave(session, "the revive did not complete its conjunction");
         }

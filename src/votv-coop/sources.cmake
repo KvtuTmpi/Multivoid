@@ -168,6 +168,7 @@ set(VOTVCOOP_SOURCES
     src/coop/items/point_sack_intent.cpp
     src/coop/items/order_sync.cpp
     src/coop/items/radio_item.cpp
+    src/coop/items/clapfold_item.cpp
     src/coop/items/radio_walkie.cpp
     src/coop/items/atv_fuel_test.cpp
     src/coop/player/goku_quirks.cpp
@@ -482,6 +483,7 @@ set(VOTVCOOP_SOURCES
     src/coop/session/net_pump.cpp
     src/coop/session/host_world_settle.cpp
     src/coop/session/net_pump_world_ready.cpp
+    src/coop/session/dimension_away.cpp
     src/coop/player/puppet_drive.cpp
     src/coop/props/registry_reaper.cpp
     src/coop/session/pause_guard.cpp

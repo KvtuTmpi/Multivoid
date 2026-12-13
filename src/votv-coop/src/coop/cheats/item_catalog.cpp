@@ -47,6 +47,9 @@ void Refresh() {
         size_t skipped = 0;
         for (const std::wstring& w : raw) {
             if (!Ascii(w)) { ++skipped; continue; }
+            // The folded CL4P's own row (coop/items/clapfold_item): only his fold makes one, else it is a dead unit
+            // that wakes as an extra CL4P on the next load.
+            if (w == L"clapfold") continue;
             byLower.emplace(Lower(w), w);
         }
         auto names = std::make_shared<std::vector<std::string>>();

@@ -11,6 +11,8 @@
 #include <windows.h>  // GetTickCount64, GetEnvironmentVariableA
 
 #include <atomic>
+#include <mutex>
+#include <string>
 
 namespace ue_wrap::world_identity {
 
@@ -26,6 +28,11 @@ std::atomic<void*>    g_currentWorld{nullptr};
 std::atomic<uint32_t> g_generation{1};   // 0 is reserved for "never stamped"
 std::atomic<bool>     g_degraded{false};
 std::atomic<WorldKind> g_worldKind{WorldKind::Unknown};
+// The current world's short name ("untitled_1", "sl_backroomsObsolete"), read at the same instant as the kind,
+// for the dimension rule (coop/session/dimension_away), which tells the home map from the game's other maps by
+// name. Empty while the world is unknown. Guarded: written on the game thread, read from anywhere.
+std::mutex   g_worldNameMu;
+std::wstring g_worldName;
 
 // The gameplay map's name as a substring, a deliberate widening: NameContains is
 // case-insensitive already, so the exact name would match, but the substring is what the
@@ -169,11 +176,17 @@ void RefreshOnGameThread_() {
     // Classified here, where the world is a pointer the engine handed over microseconds ago, not
     // a cached one: naming a world requires dereferencing it, and every consumer is forbidden to.
     WorldKind kind = WorldKind::Unknown;
+    std::wstring name;
     if (world && R::IsLive(world)) {
         kind = R::NameContains(R::NameOf(world), kGameplayWorldSubstr) ? WorldKind::Gameplay
                                                                       : WorldKind::Other;
+        name = R::ToString(R::NameOf(world));
     }
     g_worldKind.store(kind, std::memory_order_relaxed);
+    {
+        std::lock_guard<std::mutex> lk(g_worldNameMu);
+        if (g_worldName != name) g_worldName.swap(name);
+    }
 
     void* prev = g_currentWorld.exchange(world, std::memory_order_relaxed);
     if (prev != world) {
@@ -259,6 +272,12 @@ WorldKind CurrentWorldKind() {
 }
 
 bool Degraded() { return g_degraded.load(std::memory_order_relaxed); }
+
+std::wstring CurrentWorldName() {
+    if (ue_wrap::game_thread::IsGameThread()) RefreshOnGameThread_();
+    std::lock_guard<std::mutex> lk(g_worldNameMu);
+    return g_worldName;
+}
 
 // The dev instrument. The design that consumes this module rests on one measured premise:
 // that the local player's controller field moves at a solo quit-to-menu. Pass means that

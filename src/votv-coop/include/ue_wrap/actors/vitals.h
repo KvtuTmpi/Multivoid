@@ -103,4 +103,8 @@ bool ApplySnapshot(void* saveSlot, const Snapshot& s);
 // the world exists so that fallback is the player's own spot. Scale 1. False if it did not resolve.
 bool WritePlayerTransform(void* saveSlot, float x, float y, float z, float yawDeg);
 
+// The live save object (mainGameInstance.save_gameInst), the one every level the game travels to is
+// built from, or null when none is registered or it is not live. Game thread.
+void* LiveSaveSlot();
+
 }  // namespace ue_wrap::vitals

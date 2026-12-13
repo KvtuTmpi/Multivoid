@@ -73,6 +73,16 @@ bool IsFleeing();
 // announce covers it). No-op on the host. Game thread.
 void MaybeRequestReAnnounce(coop::net::Session& session, void* reapWorld);
 
+// Owe a world-ready re-announce without a world change: a dimension travel that never happened left the
+// host's gate to this client closed, and the same world's announce re-opens it (coop/session/dimension_away).
+// `why` names it in the log. No-op on the host. Game thread.
+void ForceReAnnounce(const char* why);
+
+// Owe the start-point placement (the floor beside the base's bed, the KPP gate on a fresh game), paid once
+// the local player stands in the announced world: a death in another dimension lands there on its return.
+// Game thread.
+void OweStartPoint();
+
 // The session's end for a quit to the menu whose travel the game itself runs: the session ends (the
 // stop, then TearDownSession), then the no-travel flee (VOTV's own menu transition is in flight or
 // about to be). Reached from the quit decision (run_end_travel posts it as its own task, before the

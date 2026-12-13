@@ -45,7 +45,8 @@ void Install(coop::net::Session* session);
 
 // Whether this process holds a running CLIENT session: the gate of every refusal in the table, and of the
 // other client-only seams that must not bleed into single player or a host. The running flag flips true in
-// the session start and false in the stop, which every disconnect path reaches. Any thread.
+// the session start and false in the stop, which every disconnect path reaches. False while the client is in
+// another dimension (coop/session/dimension_away.h), whose world is its own. Any thread.
 bool IsActiveClientSession();
 
 // How many calls the row tagged `tag` (its entry in the table, e.g. "deerSpawner.ReceiveTick") has refused on this client, 0

@@ -3,6 +3,7 @@
 
 #include "ue_wrap/core/gc_pin.h"
 #include "coop/props/trash_mirror.h"
+#include "coop/session/dimension_away.h"  // OnPeerGone: a departed slot is not away
 #include "coop/session/interactable_ticks.h"
 #include "coop/session/subsystems.h"
 
@@ -435,6 +436,7 @@ void DisconnectSlot(coop::net::Session& session, int slot) {
     // inherit the departed joiner's phase.
     coop::join_beacon::CancelForSlot(slot);
     session.MarkSlotWorldReady(slot, false);
+    coop::dimension_away::OnPeerGone(slot);  // its away state goes with it; a rejoin is home
     // A slot teardown is a roster row transition: the leaver's half assemblies and seed brackets
     // must not survive into a recycled occupant.
     coop::prop_save_data::OnPeerGone(static_cast<uint8_t>(slot));

@@ -39,19 +39,24 @@ std::atomic<coop::net::Session*> g_session{nullptr};
 // is not subject to them; K2_TeleportTo and SetActorLocation stay as fallbacks for the case where
 // it cannot be resolved.
 void* g_teleportWObackroomsFn = nullptr;  // mainPlayer_C::teleportWObackrooms UFunction*
+void* g_teleportFnClass = nullptr;        // the class it was resolved on
 
-// Resolve mainPlayer_C::teleportWObackrooms once. Its signature is
+// Resolve mainPlayer_C::teleportWObackrooms. Its signature is
 //   void teleportWObackrooms(FTransform NewTransform, bool useRotation, bool trueRotation);
 // We pass useRotation=false (we set actor/controller rotation separately, avoiding an
 // FRotator->FQuat conversion in the parameter frame). The function pointer is class-level (the
-// same UFunction* for all instances), cached forever.
+// same UFunction* for all instances), resolved off the live player's class on every call: a
+// level travel (a dimension and back, coop/session/dimension_away) can reload mainPlayer_C, and
+// a blueprint class's functions die with it while their addresses may be recycled, so no copy
+// outlives the call. A teleport is rare; the lookup is one walk of the class's functions.
 void* ResolveTeleportFn(void* anyMainPlayer) {
-    if (g_teleportWObackroomsFn) return g_teleportWObackroomsFn;
     if (!anyMainPlayer) return nullptr;
     void* cls = R::ClassOf(anyMainPlayer);
     if (!cls) return nullptr;
+    const bool hadOne = g_teleportFnClass != nullptr;
+    g_teleportFnClass = cls;
     g_teleportWObackroomsFn = R::FindFunction(cls, L"teleportWObackrooms");
-    if (!g_teleportWObackroomsFn) {
+    if (!g_teleportWObackroomsFn && !hadOne) {
         UE_LOGW("teleport_client: teleportWObackrooms UFunction not found on mainPlayer_C -- "
                 "will fall back to K2_TeleportTo");
     }

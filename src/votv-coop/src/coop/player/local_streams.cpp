@@ -71,6 +71,10 @@ uint64_t g_propEmitCount = 0;
 bool g_wasRagdolling = false;
 uint64_t g_ragdollEmitCount = 0;
 
+// The last pose Tick published, for the away heartbeat. Kept across sessions on purpose: it is only ever re-sent
+// with the away bit, and a session that never published one sends the zero pose.
+coop::net::PoseSnapshot g_lastPublishedPose{};
+
 // The release branch below re-enters EVERY pump tick for the whole flight of a thrown clump --
 // it deliberately keeps the held cache so the stream continues -- while its verdict stays
 // constant across that window. These remember the verdict already reported so the branch logs
@@ -428,12 +432,32 @@ void OnSessionStart() {
     g_gapLoggedEid = coop::element::kInvalidId;
 }
 
+void PublishAwayPose(coop::net::Session& session) {
+    coop::net::PoseSnapshot p = g_lastPublishedPose;
+    p.speed = 0.f;
+    p.stateBits = coop::net::kStateBitAway;
+    session.SetLocalPose(p);
+    session.SetLocalPropPose(false, coop::net::PropPoseSnapshot{});
+    session.SetLocalRagdollPose(false, coop::net::RagdollPoseSnapshot{});
+    session.SetLocalHandPose(false, coop::net::HandPoseSnapshot{});
+    session.SetLocalDeskCursor(false, coop::net::DeskCursorPoseSnapshot{});
+    OnSessionStart();  // the held-prop and ragdoll edges: the return's first Tick starts them fresh
+}
+
+void ClearAwayPose(coop::net::Session& session) {
+    coop::net::PoseSnapshot p = g_lastPublishedPose;
+    p.speed = 0.f;
+    p.stateBits = static_cast<uint8_t>(p.stateBits & ~coop::net::kStateBitAway);
+    session.SetLocalPose(p);
+}
+
 void Tick(coop::net::Session& session, void* local, void* controller) {
     namespace PP = coop::dev::perf_probe;
     coop::net::PoseSnapshot mine;
     { PP::Scope _s{PP::Bucket::LocalSend};
       if (ReadLocalPose(local, controller, mine)) {
           session.SetLocalPose(mine);
+          g_lastPublishedPose = mine;
           // The skin step FX on the own body: the native stride calls lib_C::step through an
           // EX_CallMath the ProcessEvent hook cannot see, so the coop layer re-strides the pose
           // sample it just read.

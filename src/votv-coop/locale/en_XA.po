@@ -280,6 +280,9 @@ msgstr "[[(food, sleep and health)]]"
 msgid "(hidden -- friends join by invite/IP)"
 msgstr "[[(hidden -- friends join by invite/IP)]]"
 
+msgid "(in another dimension)"
+msgstr "[[(in another dimension)]]"
+
 msgid "(it goes for that player, not for you)"
 msgstr "[[(it goes for that player, not for you)]]"
 

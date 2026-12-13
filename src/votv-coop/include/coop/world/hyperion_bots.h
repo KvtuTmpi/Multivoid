@@ -100,7 +100,7 @@ struct MenuHud {
     int  count = 0;             // its commands
     char opts[10][20] = {};     // a label may break in two at '\n'
     int  cmd[10] = {};          // kJackCmd* of each slice
-    bool off[10] = {};          // greyed: shown, not pickable (Fix Power with nothing broken)
+    bool off[10] = {};          // greyed: shown, not pickable (it cannot be done now: hyperion_bots CantDo)
     int  sel = -1;              // the slice picked (-1: none yet)
     int  mode = 0;              // the bot's mode now (kJackCmd*)
     bool busy = false;          // the CL4P unit wanders off (kJackModeWander): no menu

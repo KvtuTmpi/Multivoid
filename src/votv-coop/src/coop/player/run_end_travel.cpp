@@ -21,6 +21,7 @@
 #include "coop/player/death_revive.h"
 #include "coop/player/players_registry.h"
 #include "coop/world/evil_ending.h"
+#include "coop/session/dimension_away.h"
 #include "coop/session/net_pump.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
@@ -108,15 +109,16 @@ bool IsOrDerivesFromNamed(void* obj, const wchar_t* className) {
 // ProcessEvent of the same frame: the call is inside the VM's body loop, where a teardown would
 // run ~200 ms of Stop under the gate's firewall, and a pump-rate flag could lose the race with
 // the travel, one or two frames after a click. `what` names the verdict in the log.
-void EndSessionAtDecision(const char* what) {
+// `flee` is the flee's own line (a string literal: the posted task outlives this frame).
+void EndSessionAtDecision(const char* what,
+                          const char* flee = "left at the quit decision -- the session stops before the menu travel") {
     static const bool sRed = coop::config::ResolveFlag(::coop::config_registry::rows::quit_decision_red);
     if (sRed) return;
     UE_LOGI("run_end_travel: the session ends before the travel (%s)", what);
-    ue_wrap::game_thread::Post([] {
+    ue_wrap::game_thread::Post([flee] {
         auto* s = g_session.load(std::memory_order_acquire);
         if (s && s->running())
-            coop::net_pump::FleeAfterNativeMenuTravel(
-                *s, "left at the quit decision -- the session stops before the menu travel");
+            coop::net_pump::FleeAfterNativeMenuTravel(*s, flee);
     });
 }
 
@@ -159,15 +161,38 @@ sg::Verdict OnLoadLevelPre(const sg::Call& call) {
     void* author = *reinterpret_cast<void* const*>(call.locals + sAuthorOff);
 
     if (!R::NameEquals(level, kMenuLevel)) {
-        // A sub-level travel (sl_*, the map transitions). It is not this seam's to refuse -- and
-        // it will still end the session for the peer that takes it, which is a separate open
-        // question, so the trail is left deliberately.
+        // A sub-level travel: the backrooms, the game's other dimensions, a map transition. The
+        // trail stays (one line per level and author, rate-latched), and the trip is classified.
+        const std::wstring levelName = R::ToString(level);
         const unsigned long long n = ++g_subLevelLogged;
         if (n <= 8 || (n % 50) == 0) {
-            UE_LOGI("run_end_travel: lib_C::loadLevel(\"%ls\") authored by %ls (#%llu) -- not the "
-                    "menu, so not judged here; a sub-level travel still ends this peer's session",
-                    R::ToString(level).c_str(), R::ClassNameOf(author).c_str(), n);
+            UE_LOGI("run_end_travel: lib_C::loadLevel(\"%ls\") authored by %ls (#%llu) -- a sub-level "
+                    "travel", levelName.c_str(), R::ClassNameOf(author).c_str(), n);
         }
+        coop::net::Session* s = g_session.load(std::memory_order_acquire);
+        if (!s || !s->running()) return sg::Verdict::Run;  // single player: untouched
+        // A peer's puppet is a mainPlayer_C running the same graphs (the clip-through check among
+        // them): its trip is the other machine's to take, never this one's.
+        if (author && author != coop::players::Registry::Get().Local() &&
+            coop::players::Registry::Get().IsPuppet(author)) {
+            g_cancelled.fetch_add(1, std::memory_order_relaxed);
+            UE_LOGW("run_end_travel: REFUSED lib_C::loadLevel(\"%ls\") authored by a peer's puppet "
+                    "(slot %u) -- that player's own machine takes its trip", levelName.c_str(),
+                    static_cast<unsigned>(coop::players::Registry::Get().PeerIdOfActor(author)));
+            coop::death_revive::NotePeerPuppetRunEndCancelled();  // the black screen its chain put up here
+            return sg::Verdict::Cancel;
+        }
+        if (s->role() == coop::net::Role::Host) {
+            // The host owns every authoritative system (props, creatures, the clock, the weather, the
+            // saves) and its world dying takes them all; refusing the travel would leave the caller in
+            // its fade. The session ends at the decision, before the travel, so the clients see the
+            // host end it rather than a link lost, and nothing of the teardown reaches the wire.
+            EndSessionAtDecision("the host went to another dimension",
+                                 "the host went to another dimension -- the session stops before the travel");
+            return sg::Verdict::Run;
+        }
+        // A client stays in the session (coop/session/dimension_away).
+        coop::dimension_away::OnClientTravel(*s, levelName);
         return sg::Verdict::Run;
     }
     g_menuSeen.fetch_add(1, std::memory_order_relaxed);

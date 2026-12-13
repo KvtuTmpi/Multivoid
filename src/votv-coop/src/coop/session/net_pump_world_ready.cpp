@@ -21,6 +21,7 @@
 #include "coop/session/rig_ready.h"
 #include "coop/props/prop_element_tracker.h"
 #include "coop/session/world_load_episode.h"  // the announce waits on the load-tail quiescence latch
+#include "coop/session/dimension_away.h"  // no announce from a dimension; the return completes at the announce
 
 #include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/log.h"
@@ -110,6 +111,11 @@ void MaybeRequestReAnnounce(coop::net::Session& session, void* reapWorld) {
     }
 }
 
+void ForceReAnnounce(const char* why) {
+    if (g_reAnnounceWorldReady.exchange(true, std::memory_order_relaxed)) return;
+    UE_LOGI("net_pump: re-announce owed without a world change (%s)", why ? why : "?");
+}
+
 // MTA's client has no local world to restore (its map arrives in CMapManager::SendMapInformation,
 // reference/mtasa-blue/Server/mods/deathmatch/logic/CMapManager.cpp:195), so its in-game notice
 // (reference/mtasa-blue/Client/mods/deathmatch/logic/CClientGame.cpp:3526) waits only for the
@@ -130,6 +136,9 @@ const char* TickWorldReadyAnnounce(coop::net::Session& session, void* localNow, 
     // failed watch or a world change's bound ends by name; the probe after it is deadline-capped, so a
     // pathological load still announces. Re-fires on a re-announce request under the same coherence
     // gate.
+    // A client in another dimension announces nothing: its world is not the host's. The return's announce runs
+    // once the home map is up (dimension_away::StandDown is false there).
+    if (!isHost && coop::dimension_away::StandDown()) return nullptr;
     const bool reAnnounce = g_reAnnounceWorldReady.load(std::memory_order_relaxed);
     if (!isHost && isConnected &&
         (!g_worldReadyAnnounced.load(std::memory_order_relaxed) || reAnnounce)) {
@@ -217,6 +226,7 @@ const char* TickWorldReadyAnnounce(coop::net::Session& session, void* localNow, 
                 // is the host's bracket. Named so, the cover stops saying "loading the world" over
                 // a wait that is the host's, and the phase gets a watchdog of its own.
                 coop::join_progress::NoteWorldReady();
+                coop::dimension_away::OnReAnnounced(session);  // records the home map; ends a return
                 coop::net::fake_link_steps::NoteOrigin(coop::net::fake_link_steps::Origin::WorldReady);
                 UE_LOGI("net_pump: ClientWorldReady announced (world up + registry coherent + load "
                         "tail quiesced + key index caught up%s)",

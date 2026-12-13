@@ -5,6 +5,7 @@
 #include "coop/interactables/atv_part_intent.h"
 #include "coop/interactables/radio_songs.h"
 #include "coop/items/atv_fuel_test.h"
+#include "coop/items/clapfold_item.h"
 #include "coop/items/radio_item.h"
 #include "coop/comms/chat_feed.h"
 #include "coop/props/prop_key_index.h"
@@ -108,6 +109,8 @@ void PostMenuTick() {
 void TickFrameTail() {
     // The walkie's shop and props rows, once per process and before any world builds its lists from the tables.
     coop::radio_item::Tick();
+    // The folded CL4P unit's props row (once per process), then his icon and volume in each world's lists.
+    coop::clapfold_item::Tick();
     // The pack's songs into the game's radio folder (a worker copies them once at boot), and a world's list rebuilt.
     coop::radio_songs::Tick();
     coop::atv_part_intent::Tick();

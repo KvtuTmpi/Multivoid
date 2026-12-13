@@ -13,6 +13,7 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/puppet_events.h"
 #include "coop/player/remote_player.h"
+#include "coop/session/dimension_away.h"  // NotePeerPose: the away bit's edges, the host's gate to the slot
 #include "coop/session/player_handshake.h"
 
 #include "ue_wrap/core/game_thread.h"
@@ -110,6 +111,7 @@ void DriveTick(coop::net::Session& session, bool worldReadyAnnounced) {
             coop::net::PoseSnapshot remote;
             bool isNew = false;
             if (!session.TryGetRemotePose(slot, remote, &isNew)) continue;
+            if (isNew) coop::dimension_away::NotePeerPose(session, slot, remote);
             sPoseTarget[slot] = remote;  // pose-diag: latest stored pose (the interp target source)
             if (!g_puppets[slot].valid()) {
                 // A save-transfer joiner receives poses while still at the MENU (downloading

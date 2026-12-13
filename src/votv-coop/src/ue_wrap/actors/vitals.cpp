@@ -293,6 +293,11 @@ std::wstring FloatText(float v) {
 
 }  // namespace
 
+void* LiveSaveSlot() {
+    void* const s = ResolveSlot();
+    return (s && R::IsLive(s)) ? s : nullptr;
+}
+
 bool SnapshotSourcesUp() {
     void* const slot = ResolveSlot();
     return PawnObject() && slot && R::IsLive(slot);

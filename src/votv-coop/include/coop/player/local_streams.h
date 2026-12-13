@@ -45,4 +45,16 @@ uint16_t CurrentHoldGen();
 // ragdolling (stop edge on recover). Game thread only.
 void Tick(coop::net::Session& session, void* local, void* controller);
 
+// The away heartbeat (coop/session/dimension_away.h): the last pose Tick published, standing still, with
+// kStateBitAway as its only state bit, and every other local stream cleared (the held prop, the ragdoll, the
+// hand item, the desk cursor), so nothing of a dimension's world is streamed. The held-prop and ragdoll edge
+// state is reset with them: the return starts its streams fresh. Game thread.
+void PublishAwayPose(coop::net::Session& session);
+
+// The return's end (coop/session/dimension_away.h): the same last pose, standing still, WITHOUT kStateBitAway.
+// The pose sample is sticky on the send side, and Tick stays gated until the home world's load tail quiesces
+// (seconds after the announce): without this the heartbeat's away bit kept going out after the return, and the
+// host closed the slot's gate again. Game thread.
+void ClearAwayPose(coop::net::Session& session);
+
 }  // namespace coop::local_streams

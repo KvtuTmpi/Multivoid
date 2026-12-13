@@ -12,6 +12,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/props/starter_suitcase.h"  // a first join's suitcase
+#include "coop/session/dimension_away.h"  // IsAway: no profile is streamed from another dimension
 #include "coop/session/player_handshake.h"
 #include "ue_wrap/actors/effects.h"  // RemovePlayerEffectRecords, the host's effects out of the joiner's save
 #include "ue_wrap/engine/engine.h"      // SetSaveObjectReadyHook, the pre-materialise apply point
@@ -429,7 +430,9 @@ void Tick() {
         }
     }
     if (s && s->connected()) {
-        if (s->role() == coop::net::Role::Client) ClientStreamTick(s);
+        // A client in another dimension streams nothing: what the dimension's world holds of the player is
+        // not the home world's, and the host keeps the last home profile until the return re-streams it.
+        if (s->role() == coop::net::Role::Client) { if (!coop::dimension_away::IsAway()) ClientStreamTick(s); }
         else                                      HostPersistTick(s);
     }
 
@@ -475,6 +478,34 @@ void Tick() {
     const bool roundtrip = de && blob1 == blob2;
     UE_LOGI("inventory[selftest]: serialize=%zu bytes, deserialize=%d, ROUND-TRIP %s (record %zu bytes)",
             blob1.size(), de ? 1 : 0, roundtrip ? "OK" : "MISMATCH", back.record.size());
+}
+
+bool WriteLiveProfileToSave(const char* why) {
+    void* const pawn = coop::players::Registry::Get().Local();
+    void* const save = ue_wrap::vitals::LiveSaveSlot();
+    if (!pawn || !save) {
+        UE_LOGW("player_inventory[client]: %s -- the live profile was NOT written to the save object (pawn=%p "
+                "save=%p)", why, pawn, save);
+        return false;
+    }
+    coop::player_profile::Profile p;
+    if (!ue_wrap::player_record::CaptureLocal(pawn, p.record) || p.record.empty()) {
+        UE_LOGW("player_inventory[client]: %s -- the player's record did not read; the save object keeps its own",
+                why);
+        return false;
+    }
+    const int written = ue_wrap::player_record::WriteToSave(save, p.record);
+    p.hasVitals = ue_wrap::vitals::ReadSnapshot(p.vitals);
+    const bool alive = p.hasVitals && std::isfinite(p.vitals.health) && p.vitals.health > 0.f;
+    const bool vitalsOk = alive && ue_wrap::vitals::ApplySnapshot(save, p.vitals);
+    bool placed = false;
+    if (g_standingPose.valid)
+        placed = ue_wrap::vitals::WritePlayerTransform(save, g_standingPose.x, g_standingPose.y, g_standingPose.z,
+                                                       g_standingPose.yaw);
+    UE_LOGI("player_inventory[client]: %s -- live profile written to save object %p (record %zu bytes -> %d "
+            "record(s), vitals %s, playerTransform %s)", why, save, p.record.size(), written,
+            vitalsOk ? "written" : "NOT written", placed ? "= the last standing pose" : "unchanged");
+    return written > 0;
 }
 
 bool SendProfileNow(coop::net::Session* s) {

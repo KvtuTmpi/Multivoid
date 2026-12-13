@@ -84,6 +84,7 @@ bool RemotePlayer::Spawn(const std::string& skinName, uint8_t peerSlot) {
     actor_ = nullptr;
     internalIdx_ = -1;
     ResetBurning();   // a new body owes no flame state to the one before it
+    awayShown_ = false;  // nor its away hide
     // Registry::Local() first (controller-filtered: the genuine local, not a puppet, which is also
     // a mainPlayer_C); FindObjectByClass as the fallback during the splash and pre-possession
     // window, where no controller is attached and no puppet exists yet. Without it Spawn failed
@@ -282,6 +283,17 @@ void RemotePlayer::SetTargetPose(const coop::net::PoseSnapshot& snap) {
     }
 
     ShowBurning((snap.stateBits & coop::net::kStateBitBurning) != 0);
+
+    // The owner is in another dimension (the away bit, coop/session/dimension_away.h): its body is hidden here and
+    // walked through, parked at the last home pose the heartbeat carries, until a pose without the bit.
+    const bool away = (snap.stateBits & coop::net::kStateBitAway) != 0;
+    if (away != awayShown_ && actor_) {
+        const bool hid = E::SetActorHiddenInGame(actor_, away);
+        const bool col = E::SetActorEnableCollision(actor_, !away);
+        awayShown_ = away;
+        UE_LOGI("remote_player: slot %u's body %s (another dimension; hide=%d collision=%d)",
+                static_cast<unsigned>(players::Registry::Get().PeerIdOfActor(actor_)), away ? "HIDDEN" : "SHOWN again", hid ? 1 : 0, col ? 1 : 0);
+    }
 
     const ue_wrap::FVector tgtPos{snap.x, snap.y, snap.z};
 

@@ -53,6 +53,8 @@ Session::~Session() {
     DoStop_();
 }
 
+bool Session::IsPreWorldSendable(ReliableKind kind) { return IsPreWorldSendableKind(kind); }
+
 bool Session::TryGetReliable(ReliableMessage& out) {
     std::lock_guard<std::mutex> lk(reliableInboxMutex_);
     if (reliableInbox_.empty()) return false;

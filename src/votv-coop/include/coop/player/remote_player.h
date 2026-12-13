@@ -255,6 +255,8 @@ private:
     // component, switched on and off; never ignite, its damage loop, its 2D pain sound or its camera
     // turn, which are the owner's. Re-asserted while the bit holds, so a respawned body shows it again.
     bool             burningShown_ = false;
+    // The owner's away bit (coop/session/dimension_away.h) as applied to this body: hidden, collision off.
+    bool             awayShown_ = false;
     bool             burningTried_ = false;   // the last switch did not dispatch; retried each second
     bool             burningFailSaid_ = false;   // the missing flame was said, once per body
     std::chrono::steady_clock::time_point burningNextTry_{};

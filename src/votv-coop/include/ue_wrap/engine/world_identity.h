@@ -17,6 +17,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace ue_wrap::world_identity {
 
@@ -51,6 +52,10 @@ enum class WorldKind : uint8_t {
     Other,        // a world that is not the gameplay map: menu, preLoad, a tutorial map
 };
 WorldKind CurrentWorldKind();
+
+// The current world's short name ("untitled_1", "sl_backroomsObsolete"), captured in the same refresh as the
+// kind, or empty while the kind is Unknown. A copy: the name outlives the world it named. Any thread.
+std::wstring CurrentWorldName();
 
 // Bumped every time CurrentWorld is observed to change: a cheap staleness token for callers
 // that would rather compare one integer than two pointers. Starts at 1, so a zero-initialised

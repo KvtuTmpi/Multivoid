@@ -17,6 +17,7 @@
 #include "coop/config/config.h"
 #include "coop/config/config_registry.h"
 #include "coop/net/session.h"
+#include "coop/session/dimension_away.h"  // a client in another dimension plays it as single player
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/script_gate.h"
@@ -637,7 +638,10 @@ uint64_t RefusalCount(const char* tag) {
 // refusal into single player after the session.
 bool IsActiveClientSession() {
     auto* s = g_session.load(std::memory_order_acquire);
-    return s && s->running() && s->role() == coop::net::Role::Client;
+    // In another dimension the world is the client's own (nothing of it is the host's or mirrored), so the
+    // client-only refusals stand aside and the dimension runs natively. Back to a client session at the decision
+    // to travel home, before the home world's first tick.
+    return s && s->running() && s->role() == coop::net::Role::Client && !coop::dimension_away::InDimension();
 }
 
 void Install(coop::net::Session* session) {

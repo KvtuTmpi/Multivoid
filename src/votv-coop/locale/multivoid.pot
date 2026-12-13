@@ -343,6 +343,10 @@ msgstr ""
 msgid "(hidden -- friends join by invite/IP)"
 msgstr ""
 
+#: src/coop/player/nameplate.cpp
+msgid "(in another dimension)"
+msgstr ""
+
 #: src/ui/cheat_entities_pane.cpp
 msgid "(it goes for that player, not for you)"
 msgstr ""

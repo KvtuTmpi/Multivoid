@@ -39,6 +39,7 @@
 #include "coop/props/save_identity_bind.h"  // BindUnboundReCreates: re-bind on re-seed
 #include "coop/save/save_transfer.h"
 #include "coop/session/subsystems.h"
+#include "coop/session/dimension_away.h"  // a client in another dimension: the stand-down and the heartbeat
 
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/cached_obj_ref.h"
@@ -212,6 +213,12 @@ void OnSessionStart() {
     coop::broom_stroke::OnSessionStart();            // the broom lane's per-session stroke tally
     coop::registry_reaper::OnSessionStart();  // the been-in-gameplay latch (menu guard)
     coop::local_streams::OnSessionStart();  // held-prop + ragdoll edge detectors
+    coop::dimension_away::OnSessionStart();  // every peer at home, the home map unrecorded
+}
+
+void OweStartPoint() {
+    g_startPointOwed = true;
+    UE_LOGI("net_pump: the start point is owed (placed once the world is announced)");
 }
 
 bool IsFleeing() {
@@ -256,6 +263,7 @@ void TearDownSession(coop::net::Session& session, const char* why) {
         coop::subsystems::DisconnectSlot(session, slot);
     }
     coop::subsystems::DisconnectAll();
+    coop::dimension_away::OnSessionEnd();  // a leave from inside a dimension is a normal leave
     coop::goku_kit::OnSessionEnd();  // a flight landed or dropped, Q given back, the kit's meshes gone (not in DisconnectAll: a host whose last client left keeps flying)
     // The next session's `rig: READY hosting` is owed; the world's settle latch stays. Here and not in
     // DisconnectAll, which also runs when a host's last client leaves and the session lives on.
@@ -404,6 +412,13 @@ void Tick(coop::net::Session& session) {
     // re-seed, the gameplay-to-menu guard. True when the menu guard fired (the session torn down),
     // which aborts this Tick.
     if (coop::registry_reaper::Tick(session)) return;
+
+    // A client in another dimension (coop/session/dimension_away): its heartbeat, a travel that never happened, an
+    // arrival home by another route. `standDown` holds the gameplay lanes, the placement and the puppet drive while
+    // the world is not the home map.
+    coop::dimension_away::Tick(session);
+    const bool standDown = coop::dimension_away::StandDown();
+    const bool away = coop::dimension_away::IsAway();
 
     // The per-slot connection edges. A departed peer's puppet is destroyed, not left frozen; a
     // reconnect spawns a fresh one on the first new pose.
@@ -561,7 +576,7 @@ void Tick(coop::net::Session& session) {
     // The per-tick gameplay subsystem chain (connect-broadcast drains, module polls and applies,
     // NPC streams, dev probes), world-up-gated whole: every one acts on gameplay-world state, and a
     // queued connect broadcast describes in-world state, so waiting costs nothing.
-    if (worldUp) {
+    if (worldUp && !standDown) {
         coop::subsystems::TickGameplay(session, isConnected, isHost, g_fleeing);
     }
 
@@ -577,7 +592,9 @@ void Tick(coop::net::Session& session) {
         // kFreshGameLastDay), after that the floor beside the base's bed (shelter_spot, the spot a
         // revive wakes on; the KPP gate when no bed is found). The gate is a 770 m walk from the base.
         // The start point is owed here and paid once the world is ready (g_startPointOwed).
-        if (localNow && isConnected && !isHost) {
+        // Not while away: a body in a dimension, or the return's body, which the travel's save object already put at
+        // the last standing home pose (a death's return owes the start point instead, dimension_away).
+        if (localNow && isConnected && !isHost && !away) {
             namespace PIS = coop::player_inventory_sync;
             float x = 0, y = 0, z = 0, yaw = 0;
             switch (PIS::TakeJoinPlacement(x, y, z, yaw)) {
@@ -675,14 +692,16 @@ void Tick(coop::net::Session& session) {
             isHost ? worldUp
                    : (IsWorldSettled() &&
                       coop::join_membership_sweep::HasLoadTailQuiesced());
-        if (poseAuthoritative)
+        // Away, the pose is dimension_away's heartbeat (the last home pose with the away bit) until the return's
+        // announce: nothing read off a dimension's world is streamed.
+        if (poseAuthoritative && !away)
             coop::local_streams::Tick(session, g_netLocal.Raw(), g_netLocalController.Raw());
     }
 
     // The per-slot puppet drive (coop/player/puppet_drive); the worldReadyAnnounced load is
     // evaluated in the call, the same observation point as the drive's loop. remote_prop stays here
     // (a prop concern), under the same gate, after the drive.
-    if (worldUp) {
+    if (worldUp && !standDown) {
         coop::puppet_drive::DriveTick(session,
                                       HasAnnouncedWorldReady());
 

@@ -132,7 +132,8 @@ constexpr int64_t kMinChargeMs = 1000;
 constexpr int64_t kCooldownMs = 8000;
 constexpr int64_t kBeamAtMs = 223;           // into kame_fire_start, the beam starts
 constexpr int64_t kBeamHoldMs = 1500;        // kame_fire held this long
-constexpr float kBeamCm = 6000.f;            // ~60 m
+constexpr float kBeamCm = 100000.f;          // 1 km: the beam's trace (and its look) reaches this far (Kam 12-12: it was
+                                            // 60 m, and a shot past that blew up in the air at its end)
 constexpr float kBeamDamage = 1500.f;        // the game's addDamage on what it hits (hit_intent::kKiMaxDamage on a client)
 constexpr float kBeamImpulse = 60000.f;
 constexpr float kScareDamage = 10.f;         // Kam: "10 HP to the Krampus, Insomniac or figura"
@@ -588,6 +589,7 @@ void LookAllOff(Look& l, void* owner) {
 }
 
 // The beam's line from `eye` along `dir`: its end (the first blocking hit, else kBeamCm out), and what it hit.
+// The impact uses only a real hit (KameImpactTick): nothing on the line, no blast.
 ue_wrap::FVector BeamEnd(const ue_wrap::FVector& eye, const ue_wrap::FVector& dir, void* ignoreBody,
                          ue_wrap::trace::Hit* hitOut) {
     const ue_wrap::FVector end = Add(eye, Mul(dir, kBeamCm));
@@ -1100,8 +1102,9 @@ float KameWorldShakeCm() {
 }
 
 // ---- the impact (Kam 12-12: "More explosive force for Kame, should REALLY shake the earth and explode") ----
-// HOST: the game's own explosion_C where the beam ends (its first blocking hit, pulled back off the surface, else the
-// 60 m end), through the explosion lane like perfect_cell's blast: the host's capture sends it to every peer, so all see
+// HOST: the game's own explosion_C where the beam hits (its first blocking hit, pulled back off the surface; nothing hit,
+// no blast), once every kBlastEveryMs while the beam is on (KameImpactTick), its damage split over the ticks,
+// through the explosion lane like perfect_cell's blast: the host's capture sends it to every peer, so all see
 // its FX and hear its boom (with the game's distance delay and echo). Its scale (the FX size, and the radius and force
 // the Blueprint multiplies by it), force and damage grow with the charge; Goku's own body is its ignored actor. A
 // second, bigger RadialForceActor impulse (no pawns) at the point throws the loose props and ragdolls.
@@ -1113,7 +1116,7 @@ constexpr float kImpactPushRadiusMin = 800.f, kImpactPushRadiusFull = 3000.f;
 constexpr float kImpactPushMin = 6000.f, kImpactPushFull = 60000.f;     // the extra impulse (kg cm/s)
 constexpr float kImpactLiftCm = 60.f;   // the blast's centre this far back along the beam from the surface it hit
 
-void HostImpact(const ue_wrap::FVector& at, uint8_t level, void* body) {
+void HostImpact(const ue_wrap::FVector& at, uint8_t level, void* body, int ticks, int tick) {
     if (!IsHost()) return;
     namespace X = ue_wrap::explosion;
     const float f = LevelFrac(level);
@@ -1121,7 +1124,8 @@ void HostImpact(const ue_wrap::FVector& at, uint8_t level, void* body) {
         const float s = kImpactScaleMin + (kImpactScaleFull - kImpactScaleMin) * f;
         const float loc[3] = {at.X, at.Y, at.Z};
         const float rot[3] = {0.f, 0.f, 0.f}, scale[3] = {s, s, s};
-        const X::Params p{kImpactDamageMin + (kImpactDamageFull - kImpactDamageMin) * f,
+        // the shot's damage over its ticks (KameTicks): the whole beam's total stays the single blast's
+        const X::Params p{(kImpactDamageMin + (kImpactDamageFull - kImpactDamageMin) * f) / static_cast<float>((std::max)(1, ticks)),
                           kImpactRadiusMin + (kImpactRadiusFull - kImpactRadiusMin) * f,
                           kImpactForceMin + (kImpactForceFull - kImpactForceMin) * f, 0.f, 0.f, false, false};
         void* blast = nullptr;
@@ -1129,8 +1133,9 @@ void HostImpact(const ue_wrap::FVector& at, uint8_t level, void* body) {
             coop::explosion_sync::LaneSpawnScope scope;
             blast = X::SpawnDeferred(X::Cls::Explosion, loc, rot, scale, p, body && R::IsLive(body) ? body : nullptr);
         }
-        UE_LOGI("goku_kit: the Kamehameha's impact blast (level %u) %p at (%.0f, %.0f, %.0f): scale %.2f, radius %.0f, "
-                "force %.0f, damage %.0f", level, blast, at.X, at.Y, at.Z, s, p.radius, p.force, p.damage);
+        UE_LOGI("goku_kit: the Kamehameha's impact blast %d/%d (level %u) %p at (%.0f, %.0f, %.0f): scale %.2f, "
+                "radius %.0f, force %.0f, damage %.1f", tick, ticks, level, blast, at.X, at.Y, at.Z, s, p.radius, p.force,
+                p.damage);
     } else {
         static bool s_said = false;
         if (!s_said) { s_said = true; UE_LOGW("goku_kit: explosion_C does not resolve -- no Kamehameha impact blast"); }
@@ -1222,7 +1227,8 @@ void TickQuakes() {
     }
 }
 
-// Where the beam from `eye` along `dir` blows up: its end, pulled back off the surface it hit. `hit`: it hit one.
+// Where the beam from `eye` along `dir` blows up: its hit, pulled back off the surface. `hit`: it hit one (else the
+// point is the trace's far end, and nothing blows up there).
 ue_wrap::FVector ImpactOf(const ue_wrap::FVector& eye, const ue_wrap::FVector& dir, void* body, bool* hit) {
     ue_wrap::trace::Hit h;
     const ue_wrap::FVector end = BeamEnd(eye, dir, body, &h);
@@ -1297,14 +1303,14 @@ void Flash(void* ctx, float opacity, float seconds) {
     E::AddWidgetToViewport(w, 50);
 }
 
-void EarRing(const ue_wrap::FVector& impact, uint8_t level) {
+bool EarRing(const ue_wrap::FVector& impact, uint8_t level) {   // true: this camera was in its reach (it rang)
     void* me = coop::players::Registry::Get().Local();
-    if (!me || !R::IsLive(me)) return;
+    if (!me || !R::IsLive(me)) return false;
     const float f = LevelFrac(level);
     const float reach = kDeafMinCm + (kDeafFullCm - kDeafMinCm) * f * f;   // a short one rings only those close by
     const ue_wrap::FVector cam = E::GetCameraLocation();
     const float d = Len(ue_wrap::FVector{cam.X - impact.X, cam.Y - impact.Y, cam.Z - impact.Z});
-    if (d > reach) return;
+    if (d > reach) return false;
     const uint8_t type = d <= reach * kDeafCloseK ? 0 : d <= reach * kDeafMidK ? 1 : 2;
     bool rang = false;
     if (void* fn = R::FindFunction(R::ClassOf(me), L"tinnitus")) {
@@ -1331,49 +1337,109 @@ void EarRing(const ue_wrap::FVector& impact, uint8_t level) {
     UE_LOGI("goku_kit: the Kamehameha's blast (level %u) %.0f cm from this camera (reach %.0f): tinnitus %u%s, "
             "muffle %s, flash", level, d, reach, type, rang ? "" : " (not called)",
             muffled ? "on" : deaf ? "failed" : "off in settings");
+    return true;
 }
 
-// `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet). `impact`: where
-// the beam ends (ImpactOf), `hit`: on a surface (its dust).
-void KameBlast(int slot, void* body, uint8_t level, bool air, const ue_wrap::FVector& impact, bool hit) {
+// ---- the beam's blasts (Kam 12-12: "Kame explodes prematurely in long ranges, should wait til it hits something and as
+// the laser beam is active, explodes every 0.5s") ----
+// One shot per body: armed by the fire (KameBlast), then while its beam is on, every kBlastEveryMs, the beam is traced
+// again (KameImpactTick): a hit blows up there (the impact's shake and dust, its shockwave ring, the host's explosion_C
+// and push), a miss does nothing. Once a shot: the map-wide shake and boom (a full one) on its first hit, and the ear
+// ringing on the first blast in this camera's reach. At most KameTicks(level) blasts: the beam's own length.
+constexpr int64_t kBlastEveryMs = 500;
+struct Shot {
+    bool on = false;
+    uint8_t level = 0;
+    int64_t nextAt = 0;
+    int done = 0, max = 0;          // the blasts tried so far, and the shot's most (KameTicks)
+    bool hitOnce = false, rang = false;
+};
+Shot g_shots[coop::players::kMaxPeers + 1];   // index kMaxPeers: the local player
+int KameTicks(uint8_t level) {   // the beam's time on (kBeamAtMs into kame_fire_start, then kame_fire's hold) / 0.5 s
+    const int64_t beamMs = (std::max)(int64_t{1}, ClipMs(kKFireStart) - kBeamAtMs + KameHoldMs(level));
+    return (std::max)(1, static_cast<int>(beamMs / kBlastEveryMs));   // ticks at 0, 0.5 s, ... that fit inside the beam
+}
+Shot& ShotOf(int slot) { return g_shots[slot < 0 ? coop::players::kMaxPeers : slot]; }
+
+// `slot` < 0: the local player. `air`: the body flies (no dust; the ring around him, not at his feet). The fire's own
+// part, at Goku: his shake, his ring, the host's push at him, the quake at him; the shot armed for KameImpactTick.
+void KameBlast(int slot, void* body, uint8_t level, bool air) {
     ue_wrap::FVector at{};
     if (!body || !E::TryGetActorLocation(body, at)) return;
     const float f = LevelFrac(level);
-    const bool full = level >= kLevelMax;
     const float reach = kShakeMinCm + (kShakeFullCm - kShakeMinCm) * f;
     float half = E::GetActorCharacterHalfHeight(body);
     if (!(half > 10.f)) half = 90.f;
     const ue_wrap::FVector feet{at.X, at.Y, at.Z - half};
     const bool ground = !air;
     coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, reach, ground ? 0.5f + f : 0.f);
-    // The full one, twice: the second over the whole map (Kam 12-12), so every player shakes, Goku's side the most.
-    if (full) coop::ki_fx::KiQuake(body, feet.X, feet.Y, feet.Z, KameWorldShakeCm(), 0.f);
-    // The impact's own shake source (and its dust on a surface).
-    coop::ki_fx::KiQuake(body, impact.X, impact.Y, impact.Z, reach, hit ? 0.5f + 1.5f * f : 0.f);
     Quake& q = g_quakes[slot < 0 ? coop::players::kMaxPeers : slot];
     q = Quake{};
     q.at = q.nextAt = NowMs();
     q.len = kQuakeMinMs + static_cast<int64_t>(static_cast<float>(kQuakeFullMs - kQuakeMinMs) * f);
-    q.a = feet;
-    q.b = impact;
+    q.a = q.b = feet;   // the first hit moves b to the impact (and a full one's world reach on)
     q.f = f;
-    q.full = full;
-    if (full) WorldBoom(body, impact);
     Ring& r = g_rings[slot < 0 ? coop::players::kMaxPeers : slot];
     FxKill(r.fx);
     r.at = NowMs();
     r.radius = kRingMinCm + (kRingFullCm - kRingMinCm) * f;
     r.c = ground ? ue_wrap::FVector{feet.X, feet.Y, feet.Z + 20.f} : at;
-    // the impact's own shockwave, bigger and slower (a short one a puff, a full one ~35 m out)
+    HostPush(at, r.radius, kPushMin + (kPushFull - kPushMin) * f, level);
+    Shot& s = ShotOf(slot);
+    s = Shot{};
+    s.on = true;
+    s.level = level;
+    s.nextAt = NowMs();
+    s.max = KameTicks(level);
+}
+
+// The shot's next blast, when it is due: the beam from `eye` along `dir` traced again; a hit blows up there.
+void KameImpactTick(int slot, void* body, const ue_wrap::FVector& eye, const ue_wrap::FVector& dir) {
+    Shot& s = ShotOf(slot);
+    const int64_t now = NowMs();
+    if (!s.on || s.done >= s.max || now < s.nextAt || !body || !R::IsLive(body)) return;
+    s.nextAt += kBlastEveryMs;   // anchored at the arm time: no per-frame slip piling up past the beam's end
+    const int tick = ++s.done;
+    bool hit = false;
+    const ue_wrap::FVector impact = ImpactOf(eye, dir, body, &hit);
+    if (!hit) return;   // nothing on the beam's line within kBeamCm: no blast
+    const uint8_t level = s.level;
+    const float f = LevelFrac(level);
+    const bool full = level >= kLevelMax;
+    const float reach = kShakeMinCm + (kShakeFullCm - kShakeMinCm) * f;
+    // the impact's own shake source and its dust
+    coop::ki_fx::KiQuake(body, impact.X, impact.Y, impact.Z, reach, 0.5f + 1.5f * f);
+    // the impact's own shockwave, bigger and slower (a short one a puff, a full one ~35 m out), again each blast
     Ring& ir = g_impactRings[slot < 0 ? coop::players::kMaxPeers : slot];
     FxKill(ir.fx);
-    ir.at = NowMs();
+    ir.at = now;
     ir.ms = kImpactRingMs;
     ir.radius = kImpactRingMinCm + (kImpactRingFullCm - kImpactRingMinCm) * f;
     ir.c = impact;
-    EarRing(impact, level);
-    HostPush(at, r.radius, kPushMin + (kPushFull - kPushMin) * f, level);
-    HostImpact(impact, level, body);
+    if (!s.hitOnce) {   // once a shot: the quake reaches the impact; a full one shakes and booms over the whole map
+        s.hitOnce = true;
+        Quake& q = g_quakes[slot < 0 ? coop::players::kMaxPeers : slot];
+        if (q.at == 0) {
+            q.at = q.nextAt = now;
+            q.len = kQuakeMinMs + static_cast<int64_t>(static_cast<float>(kQuakeFullMs - kQuakeMinMs) * f);
+            q.a = impact;
+            q.f = f;
+        }
+        q.b = impact;
+        q.full = full;
+        if (full) {
+            ue_wrap::FVector at{};
+            if (!E::TryGetActorLocation(body, at)) at = impact;
+            coop::ki_fx::KiQuake(body, at.X, at.Y, at.Z, KameWorldShakeCm(), 0.f);
+            WorldBoom(body, impact);
+        }
+    }
+    if (!s.rang) s.rang = EarRing(impact, level);   // once a shot on this peer
+    // Kam 12-12: "Every 0.5s for the big charge and one explode for the shitty one". A short "HA" blows up once, at
+    // its first hit, with its whole damage; the long chant keeps blasting every kBlastEveryMs while the beam is on.
+    const bool once = level <= kLevelShortMax;
+    if (once) s.done = s.max;
+    HostImpact(impact, level, body, once ? 1 : s.max, tick);   // the host's blast and push (its lane sends it to every peer)
 }
 // The rings grow from a tenth to their radius over kRingMs, flat (the mesh's X, its axis, turned up), then go.
 void TickRingSet(Ring* rings, int n) {
@@ -1564,11 +1630,7 @@ void TickKame(bool input) {
             SendCue(N::kGokuKitCueFx, kFxBallOff);
             SendCue(N::kGokuKitCueFx, static_cast<uint8_t>(kFxFireLevel | g_kx.level));   // the beam on, at its level
             KameFireSounds(-1, g_kx.level);
-            {
-                bool hit = false;
-                const ue_wrap::FVector impact = ImpactOf(E::GetCameraLocation(), dir, me, &hit);
-                KameBlast(-1, me, g_kx.level, g_l.kameAir, impact, hit);
-            }
+            KameBlast(-1, me, g_kx.level, g_l.kameAir);   // the shot armed: its blasts below, while the beam is on
             KameHit();
             // SS_KAME_FULL 1.5 s on (after the shout, if it still sounds), half the time (Kam 12-12: "rarer ... 50/50")
             if (g_kx.heldMs >= kSsKameFullHeldMs && (g_ssRng() & 1u) != 0) {
@@ -1601,6 +1663,9 @@ void TickKame(bool input) {
         const ue_wrap::FVector end = BeamEnd(E::GetCameraLocation(), dir, me, nullptr);
         g_beamWidthNow = KamePower(g_kx.level);
         DrawBeam(g_l.look, BeamStart(me, dir), end);
+        KameImpactTick(-1, me, E::GetCameraLocation(), dir);   // a blast at its hit every kBlastEveryMs
+    } else {
+        ShotOf(-1).on = false;
     }
 }
 
@@ -1722,8 +1787,10 @@ void TickRemotes() {
             if (!rp || !rp->TryGetEyePosition(eye)) eye = BeamStart(body, dir);
             g_beamWidthNow = KamePower(g_rLevel[i]);
             DrawBeam(r.look, BeamStart(body, dir), BeamEnd(eye, dir, body, nullptr));
+            KameImpactTick(i, body, eye, dir);   // his blasts at the beam's hit (the host's explosion_C: the damage)
             if (NowMs() >= r.beamUntil) LookBeamOff(r.look);   // a lost "off"
         }
+        if (!r.look.beamOn) ShotOf(i).on = false;
     }
 }
 
@@ -1973,9 +2040,11 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
         r.beamUntil = NowMs() + kBeamHoldMs + 2000;
         g_rLevel[slot] = kLevelMax;
         KameFireSounds(slot, 0);
+        ShotOf(slot) = Shot{};   // no blasts for an older build's beam
         break;
     case kFxBeamOff:
         LookBeamOff(r.look);
+        ShotOf(slot).on = false;
         break;
     case kFxTransform:
         TransformSounds(slot);
@@ -1992,15 +2061,7 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick) {
             r.beamUntil = NowMs() + KameHoldMs(level) + 2000;
             g_rLevel[slot] = level;
             KameFireSounds(slot, level);
-            coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(slot);
-            ue_wrap::FVector dir = rp ? rp->GetLatestAimDirection() : ue_wrap::FVector{};
-            if (Len(dir) < 0.5f) dir = E::GetActorForwardVector(body);
-            dir = Unit(dir);
-            ue_wrap::FVector eye{};
-            if (!rp || !rp->TryGetEyePosition(eye)) eye = BeamStart(body, dir);
-            bool hit = false;
-            const ue_wrap::FVector impact = ImpactOf(eye, dir, body, &hit);
-            KameBlast(slot, body, level, FlyingClip(r.look.clip), impact, hit);
+            KameBlast(slot, body, level, FlyingClip(r.look.clip));   // armed: TickRemotes blasts at the beam's hits
         }
         break;
     }
@@ -2025,6 +2086,7 @@ void OnSessionEnd() {
         KitHush(kLaneFlyLoop, i);
         KitHush(kLaneAura, i);
     }
+    for (Shot& sh : g_shots) sh = Shot{};
     for (FlySnd& f : g_flySnd) f = FlySnd{};
     for (AuraSnd& a : g_auraSnd) a = AuraSnd{};
     for (Hum& h : g_hum) h = Hum{};

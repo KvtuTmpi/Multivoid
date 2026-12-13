@@ -40,6 +40,7 @@
 #include "coop/player/nameplate.h"   // ResetSlots() at bringup -- so does a hidden-plate pref
 #include "coop/session/player_handshake.h"
 #include "coop/session/world_ready_answer.h"  // the host's answer to ClientWorldReady
+#include "coop/session/dimension_away.h"  // a client in another dimension drops the host's world kinds
 #include "coop/session/grants_sync.h"  // HostTick: the local dev grants to a proved slot
 #include "coop/session/server_settings_sync.h"  // HostTick: the snapshot to a ready slot
 #include "coop/player/players_registry.h"
@@ -174,7 +175,16 @@ void Update(net::Session& session, void* localPlayer) {
     // chains the family routers (each returns true iff it owns the kind, so the family's own switch
     // is the single membership declaration).
     net::Session::ReliableMessage msg;
+    const bool dropWorldKinds = session.role() == net::Role::Client && coop::dimension_away::IsAway();
     while (session.TryGetReliable(msg)) {
+        // A client away in another dimension, or back home before its re-announce: the host's world kinds
+        // describe a world this one is not, and the host stopped sending them at the away bit; the ones that
+        // raced that edge are dropped here, as the send gate drops them to a joiner still loading. The return's
+        // connect replay rebuilds all of it. The pre-world kinds (roster, identity, settings) still apply.
+        if (dropWorldKinds && !net::Session::IsPreWorldSendable(msg.kind)) {
+            coop::dimension_away::NoteDroppedWhileAway();
+            continue;
+        }
         // The previous message may have bound a prop: its held messages run before this one.
         coop::element::bind_wait::Pump();
         if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers)
@@ -436,6 +446,7 @@ void Update(net::Session& session, void* localPlayer) {
             // The apply window closes: the reconcile window is lowered and the kind classifier
             // flipped, even past the ceiling.
             coop::world_load_episode::NoteReconcileComplete();
+            coop::dimension_away::OnSnapshotComplete();  // the resync after a return from another dimension
             break;
         }
 

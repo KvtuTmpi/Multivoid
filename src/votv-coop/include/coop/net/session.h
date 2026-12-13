@@ -237,6 +237,16 @@ public:
     // The net-thread view of the same event: relay-eligible since the ClientWorldReady receipt on
     // exactly this hConn.
     bool IsRelayEligible(int peerSlot, uint32_t hConn) const;
+    // Host: withdraw that net-thread view for a slot whose world went away (the peer travelled to another
+    // dimension, coop/session/dimension_away.h), so relayed peer reliables stop with the game-thread gate.
+    // The slot's next ClientWorldReady receipt stamps it again. Any thread.
+    void RevokeRelayEligible(int peerSlot) {
+        if (peerSlot >= 0 && peerSlot < kMaxPeers)
+            relayEligible_[peerSlot].store(0, std::memory_order_release);
+    }
+    // The pre-world allowlist (session_lanes.h IsPreWorldSendableKind), for a receiver that gates its own
+    // drain the way the send side gates a slot: a client in another dimension drops the rest.
+    static bool IsPreWorldSendable(ReliableKind kind);
 
     // Is a remote connection registered in this slot (any state)?
     bool HasPeerConn(int peerSlot) const {

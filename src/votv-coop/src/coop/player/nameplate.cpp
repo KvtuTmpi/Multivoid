@@ -6,6 +6,7 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/player/roster_ledger.h"
+#include "coop/session/dimension_away.h"  // PeerAway: the plate of a player in another dimension
 #include "coop/session/player_handshake.h"
 #include "coop/voice/voice_chat.h"
 #include "coop/config/config.h"
@@ -21,6 +22,8 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
+#include <string>
 #include <mutex>
 
 namespace coop::nameplate {
@@ -176,7 +179,19 @@ void Update() {
         pl.voiceIcon = static_cast<uint8_t>(coop::voice_chat::IconForSlot(slot));  // badge
         pl.colorRGB = coop::nick_color::PackedForSlot(slot);  // custom nick color
         pl.bubbleAlpha = coop::chat_bubbles::BubbleForSlot(slot, pl.bubble);  // 12g overhead bubble
-        coop::text::CopyUtf8ToBuffer(pl.nick, p->GetNickname());
+        if (coop::dimension_away::PeerAway(slot)) {
+            // The plate stays at the hidden body's head (the last home pose) and says where the player went. A
+            // long name keeps its own text and loses the tail, cut at a character boundary.
+            std::string line = coop::text::ToUtf8(p->GetNickname());
+            line += ' ';
+            line += l10n::T("(in another dimension)");
+            size_t n = std::min(line.size(), sizeof(pl.nick) - 1);
+            while (n > 0 && n < line.size() && (static_cast<unsigned char>(line[n]) & 0xC0) == 0x80) --n;
+            std::memcpy(pl.nick, line.data(), n);
+            pl.nick[n] = '\0';
+        } else {
+            coop::text::CopyUtf8ToBuffer(pl.nick, p->GetNickname());
+        }
 
         ++snap.count;
         if (snap.count >= static_cast<int>(coop::players::kMaxPeers)) break;
