@@ -130,7 +130,11 @@ constexpr float kShotRangeCm = 4500.f, kChaseRangeCm = 7000.f;
 constexpr int kBoxDay = 10;                   // the crate comes from this game day
 constexpr int kNightFrom = 20, kNightTo = 6;  // she acts 20:00-06:00
 constexpr int kNights = 7;
-constexpr float kVanishNearCm = 400.f;        // a player this near and she goes
+constexpr float kVanishNearCm = 400.f;        // a player this near and she goes (night 1; nearer each night)
+// Kam 12-13 "the later nights she gets closer and closer to you": her vanish distance and how close she shows up
+// shrink with the night she is on.
+int g_curNight = 1;
+float VanishCm() { return std::max(150.f, kVanishNearCm - 45.f * static_cast<float>(std::clamp(g_curNight, 1, 7) - 1)); }
 constexpr int64_t kLightVanishMs = 5000;      // light on her this long running and she goes
 constexpr float kFlashDrainPerS = 1.f;        // a flashlight's battery (0..100) lost per second on her
 constexpr float kFlashReachCm = 2500.f;
@@ -1661,7 +1665,7 @@ bool Apparition(void* sw, void* root, int night) {
         if (!Clear({s.x, s.y, s.z}, {nav.x, nav.y, nav.z + 120.f})) continue;
         Target t{};
         float d = 0.f;
-        if (!Nearest(nav, t, &d) || d < kVanishNearCm + 150.f || d > 2500.f) continue;
+        if (!Nearest(nav, t, &d) || d < VanishCm() + 150.f || d > 2500.f) continue;
         StartManifest(kMfApparition, nav, OpacityFor(night), kClipStare, "in the room she darkened");
         g_m.root = root;
         g_m.rootIdx = root ? R::InternalIndexOf(root) : -1;
@@ -1804,7 +1808,8 @@ bool StalkSpot(const Target& t, Pt& out) {
     if (behind) base = r.Yaw + 180.f;
     for (int i = 0; i < 12; ++i) {
         const float a = (base + (behind ? Rand(-50.f, 50.f) : Rand(0.f, 360.f))) * 3.14159265f / 180.f;
-        const float d = Rand(500.f, 900.f);
+        const float k = static_cast<float>(std::clamp(g_curNight, 1, 7) - 1) / 6.f;   // 0 night 1 .. 1 night 7
+        const float d = Rand(500.f - 250.f * k, 900.f - 450.f * k);                     // 5-9 m .. 2.5-4.5 m
         Pt nav{};
         if (!OnNav({t.at.x + d * std::cos(a), t.at.y + d * std::sin(a), t.at.z}, nav, 200.f)) continue;
         if (!Clear({nav.x, nav.y, nav.z + 120.f}, {t.at.x, t.at.y, t.at.z + 60.f})) continue;   // in their line of sight
@@ -1940,6 +1945,7 @@ void ActPc(int night) {
 int ActType(int what) { return what == 6 ? 2 : what; }   // a whisper near or behind is one kind
 // One act, never a kind already in `used` (a bit per ActType); the act done, or -1 when nothing happened.
 int HostAct(int night, uint32_t used) {
+    g_curNight = night;
     struct W { int what; float w; };
     const float n = static_cast<float>(night);
     // Early nights mostly phantom sounds (subtle); screams and whispers grow with the night.
@@ -2158,7 +2164,7 @@ void HostManifest(int64_t now, int64_t dtMs) {
             const float dy = std::fmod(want - g_c.yaw + 540.f, 360.f) - 180.f;
             g_c.yaw += dy * std::min(1.f, static_cast<float>(dtMs) / 400.f);
         }
-        if (near < kVanishNearCm) { AddHate(t.slot, 1.f, "walked up to her"); StartFade("a player came near"); return; }
+        if (near < VanishCm()) { AddHate(t.slot, 1.f, "walked up to her"); StartFade("a player came near"); return; }
     }
     switch (g_m.kind) {
     case kMfReveal:
@@ -2166,7 +2172,7 @@ void HostManifest(int64_t now, int64_t dtMs) {
         else if (now - g_m.startAt > kRevealCapMs) StartFade("nobody came to her crate");
         break;
     case kMfApparition:
-        if (g_m.stalk && near < 1e29f && near > kVanishNearCm + 150.f && now - g_m.startAt > 1500 &&
+        if (g_m.stalk && near < 1e29f && near > VanishCm() + 60.f && now - g_m.startAt > 1500 &&
             Clear({g_c.pos.x, g_c.pos.y, g_c.pos.z + 120.f}, {t.at.x, t.at.y, t.at.z + 60.f})) {
             const float dx = t.at.x - g_c.pos.x, dy = t.at.y - g_c.pos.y;
             const float d = std::max(1.f, std::sqrt(dx * dx + dy * dy));
