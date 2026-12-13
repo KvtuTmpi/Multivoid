@@ -543,6 +543,10 @@ void TickLoop() {
     if (want != kLoopNone) HV::WorldMove(kLoopChannel, at.x, at.y, at.z);
 }
 
+// Kam 12-13 "didnt hear him Screeeech": the clip warms async, so the appear shot at spawn can find it cold --
+// keep trying it for a few seconds until it plays.
+int64_t g_appearRetryUntil = 0, g_appearRetryNext = 0;
+
 void PlayShot(uint8_t shot) {
     const Pt at = Middle();
     HV::WorldWarm(kClipName);
@@ -567,6 +571,10 @@ void PlayShot(uint8_t shot) {
         break;
     default:
         return;
+    }
+    if (shot == kShotAppear) {
+        if (take < 0 && g_appearRetryUntil == 0) g_appearRetryUntil = NowMs() + 6000;
+        if (take >= 0) g_appearRetryUntil = 0;
     }
     if (take >= 0 && shot != kShotAppear) HV::WorldRange(kShotChannel, kShotRangeCm);
     UE_LOGI("roach_entity: sound %u %s", static_cast<unsigned>(shot), take >= 0 ? "plays" : "did NOT play (no clip, or not warm)");
@@ -606,6 +614,11 @@ void TickVanish() {
 
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
+    if (g_appearRetryUntil != 0) {
+        const int64_t now = NowMs();
+        if (now > g_appearRetryUntil) g_appearRetryUntil = 0;
+        else if (now >= g_appearRetryNext) { g_appearRetryNext = now + 250; PlayShot(kShotAppear); }
+    }
 
     if (!ActorLive() && g_c.actor) {
         UE_LOGW("roach_entity: his copy is gone from the world -- made again once a player stands in one");

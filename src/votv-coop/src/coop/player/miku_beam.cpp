@@ -88,7 +88,7 @@ constexpr float kRadialRadiusMin = 500.f, kRadialRadius = 1400.f;
 constexpr float kRadialMin = 20000.f, kRadial = 160000.f;
 // sleep
 constexpr float kFullCost = 40.f;                  // sleep points (0..100) a whole beam takes, paid over its play
-constexpr float kCancelCost = 5.f;
+constexpr float kCancelCost = 0.f;   // Kam 12-13 "Just clicking the Miku Beam made my sleep go away": a let-go charge is free
 constexpr float kPayStep = 1.f;                    // paid in steps of this
 // look
 constexpr float kBallMinCm = 8.f, kBallFullCm = 55.f;
