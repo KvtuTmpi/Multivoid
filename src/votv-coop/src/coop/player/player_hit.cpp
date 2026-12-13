@@ -12,6 +12,7 @@
 #include "coop/player/goku_quirks.h"
 #include "coop/player/players_registry.h"
 
+#include "ue_wrap/actors/vitals.h"
 #include "ue_wrap/core/class_reask.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
@@ -168,15 +169,23 @@ void Apply(const coop::net::PlayerHitPayload& p) {
             return;
         }
     }
+    // Flight23's hit (Kam 12-13 "Hit you for half health"): the host cannot read a client's max health (not on the
+    // wire), so the victim's machine makes it half of its own; the host's `damage` stays the fallback.
+    float damage = p.damage;
+    if (p.cue == coop::net::kPlayerHitCueHalfMax) {
+        float maxHp = 0.f;
+        if (ue_wrap::vitals::Read(ue_wrap::vitals::Field::MaxHealth, &maxHp) && std::isfinite(maxHp) && maxHp > 0.f)
+            damage = 0.5f * maxHp;
+    }
     bool ok = false;
     {
         const ApplyScope scope;
         std::optional<coop::goku_quirks::CellHitScope> cell;   // Perfect Cell's hit: his own rules on Goku
         if (p.cue == coop::net::kPlayerHitCueCell) cell.emplace();
         if (p.verb == coop::net::kPlayerHitVerbAddDamage)
-            ok = EN::InvokeAddDamage(body, source, p.damage, Vec(p.v0));
+            ok = EN::InvokeAddDamage(body, source, damage, Vec(p.v0));
         else
-            ok = EN::InvokePunch(body, Vec(p.v0), Vec(p.v1), kBones[p.bone], p.damage, Vec(p.v2));
+            ok = EN::InvokePunch(body, Vec(p.v0), Vec(p.v1), kBones[p.bone], damage, Vec(p.v2));
     }
     if (ok) {
         ++g_applied;
@@ -191,7 +200,7 @@ void Apply(const coop::net::PlayerHitPayload& p) {
     if (!first) return;
     if (source) g_appliedSaid.Insert(sourceClass, true); else g_noneSaid = true;
     UE_LOGI("[HIT] applied verb=%s damage=%.2f source=%ls ok=%d (first of its source class; the rest are counted)",
-            p.verb == coop::net::kPlayerHitVerbAddDamage ? "addDamage" : "punch", p.damage,
+            p.verb == coop::net::kPlayerHitVerbAddDamage ? "addDamage" : "punch", damage,
             source ? R::ClassNameOf(source).c_str() : L"none", ok ? 1 : 0);
 }
 

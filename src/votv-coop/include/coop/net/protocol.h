@@ -3954,7 +3954,8 @@ inline constexpr uint8_t kPlayerHitBoneCount     = 6;  // bone: None, chest, hea
 inline constexpr uint8_t kPlayerHitCueNone       = 0;
 inline constexpr uint8_t kPlayerHitCueWalker     = 1;  // a walking mannequin's break_flesh_3
 inline constexpr uint8_t kPlayerHitCueCell       = 2;  // no sound: Perfect Cell's hit (goku_quirks::CellHitScope)
-inline constexpr uint8_t kPlayerHitCueCount      = 3;
+inline constexpr uint8_t kPlayerHitCueHalfMax    = 3;  // no sound: Flight23's hit, `damage` replaced by half the victim's own max health
+inline constexpr uint8_t kPlayerHitCueCount      = 4;
 
 struct PlayerHitPayload {
     uint32_t targetElementId;  // the VICTIM's Player Element id (host-stamped)
@@ -4898,6 +4899,9 @@ inline constexpr uint8_t kYamSceneTalk1    = 12;  // YAM_TALK_1..4 1-5: Yamcha a
 inline constexpr uint8_t kYamSceneTalk4    = 15;
 inline constexpr uint8_t kYamSceneBye      = 16;  // YAM_BYE 1-3
 inline constexpr uint8_t kYamSceneLast     = kYamSceneBye;
+// Flight23, the dancing night entity (coop/world/flight23_entity, Kam 12-13): one copy, no lines. On a start or pose
+// cue `speaker` is the slot he hunts (0xFF none) and, once he hit, the victim (the Kaboom plays at that body).
+inline constexpr uint8_t kStoryEventFlight23 = 5;  // coop/world/flight23_entity
 inline constexpr uint8_t kYamBranchNone = 0, kYamBranchGet = 1, kYamBranchOut = 2, kYamBranchNoGoku = 3;
 struct StoryEventPayload {
     uint8_t  event;      // 1 -- kStoryEvent*

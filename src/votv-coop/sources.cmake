@@ -317,6 +317,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/majin_buu.cpp
     src/coop/world/teto_visit.cpp
     src/coop/world/yamcha_visit.cpp
+    src/coop/world/flight23_entity.cpp
     src/coop/world/jack_actors.cpp
     src/coop/world/moonshot.cpp
     src/coop/world/hyperion_bots.cpp

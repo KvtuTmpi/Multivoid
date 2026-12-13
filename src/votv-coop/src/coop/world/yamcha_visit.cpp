@@ -28,6 +28,7 @@
 #include "coop/save/save_transfer.h"
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
+#include "coop/world/flight23_entity.h"
 #include "coop/world/majin_buu.h"
 #include "coop/world/perfect_cell.h"
 #include "coop/world/teto_visit.h"
@@ -1278,7 +1279,7 @@ void TrackWorld(int64_t now) {
 
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-           coop::teto_visit::Active() || HV::StoryActive() ||
+           coop::teto_visit::Active() || coop::flight23_entity::Active() || HV::StoryActive() ||
            coop::jack_calls::HostCallBusy();   // Kam 12-12: a Jack call rings or runs -- he comes after it
 }
 
