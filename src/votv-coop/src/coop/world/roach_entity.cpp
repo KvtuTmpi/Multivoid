@@ -41,6 +41,7 @@
 #include "ue_wrap/actors/grime_spill.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
+#include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/gc_pin.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
@@ -140,6 +141,13 @@ constexpr float kBiteDzCm = 200.f;
 constexpr float kAssumedMaxHp = 100.f;
 constexpr float kEatReachCm = 60.f;          // past his half-length (x scale)
 constexpr int64_t kEatMs = 4000;
+// Inside the base (Kam 12-13 "he will bite people 2x and then run away to eat food and hide, then come back after
+// 40 sec to attack and scavenge again").
+constexpr int kBitesBeforeFlee = 2;
+constexpr int64_t kHideMs = 40000;          // from the second bite to his return
+constexpr int64_t kHideMinMs = 6000;        // at least this long out of sight at his hiding place
+constexpr int64_t kHuntGraceMs = 15000;     // back from hiding: he hunts his prey this long before he needs to see them
+constexpr int kHideTries = 16;
 constexpr int64_t kRepathMs = 700;
 constexpr float kTurnDegS = 360.f;
 constexpr int64_t kBlockLookMs = 200;
@@ -169,7 +177,12 @@ constexpr const wchar_t* kGrimePaths[] = {L"/Game/objects/grime_poo.grime_poo_C"
                                           L"/Game/objects/grime_dusty.grime_dusty_C"};   // no oil: it is slippery (Kam 12-13 "slipping on air")
 constexpr const wchar_t* kBloodPath = L"/Game/objects/grime_blood2.grime_blood2_C";
 constexpr const wchar_t* kGorePath = L"/Game/objects/prop_garbageClump_flesh.prop_garbageClump_flesh_C";
-constexpr int kGoreChunks = 6;
+constexpr int kGoreChunks = 18;   // Kam 12-13 "more meat piles when he dies" (was 6)
+// Kam 12-13 "Green Nasty blood": the game has no green grime class, so his grime_blood2 splats get their decal
+// material's own `color` vector (mat_bloodDecal2; the game's red is 0.5, 0, 0) set to a sick insect green.
+constexpr ue_wrap::FLinearColor kInsectBlood{0.16f, 0.36f, 0.02f, 1.f};
+constexpr float kTintRadiusCm = 700.f;
+constexpr int64_t kTintForMs = 8000;
 constexpr int kBurstRoaches = 40;
 
 // ---- the rule ----
@@ -210,6 +223,10 @@ struct Copy {
     int64_t loopAt = 0;
     uint8_t wantLoop = 0xFF;
     int64_t wantSince = 0;
+    // his solid body (Kam 12-13 "Should be a solid object"): a hidden engine cube the size of his body, moved with him
+    void* block = nullptr;
+    int32_t blockIdx = -1;
+    bool blockTried = false;
     uint8_t shot = kShotNone, shotSeq = 0, shownShotSeq = 0;
     bool shotSeqSeen = false;
     bool played = false;
@@ -239,6 +256,16 @@ struct Run {
     bool havePath = false;
     float speed = 0.f;               // this tick's speed (the clip's rate)
     int64_t nextBlockLook = 0;
+    int64_t sideUntil = 0, blockedSince = 0;
+    float sideX = 0.f, sideY = 0.f;
+    int blockedTries = 0;
+    // inside (Kam 12-13): two bites, then off to eat and hide for kHideMs, then back to bite and scavenge
+    int bites = 0;
+    bool retreat = false;
+    bool ateThisRetreat = false;
+    int64_t hideUntil = 0, hidePickAt = 0, hideSince = 0;
+    Pt hideAt{};
+    bool haveHide = false;
     int64_t shutUntil = 0;           // the way in was shut until then
     int wander = -1;
     int64_t wanderPauseUntil = 0;
@@ -354,16 +381,29 @@ void* BodyOf(int slot) {
     return nullptr;
 }
 
-// The ground under `p` (static + dynamic, the players ignored, a walkable face).
-bool GroundZ(const Pt& p, float& z, float up = 150.f, float down = 400.f) {
+bool BlockLive() { return g_c.block && R::IsLiveByIndex(g_c.block, g_c.blockIdx); }
+
+// What his traces look through: every player's body and his own solid block.
+int Ignored(void** out, int cap) {
+    int n = coop::players::Registry::Get().LiveBodies(out, cap - 1);
+    if (BlockLive()) out[n++] = g_c.block;
+    return n;
+}
+
+// The ground under `p`: the walkable world floor only (WorldStatic; props, players and his own block ignored),
+// traced from `up` over it (his knees by default) -- never from above, so a table, a crate or a prop in his way is
+// never a floor he pops up onto (Kam 12-13 "when he hits a surface he teleports on top of the surface").
+float KneeCm() { return std::clamp(40.f * g_c.scale, 25.f, 60.f); }
+bool GroundZ(const Pt& p, float& z, float up = -1.f, float down = 300.f) {
+    if (up < 0.f) up = KneeCm();
     void* ctx = coop::players::Registry::Get().Local();
     if (!ctx || !R::IsLive(ctx)) return false;
-    const uint8_t statDyn[] = {0, 1};
-    void* bodies[coop::players::kMaxPeers];
-    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    const uint8_t statOnly[] = {0};
+    void* ignore[coop::players::kMaxPeers + 1];
+    const int nIgnore = Ignored(ignore, coop::players::kMaxPeers + 1);
     ue_wrap::trace::Hit h;
     const ue_wrap::FVector a{p.x, p.y, p.z + up}, b{p.x, p.y, p.z - down};
-    if (ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, 2, bodies, nBodies, &h) && h.blocked &&
+    if (ue_wrap::trace::LineHitForObjects(ctx, a, b, statOnly, 1, ignore, nIgnore, &h) && h.blocked &&
         h.normal.Z >= 0.7f && std::isfinite(h.point.Z)) {
         z = h.point.Z;
         return true;
@@ -376,11 +416,11 @@ bool Blocked(const Pt& eye, const Pt& at, std::wstring* what = nullptr) {
     void* ctx = coop::players::Registry::Get().Local();
     if (!ctx || !R::IsLive(ctx)) return false;
     const uint8_t statDyn[] = {0, 1};
-    void* bodies[coop::players::kMaxPeers];
-    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    void* ignore[coop::players::kMaxPeers + 1];
+    const int nIgnore = Ignored(ignore, coop::players::kMaxPeers + 1);
     ue_wrap::trace::Hit h;
     const bool hit = ue_wrap::trace::LineHitForObjects(ctx, ue_wrap::FVector{eye.x, eye.y, eye.z},
-                                                       ue_wrap::FVector{at.x, at.y, at.z}, statDyn, 2, bodies, nBodies,
+                                                       ue_wrap::FVector{at.x, at.y, at.z}, statDyn, 2, ignore, nIgnore,
                                                        &h) &&
                      h.blocked;
     // His own floor mess (grime_*) never shuts his way.
@@ -437,10 +477,73 @@ void SetRate(float rate) {
     if (r.valid() && r.Set<float>(L"Rate", rate) && ue_wrap::Call(g_c.comp, r)) g_c.shownRate = rate;
 }
 
+// His body's box (cm): the shell, not the legs, and a little off the floor so it never scrapes it.
+float BodyLenCm() { return 0.7f * kMeshLengthCm * g_c.scale; }
+float BodyWideCm() { return 0.8f * kBodyOfSpan * kMeshWidthCm * g_c.scale; }
+float BodyTallCm() { return 0.6f * kMeshHeightCm * g_c.scale; }
+
+void DestroyBlock() {
+    if (BlockLive()) E::DestroyActor(g_c.block);
+    g_c.block = nullptr;
+    g_c.blockIdx = -1;
+}
+
+// Every peer: his solid body -- a hidden StaticMeshActor wearing the engine's own 1 m cube (simple box collision,
+// BlockAll), Movable, kept off the NavMesh, sized to his shell and moved with him. Players are pushed out of it by
+// their own movement; props bump off it. His copy keeps no collision of its own.
+void SpawnBlock() {
+    if (BlockLive() || g_c.blockTried || !ActorLive()) return;
+    g_c.blockTried = true;
+    static ue_wrap::GcPin s_pin;
+    void* mesh = ue_wrap::asset_load::LoadObjectByPath(L"/Engine/BasicShapes/Cube.Cube");
+    void* cls = R::FindClass(L"StaticMeshActor");
+    if (!mesh || R::ClassNameOf(mesh) != L"StaticMesh" || !cls) {
+        UE_LOGW("roach_entity: the engine cube did not load -- he stays walk-through");
+        return;
+    }
+    s_pin.Pin(mesh);
+    void* b = E::SpawnActor(cls, ue_wrap::FVector{g_c.pos.x, g_c.pos.y, g_c.pos.z + 60.f});
+    void* comp = b ? E::GetStaticMeshComponent(b) : nullptr;
+    if (!b || !comp) {
+        if (b) E::DestroyActor(b);
+        UE_LOGW("roach_entity: his body block was not made -- he stays walk-through");
+        return;
+    }
+    E::SetComponentMobility(comp, 2);
+    E::SetStaticMesh(comp, mesh);
+    {   // off the NavMesh: his own body must not cut a hole his path then cannot start from
+        static void* s_fn = nullptr;
+        if (!s_fn) {
+            if (void* c = R::FindClass(L"ActorComponent")) s_fn = R::FindFunction(c, L"SetCanEverAffectNavigation");
+        }
+        if (s_fn) {
+            ue_wrap::ParamFrame f(s_fn);
+            if (f.valid() && f.Set<bool>(L"bRelevant", false)) ue_wrap::Call(comp, f);
+        }
+    }
+    E::SetActorHiddenInGame(b, true);
+    E::SetActorEnableCollision(b, true);
+    g_c.block = b;
+    g_c.blockIdx = R::InternalIndexOf(b);
+    UE_LOGI("roach_entity: his body is solid: a %.0f x %.0f x %.0f cm block (%p)", BodyLenCm(), BodyWideCm(),
+            BodyTallCm(), b);
+}
+
+void PlaceBlock(const Pt& feet, float yaw) {
+    if (!BlockLive()) return;
+    const float share = std::max(g_c.shownShare, 0.02f);
+    if (g_c.poofed || share < 0.3f) { DestroyBlock(); return; }   // the body is going: nothing left to bump
+    E::SetActorScale3D(g_c.block, ue_wrap::FVector{BodyLenCm() * share / 100.f, BodyWideCm() * share / 100.f,
+                                                   BodyTallCm() * share / 100.f});
+    E::SetActorLocation(g_c.block, ue_wrap::FVector{feet.x, feet.y, feet.z + 8.f + 0.5f * BodyTallCm() * share});
+    E::SetActorRotation(g_c.block, ue_wrap::FRotator{0.f, yaw, 0.f});
+}
+
 void PlaceActor(const Pt& feet, float yaw) {
     if (!ActorLive()) return;
     E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z});
     E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+    PlaceBlock(feet, yaw);
 }
 
 void ApplyScale() {
@@ -481,6 +584,7 @@ void SpawnCopy(const Pt& feet) {
     // No visitor_light (Kam 12-13 "dont make him glow"): he stays as dark as the room he is in.
     // The game's event state (Kam 12-13 "the game's event music"): the game's own track plays (trackOff false).
     g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, false, actor);
+    SpawnBlock();
     UE_LOGI("roach_entity: his copy stands (%p) at scale %.2f (%.0f cm long, %.0f wide), event state set %d", actor,
             g_c.scale, kMeshLengthCm * g_c.scale, kMeshWidthCm * g_c.scale, g_c.eventSet ? 1 : 0);
 }
@@ -507,6 +611,7 @@ void EndLocal(const char* why) {
     StopSounds();
     const bool eventCleared = ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, false, g_c.actor);
     if (ActorLive()) E::DestroyActor(g_c.actor);
+    DestroyBlock();
     UE_LOGI("roach_entity: the visit ended here (%s), event state cleared %d", why, eventCleared ? 1 : 0);
     g_c = Copy{};
 }
@@ -631,6 +736,8 @@ void TickCopy(int64_t dtMs, bool host) {
         g_c.eventSet = false;
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;
+        DestroyBlock();
+        g_c.blockTried = false;
     }
     if (!host) {
         const float lead = g_c.cueAt != 0 ? static_cast<float>(std::min<int64_t>(NowMs() - g_c.cueAt, 200)) / 1000.f : 0.f;
@@ -789,11 +896,42 @@ bool OnNav(const Pt& p, Pt& out, float ext = 600.f) {
 
 enum class Walk { kMoving, kArrived, kBlocked, kNoPath };
 
+// Something solid between his feet at `from` and `to` (feet places), at his knees or at his shell's top?
+bool BodyBlocked(const Pt& from, const Pt& to, std::wstring* what) {
+    for (const float lift : {KneeCm(), 8.f + 0.9f * BodyTallCm()}) {
+        if (Blocked(Pt{from.x, from.y, from.z + lift}, Pt{to.x, to.y, to.z + lift}, what)) return true;
+    }
+    return false;
+}
+
 // HOST: one step toward `goal` at `speed` along the NavMesh (straight on when there is no path and `straight`). A
-// solid thing just ahead (a closed door, a wall the path cuts) is kBlocked, and he does not step into it.
+// solid thing just ahead (a crate, a table, a closed door, a wall the path cuts) is steered round simply (Kam 12-13
+// "try to path around simply"): a side-step left or right for kSideMs, then a new path. Shut again and again
+// (kBlockedTries within kBlockedWindowMs, or no side free) is kBlocked, and he does not step into it.
+constexpr int64_t kSideMs = 700, kBlockedWindowMs = 4000;
+constexpr int kBlockedTries = 4;
 Walk WalkTo(const Pt& goal, float speed, int64_t dtMs, float arriveCm, bool straight) {
     const int64_t ms = EventMs();
     if (Dist2D(g_c.pos, goal) <= arriveCm && std::fabs(g_c.pos.z - goal.z) < 250.f) return Walk::kArrived;
+    const float step = speed * static_cast<float>(dtMs) / 1000.f;
+    auto settle = [&](float nextZ) {   // his feet on the floor under him, from his knees down (never on a prop)
+        float z = 0.f;
+        if (GroundZ(g_c.pos, z)) g_c.pos.z = z;
+        else g_c.pos.z += (nextZ - g_c.pos.z) * 0.1f;
+    };
+    // a side-step round what shut his way
+    if (ms < g_r.sideUntil) {
+        const Pt to{g_c.pos.x + g_r.sideX * (step + 30.f), g_c.pos.y + g_r.sideY * (step + 30.f), g_c.pos.z};
+        if (!BodyBlocked(g_c.pos, to, nullptr)) {
+            g_c.pos.x += g_r.sideX * step;
+            g_c.pos.y += g_r.sideY * step;
+            g_c.yaw = TurnToward(g_c.yaw, std::atan2(g_r.sideY, g_r.sideX) * 180.f / 3.14159265f, dtMs);
+            g_r.speed = dtMs > 0 ? speed : 0.f;
+            settle(g_c.pos.z);
+            return Walk::kMoving;
+        }
+        g_r.sideUntil = 0;   // the side is shut too: think again below
+    }
     if (g_r.pathAt == 0 || ms - g_r.pathAt > kRepathMs || Dist2D(goal, g_r.pathGoal) > 200.f) {
         g_r.pathAt = ms;
         g_r.pathGoal = goal;
@@ -811,19 +949,39 @@ Walk WalkTo(const Pt& goal, float speed, int64_t dtMs, float arriveCm, bool stra
     if (dn > 0.1f && ms >= g_r.nextBlockLook) {
         g_r.nextBlockLook = ms + kBlockLookMs;
         const float look = std::min(dn, HalfLength() + 50.f);
-        const float lift = 35.f * g_c.scale;
-        const Pt from{g_c.pos.x, g_c.pos.y, g_c.pos.z + lift};
-        const Pt to{g_c.pos.x + (next.x - g_c.pos.x) * look / dn, g_c.pos.y + (next.y - g_c.pos.y) * look / dn,
-                    std::max(g_c.pos.z, next.z) + lift};
+        const float fx = (next.x - g_c.pos.x) / dn, fy = (next.y - g_c.pos.y) / dn;
+        const Pt to{g_c.pos.x + fx * look, g_c.pos.y + fy * look, std::max(g_c.pos.z, next.z)};
         std::wstring what;
-        if (Blocked(from, to, &what)) {
+        if (BodyBlocked(g_c.pos, to, &what)) {
             g_r.speed = 0.f;
+            if (ms - g_r.blockedSince > kBlockedWindowMs) { g_r.blockedSince = ms; g_r.blockedTries = 0; }
             static int s_said = 0;
-            if (s_said < 12) { ++s_said; UE_LOGI("roach_entity: his way is shut ahead (%ls)", what.c_str()); }
+            if (++g_r.blockedTries >= kBlockedTries) {
+                if (s_said < 12) { ++s_said; UE_LOGI("roach_entity: his way is shut ahead (%ls)", what.c_str()); }
+                g_r.blockedTries = 0;
+                return Walk::kBlocked;
+            }
+            // a side-step: the nearest free turn off his way, left or right first at random
+            const float sign = (g_rng() & 1u) ? 1.f : -1.f;
+            const float side = 0.5f * BodyWideCm() + 60.f;
+            for (const float deg : {55.f, -55.f, 90.f, -90.f, 125.f, -125.f}) {
+                const float a = sign * deg * 3.14159265f / 180.f;
+                const float sx = fx * std::cos(a) - fy * std::sin(a), sy = fx * std::sin(a) + fy * std::cos(a);
+                const Pt t2{g_c.pos.x + sx * (side + HalfLength() * 0.5f), g_c.pos.y + sy * (side + HalfLength() * 0.5f),
+                            g_c.pos.z};
+                if (BodyBlocked(g_c.pos, t2, nullptr)) continue;
+                g_r.sideX = sx;
+                g_r.sideY = sy;
+                g_r.sideUntil = ms + kSideMs;
+                g_r.pathAt = 0;   // a new path once round it
+                if (s_said < 12) { ++s_said; UE_LOGI("roach_entity: %ls in his way -- he steps round it (%.0f deg)",
+                                                     what.c_str(), static_cast<double>(sign * deg)); }
+                return Walk::kMoving;
+            }
+            g_r.blockedTries = 0;
             return Walk::kBlocked;
         }
     }
-    const float step = speed * static_cast<float>(dtMs) / 1000.f;
     if (dn > 0.1f) {
         const float m = std::min(dn, step);
         g_c.pos.x += (next.x - g_c.pos.x) * m / dn;
@@ -831,11 +989,7 @@ Walk WalkTo(const Pt& goal, float speed, int64_t dtMs, float arriveCm, bool stra
         g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, next), dtMs);
     }
     g_r.speed = dtMs > 0 ? std::min(dn, step) * 1000.f / static_cast<float>(dtMs) : 0.f;
-    Pt probe = g_c.pos;
-    probe.z = std::max(g_c.pos.z, next.z);
-    float z = 0.f;
-    if (GroundZ(probe, z)) g_c.pos.z = z;
-    else g_c.pos.z += (next.z - g_c.pos.z) * 0.2f;
+    settle(next.z);
     return Walk::kMoving;
 }
 
@@ -942,6 +1096,62 @@ void TickGrime() {
     else g_r.grimes += 3;   // a class that will not load is not tried every step
 }
 
+// ---- his green blood (every peer: the shared splats arrive red on a client, so each peer tints its own) ----
+Pt g_tintAt{};
+float g_tintRadius = 0.f;
+int64_t g_tintUntil = 0, g_tintNext = 0;
+void* g_bloodCls = nullptr;
+int32_t g_dynmatOff = -2;
+
+bool TintDecal(void* decal) {
+    if (g_dynmatOff == -2) {
+        void* grimeCls = R::FindClass(L"grime_C");
+        g_dynmatOff = grimeCls ? R::FindPropertyOffset(grimeCls, L"dynmat") : -1;
+        if (g_dynmatOff < 0) UE_LOGW("roach_entity: grime_C.dynmat not found -- his blood stays red");
+    }
+    if (g_dynmatOff < 0 || !decal || !R::IsLive(decal)) return false;
+    void* mid = *reinterpret_cast<void**>(static_cast<uint8_t*>(decal) + g_dynmatOff);
+    if (!mid || !R::IsLive(mid)) return false;
+    static void* s_fn = nullptr;
+    if (!s_fn) {
+        if (void* c = R::FindClass(L"MaterialInstanceDynamic")) s_fn = R::FindFunction(c, L"SetVectorParameterValue");
+    }
+    if (!s_fn) return false;
+    ue_wrap::ParamFrame f(s_fn);
+    if (!f.valid()) return false;
+    f.Set<R::FName>(L"ParameterName", ue_wrap::fname_utils::StringToFName(L"color"));
+    f.Set<ue_wrap::FLinearColor>(L"Value", kInsectBlood);
+    return ue_wrap::Call(mid, f);
+}
+
+void ArmTint(const Pt& at, float radius) {
+    g_tintAt = at;
+    g_tintRadius = radius;
+    g_tintUntil = NowMs() + kTintForMs;
+    g_tintNext = 0;
+}
+
+void TickTint() {
+    const int64_t now = NowMs();
+    if (g_tintUntil == 0) return;
+    if (now > g_tintUntil) { g_tintUntil = 0; return; }
+    if (now < g_tintNext) return;
+    g_tintNext = now + 250;
+    if (!g_bloodCls || !R::IsLive(g_bloodCls)) g_bloodCls = LoadClass(kBloodPath);
+    if (!g_bloodCls) return;
+    std::vector<void*> near;
+    struct Ctx { std::vector<void*>* out; } ctx{&near};
+    OI::ForEachInstance(g_bloodCls, [](void* c, void* obj, int32_t) { static_cast<Ctx*>(c)->out->push_back(obj); }, &ctx);
+    int tinted = 0;
+    for (void* d : near) {
+        const Pt at = PlaceOf(d);
+        if (Dist2D(at, g_tintAt) > g_tintRadius || std::fabs(at.z - g_tintAt.z) > 300.f) continue;
+        if (TintDecal(d)) ++tinted;
+    }
+    static int s_said = 0;
+    if (tinted > 0 && s_said < 4) { ++s_said; UE_LOGI("roach_entity: %d blood splats tinted insect green", tinted); }
+}
+
 // His burst (Kam 12-13): gore clumps that land as the game's gore piles, blood and poo grime, and lots of small roaches.
 void Burst() {
     const Pt at = g_c.pos;
@@ -962,9 +1172,10 @@ void Burst() {
         UE_LOGW("roach_entity: the gore clump %ls did not load -- only grime marks the burst", kGorePath);
     }
     int marks = 0;
-    for (int i = 0; i < 4; ++i) {
+    ArmTint(at, kTintRadiusCm * std::max(g_c.scale, 1.f));
+    for (int i = 0; i < 6; ++i) {
         const Pt p{at.x + Rand(-90.f, 90.f) * g_c.scale, at.y + Rand(-90.f, 90.f) * g_c.scale, at.z};
-        if (DropGrime(i == 3 ? kGrimePaths[0] : kBloodPath, p, 1.3f * g_c.scale)) ++marks;
+        if (DropGrime(i == 5 ? kGrimePaths[0] : kBloodPath, p, 1.3f * g_c.scale)) ++marks;
     }
     const int roaches = coop::roach_sync::AddRoachesAt(at.x, at.y, at.z + 5.f, kBurstRoaches, 300.f * g_c.scale, 1.f);
     UE_LOGI("roach_entity: he bursts at (%.0f, %.0f, %.0f): %d gore clumps, %d grime marks, %d small roaches", at.x,
@@ -1088,6 +1299,8 @@ void HostDamage(int slot, float dmg, const char* why) {
             static_cast<double>(std::max(g_r.hp, 0.f)), static_cast<double>(kHp));
     if (g_r.hp <= 0.f) { Die(slot); return; }
     HostShot(kShotHurt);
+    // struck while he flees: he scuttles to another hiding place
+    if (g_r.retreat && g_c.phase == kPhInside) { g_r.haveHide = false; return; }
     // struck: he turns on the one who hit him
     if (g_c.phase != kPhLeave && slot >= 0 && BodyOf(slot)) {
         if (g_c.phase != kPhChase) g_r.backPhase = g_c.phase;
@@ -1128,6 +1341,60 @@ void HostEnd(const char* why) {
     g_r = Run{};
 }
 
+// HOST: a hiding place inside the base -- a NavMesh point as far from every player as he can find, out of their
+// sight when it can be (a far room or a corner).
+bool PickHide(Pt& out) {
+    const std::vector<Target> players = LivePlayers();
+    float best = -1.f;
+    for (int i = 0; i < kHideTries; ++i) {
+        const Box& b = kBaseBoxes[g_rng() % (sizeof(kBaseBoxes) / sizeof(kBaseBoxes[0]))];
+        Pt p{Rand(b.x0 + 80.f, b.x1 - 80.f), Rand(b.y0 + 80.f, b.y1 - 80.f), g_c.pos.z};
+        if (!OnNav(p, p, 300.f) || !InBase(p)) continue;
+        float near = 1e9f;
+        bool seen = false;
+        for (const Target& t : players) {
+            near = std::min(near, Dist2D(t.at, p));
+            if (!seen && !Blocked(Pt{t.at.x, t.at.y, t.at.z + 60.f}, Pt{p.x, p.y, p.z + 40.f})) seen = true;
+        }
+        const float score = near + (seen ? 0.f : 3000.f);
+        if (score > best) { best = score; out = p; }
+    }
+    return best >= 0.f;
+}
+
+void StartRetreat(const char* why) {
+    g_r.bites = 0;
+    g_r.retreat = true;
+    g_r.ateThisRetreat = false;
+    g_r.haveHide = false;
+    g_r.hidePickAt = 0;
+    g_r.hideUntil = EventMs() + kHideMs;
+    g_r.food = nullptr;
+    g_r.eatUntil = 0;
+    g_r.insideBusyAt = EventMs();
+    SetPhase(kPhInside, why);
+    UE_LOGI("roach_entity: %s -- he runs off to eat and hide for %lld s", why, static_cast<long long>(kHideMs / 1000));
+}
+
+// HOST: back from hiding (or nothing left to eat): he hunts the nearest player, seen or not, for kHuntGraceMs.
+bool StartHunt(const char* why) {
+    float best = 1e30f;
+    int slot = -1;
+    for (const Target& t : LivePlayers()) {
+        if (!InBase(t.at)) continue;
+        const float d = Dist2D(t.at, g_c.pos);
+        if (d < best) { best = d; slot = t.slot; }
+    }
+    if (slot < 0) return false;
+    g_r.backPhase = kPhInside;
+    g_r.preySlot = slot;
+    g_r.preySeenAt = EventMs() + kHuntGraceMs;
+    HostShot(kShotBark);
+    SetPhase(kPhChase, why);
+    UE_LOGI("roach_entity: %s -- he hunts slot %d (%.0f m off)", why, slot, static_cast<double>(best / 100.f));
+    return true;
+}
+
 void StartLeave(const char* why) {
     if (g_c.phase == kPhLeave || g_c.phase == kPhDead) return;
     // away from the base's middle, through where he stands
@@ -1159,7 +1426,7 @@ void HostRun(int64_t dtMs) {
     if (ms >= kVisitCapMs && g_c.phase != kPhLeave) StartLeave("his time is up");
 
     // sight: a player he sees is barked at and chased (not while leaving)
-    if (g_c.phase != kPhLeave && ms >= g_r.nextSee) {
+    if (g_c.phase != kPhLeave && !g_r.retreat && ms >= g_r.nextSee) {
         g_r.nextSee = ms + kSeeEveryMs;
         Target t;
         const int seen = SeenPlayer(t);
@@ -1231,6 +1498,7 @@ void HostRun(int64_t dtMs) {
                 g_r.biteShowUntil = ms + 400;
                 HostShot(kShotAttack);
                 Bite(prey);
+                if (InBase(g_c.pos) && ++g_r.bites >= kBitesBeforeFlee) StartRetreat("two bites");
             }
             break;
         }
@@ -1239,6 +1507,55 @@ void HostRun(int64_t dtMs) {
     }
     case kPhInside: {
         TickGrime();
+        const float insideSpeed = g_r.retreat ? kSpeedChase : kSpeedInside;
+        if (g_r.retreat) g_r.insideBusyAt = ms;
+        // fleeing: food first (once), then his hiding place until kHideMs from the second bite
+        if (g_r.retreat && !g_r.ateThisRetreat && !g_r.food) {
+            void* f = nullptr;
+            if (NearestFood(f)) {
+                g_r.food = f;
+                g_r.foodIdx = R::InternalIndexOf(f);
+                ResetPath();
+                UE_LOGI("roach_entity: he flees to %ls to eat", R::ClassNameOf(f).c_str());
+            }
+        }
+        if (g_r.retreat && (g_r.ateThisRetreat || !g_r.food)) {
+            if (!g_r.ateThisRetreat) {
+                g_r.ateThisRetreat = true;
+                g_r.food = nullptr;
+                UE_LOGI("roach_entity: no food to grab -- he goes straight to hide");
+            }
+            if (!g_r.haveHide && ms >= g_r.hidePickAt) {
+                g_r.hidePickAt = ms + 1500;
+                g_r.haveHide = PickHide(g_r.hideAt);
+                ResetPath();
+                if (g_r.haveHide)
+                    UE_LOGI("roach_entity: he hides at (%.0f, %.0f, %.0f)", g_r.hideAt.x, g_r.hideAt.y, g_r.hideAt.z);
+            }
+            bool there = !g_r.haveHide;
+            if (g_r.haveHide) {
+                const Walk w = WalkTo(g_r.hideAt, kSpeedChase, dtMs, 100.f, false);
+                there = w == Walk::kArrived;
+                if (w == Walk::kNoPath || w == Walk::kBlocked) { g_r.haveHide = false; there = false; }
+            }
+            if (there) {
+                g_c.loop = kLoopIdle;
+                if (g_r.hideSince == 0) g_r.hideSince = ms;
+                // a player found him: off to another spot
+                Target t;
+                if (ms >= g_r.nextSee) {
+                    g_r.nextSee = ms + kSeeEveryMs;
+                    if (SeenPlayer(t) >= 0 && Dist2D(t.at, g_c.pos) < 800.f) { g_r.haveHide = false; g_r.hideSince = 0; }
+                }
+            }
+            if (ms >= g_r.hideUntil && g_r.hideSince != 0 && ms - g_r.hideSince >= kHideMinMs) {
+                g_r.retreat = false;
+                g_r.hideSince = 0;
+                g_r.haveHide = false;
+                if (!StartHunt("40 s are up")) UE_LOGI("roach_entity: 40 s are up -- nobody inside, he scavenges");
+            }
+            break;
+        }
         if (g_r.food) {
             if (!R::IsLiveByIndex(g_r.food, g_r.foodIdx) || !Edible(g_r.food)) { g_r.food = nullptr; break; }
             const Pt fp = PlaceOf(g_r.food);
@@ -1249,16 +1566,18 @@ void HostRun(int64_t dtMs) {
                     EatFood(g_r.food);
                     g_r.food = nullptr;
                     g_r.eatUntil = 0;
+                    if (g_r.retreat) g_r.ateThisRetreat = true;
                 }
                 break;
             }
-            const Walk w = WalkTo(fp, kSpeedInside, dtMs, HalfLength() + kEatReachCm, false);
+            const Walk w = WalkTo(fp, insideSpeed, dtMs, HalfLength() + kEatReachCm, false);
             if (w == Walk::kArrived) {
                 g_c.yaw = YawTo(g_c.pos, fp);
                 g_r.eatUntil = ms + kEatMs;
             } else if (w != Walk::kMoving) {
                 if (g_r.skipped.size() < 64) g_r.skipped.push_back({g_r.food, g_r.foodIdx});
                 g_r.food = nullptr;
+                if (g_r.retreat) g_r.ateThisRetreat = true;   // out of reach: straight to hide
             }
             break;
         }
@@ -1271,7 +1590,12 @@ void HostRun(int64_t dtMs) {
             ResetPath();
             break;
         }
-        if (ms - g_r.insideBusyAt > kInsideIdleMs) { StartLeave("no food left inside"); break; }
+        if (ms - g_r.insideBusyAt > kInsideIdleMs) {
+            // no food left: he still comes back to bite while a player is inside; else he goes
+            if (StartHunt("no food left")) { g_r.insideBusyAt = ms; break; }
+            StartLeave("no food left inside, nobody inside");
+            break;
+        }
         // nothing to eat: scuttle round the lobby
         if (ms < g_r.wanderPauseUntil) { g_c.loop = kLoopIdle; break; }
         const Box& b = kBaseBoxes[g_rng() % 2u];
@@ -1451,6 +1775,7 @@ void Install(coop::net::Session* session) { g_session.store(session, std::memory
 
 void Tick() {
     HV::SetStory("roach", g_c.active);   // hero_voice's story priority while he visits
+    TickTint();
     auto* s = Sess();
     if (!s) return;
     const int64_t now = NowMs();
