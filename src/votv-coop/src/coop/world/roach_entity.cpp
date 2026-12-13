@@ -98,7 +98,10 @@ constexpr float kRateIdle = 0.12f, kRateEat = 0.7f, kRateBite = 2.6f, kRateMax =
 // ---- the door fit (Kam 12-13: "Biggest he can get to be able to fit into the base doors") ----
 constexpr float kDoorMarginCm = 20.f;        // his width / height this much under the narrowest door
 constexpr float kDoorFallbackW = 100.f, kDoorFallbackH = 210.f;   // no door measured
-constexpr float kScaleMin = 0.6f, kScaleMax = 1.8f;
+constexpr float kScaleMin = 0.6f, kScaleMax = 3.0f;
+// Kam 12-13 "And him being bigger?": size by his BODY, not his leg span (the body is ~60% of the span wide), so
+// the body nearly fills the narrowest door and the legs brush the frame.
+constexpr float kBodyOfSpan = 0.6f;
 
 // ---- his sounds: hero_voice world clips beside the paks (LogicMods\multivoid) ----
 constexpr const char* kClipName = "roach";
@@ -1065,7 +1068,7 @@ float FitScale() {
         minH = std::min(minH, h);
     }
     if (n == 0) { minW = kDoorFallbackW; minH = kDoorFallbackH; }
-    const float s = std::clamp(std::min((minW - kDoorMarginCm) / kMeshWidthCm, (minH - kDoorMarginCm) / kMeshHeightCm),
+    const float s = std::clamp(std::min((minW - kDoorMarginCm) / (kMeshWidthCm * kBodyOfSpan), (minH - kDoorMarginCm) / kMeshHeightCm),
                                kScaleMin, kScaleMax);
     UE_LOGI("roach_entity: base doors measured: %d, narrowest %.0f cm wide, lowest %.0f cm tall%s -> scale %.2f: "
             "%.0f cm long, %.0f wide, %.0f tall (margin %.0f cm); his clearance radius %.0f cm",
