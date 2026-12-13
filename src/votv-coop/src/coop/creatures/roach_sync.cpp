@@ -15,6 +15,7 @@
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/world/world_singleton.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -486,6 +487,44 @@ void OnDisconnect() {
     g_trackedMaster = nullptr;
     g_haveApplied = false;
     g_session.store(nullptr, std::memory_order_release);
+}
+
+int LiveCount() {
+    ResolvePass();
+    if (g_offMaster < 0 || g_offRoaches < 0) return -1;
+    void* master = Master();
+    if (!master) return -1;
+    std::vector<RoachSlot> slots;
+    ReadRoaches(master, slots);
+    return static_cast<int>(slots.size());
+}
+
+int AddRoachesAt(float x, float y, float z, int n, float radiusCm, float size) {
+    ResolvePass();
+    if (!g_addRoachFn || g_offMaster < 0 || g_offRoaches < 0) return 0;
+    void* master = Master();
+    if (!master) return 0;
+    std::vector<RoachSlot> slots;
+    ReadRoaches(master, slots);
+    const int room = static_cast<int>(coop::net::kRoachSnapshotCap) - static_cast<int>(slots.size());
+    n = std::min(n, room);
+    int added = 0;
+    static uint32_t s_seed = 0x9E3779B9u;
+    for (int i = 0; i < n; ++i) {
+        s_seed = s_seed * 1664525u + 1013904223u;
+        const float a = static_cast<float>(s_seed % 3600u) / 10.f * 3.14159265f / 180.f;
+        s_seed = s_seed * 1664525u + 1013904223u;
+        const float r = radiusCm * std::sqrt(static_cast<float>(s_seed % 1000u) / 1000.f);
+        ue_wrap::ParamFrame add(g_addRoachFn);
+        if (!add.valid()) break;
+        const Vec3 loc{x + std::cos(a) * r, y + std::sin(a) * r, z};
+        const Vec3 sz{size, size, size};
+        add.SetRaw(L"Location", &loc, sizeof(loc));
+        add.SetRaw(L"Size", &sz, sizeof(sz));
+        add.Set<bool>(L"bypassCheck", true);
+        if (ue_wrap::Call(master, add)) ++added;
+    }
+    return added;
 }
 
 }  // namespace coop::roach_sync

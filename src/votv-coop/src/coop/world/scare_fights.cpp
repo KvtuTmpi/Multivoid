@@ -18,6 +18,7 @@
 #include "coop/player/remote_player.h"
 #include "coop/session/player_handshake.h"
 #include "coop/world/event_active_sync.h"
+#include "coop/world/roach_entity.h"
 #include "coop/world/story_reactions.h"
 
 #include "ue_wrap/core/log.h"
@@ -362,6 +363,9 @@ int ScareKindOf(void* actor) {
 }
 
 bool IsScareClass(const std::string& cls) {
+    // The mod's own event visitors hold the game's event on their copy, a SkeletalMeshActor (the Big Roach, Kam 12-13;
+    // Flight23, Teto, Yamcha): a dead copy still counted is ended here too.
+    if (cls == "SkeletalMeshActor") return true;
     for (int k = 0; k < N::kScareCount; ++k) {
         std::string n;
         for (const wchar_t* w = kKinds[k].cls; *w; ++w) n.push_back(static_cast<char>(*w));
@@ -534,6 +538,7 @@ void OnLocalSwing(void* player) {
 
 void OnLocalKiHit(float x, float y, float z, float radiusCm, float damage) {
     if (!IsGokuSkin(coop::local_body::LocalSkinName()) || !(radiusCm > 0.f)) return;
+    coop::roach_entity::OnLocalKiHit(x, y, z, radiusCm, damage);   // the Big Roach takes ki blows too
     const FVector at{x, y, z};
     for (int kind = 0; kind < N::kScareCount; ++kind)
         for (void* a : InstancesOf(kind)) {
@@ -544,6 +549,7 @@ void OnLocalKiHit(float x, float y, float z, float radiusCm, float damage) {
 
 void OnLocalKiBeam(float ax, float ay, float az, float bx, float by, float bz, float radiusCm, float damage) {
     if (!IsGokuSkin(coop::local_body::LocalSkinName()) || !(radiusCm > 0.f)) return;
+    coop::roach_entity::OnLocalKiBeam(ax, ay, az, bx, by, bz, radiusCm, damage);   // and the Big Roach
     const float dx = bx - ax, dy = by - ay, dz = bz - az;
     const float len2 = dx * dx + dy * dy + dz * dz;
     for (int kind = 0; kind < N::kScareCount; ++kind)

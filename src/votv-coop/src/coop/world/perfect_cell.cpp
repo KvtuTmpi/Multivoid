@@ -12,6 +12,7 @@
 // peer); ki_fx's feet trace (trace::LineHitForObjects, static only) for his feet on the floor.
 
 #include "coop/world/perfect_cell.h"
+#include "coop/world/roach_entity.h"
 #include "coop/world/story_once.h"
 
 #include "coop/atomic_file/atomic_file.h"
@@ -1960,6 +1961,8 @@ void OnAttackPost(const SG::Call& call) {
     if (call.object && coop::players::Registry::Get().IsLocal(call.object)) coop::vegeta_drop::OnLocalSwing(call.object);
     // And a scare (Kam 12-12: Goku beats the Krampus, the Shadow Figura, the Insomniac).
     if (call.object && coop::players::Registry::Get().IsLocal(call.object)) coop::scare_fights::OnLocalSwing(call.object);
+    // And the Big Roach (Kam 12-13: any player's crowbar or fist).
+    if (call.object && coop::players::Registry::Get().IsLocal(call.object)) coop::roach_entity::OnLocalSwing(call.object);
     if (!g_c.active || !call.object || !coop::players::Registry::Get().IsLocal(call.object)) return;
     const Pt me = PlaceOf(call.object);
     const Pt chest{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet};

@@ -26,6 +26,7 @@
 #include "coop/world/jack_actors.h"
 #include "coop/world/majin_buu.h"
 #include "coop/world/perfect_cell.h"
+#include "coop/world/roach_entity.h"
 #include "coop/world/teto_visit.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/visitor_light.h"
@@ -850,7 +851,7 @@ void TrackWorld(int64_t now) {
 
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-           coop::teto_visit::Active() || coop::yamcha_visit::Active() || HV::StoryActive() ||
+           coop::teto_visit::Active() || coop::yamcha_visit::Active() || coop::roach_entity::Active() || HV::StoryActive() ||
            coop::jack_calls::HostCallBusy();
 }
 

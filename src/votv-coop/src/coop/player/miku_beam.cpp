@@ -19,6 +19,7 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/session/player_handshake.h"
+#include "coop/world/roach_entity.h"
 
 #include "ue_wrap/actors/int_objects.h"
 #include "ue_wrap/actors/puppet.h"
@@ -498,7 +499,8 @@ void BeamWorld(Hits& hs, void* shooter, const ue_wrap::FVector& eye, const ue_wr
     const bool hostDue = host && (now >= hs.dmgAt || now >= hs.pushAt || now >= hs.launchAt || now >= hs.radialAt);
     if (!selfDue && !hostDue) return;
     ue_wrap::trace::Hit h;
-    BeamEnd(eye, dir, shooter, &h);
+    const ue_wrap::FVector beamEnd = BeamEnd(eye, dir, shooter, &h);
+    if (host) coop::roach_entity::HostBeam(eye, beamEnd, power);   // the Big Roach (no collision: judged by the line)
     if (!h.blocked) return;
     void* actor = h.actor && R::IsLive(h.actor) ? h.actor : nullptr;
     if (selfDue && actor && actor == me) {   // another Miku's beam on this player: launched along it

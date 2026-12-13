@@ -45,6 +45,7 @@
 #include "coop/world/visitor_light.h"
 #include "coop/world/yamcha_visit.h"
 #include "coop/world/flight23_entity.h"
+#include "coop/world/roach_entity.h"
 
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/asset_load.h"
@@ -1380,7 +1381,7 @@ void TrackWorld(int64_t now) {
 
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
-           coop::yamcha_visit::Active() || coop::flight23_entity::Active() || HV::StoryActive() ||
+           coop::yamcha_visit::Active() || coop::flight23_entity::Active() || coop::roach_entity::Active() || HV::StoryActive() ||
            coop::jack_calls::HostCallBusy();   // Kam 12-12: a Jack call rings or runs -- she comes after it
 }
 

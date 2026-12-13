@@ -172,10 +172,11 @@ void Apply(const coop::net::PlayerHitPayload& p) {
     // Flight23's hit (Kam 12-13 "Hit you for half health"): the host cannot read a client's max health (not on the
     // wire), so the victim's machine makes it half of its own; the host's `damage` stays the fallback.
     float damage = p.damage;
-    if (p.cue == coop::net::kPlayerHitCueHalfMax) {
+    // The Big Roach's bite (Kam 12-13): a tenth of the victim's own max health, never a kill either.
+    if (p.cue == coop::net::kPlayerHitCueHalfMax || p.cue == coop::net::kPlayerHitCueTenthMax) {
         float maxHp = 0.f;
         if (ue_wrap::vitals::Read(ue_wrap::vitals::Field::MaxHealth, &maxHp) && std::isfinite(maxHp) && maxHp > 0.f)
-            damage = 0.5f * maxHp;
+            damage = (p.cue == coop::net::kPlayerHitCueHalfMax ? 0.5f : 0.1f) * maxHp;
         // Kam 12-13: "Never let the dancing man kill you, just 50% of ur health" -- leave at least 1 HP
         float hp = 0.f;
         if (ue_wrap::vitals::Read(ue_wrap::vitals::Field::Health, &hp) && std::isfinite(hp))

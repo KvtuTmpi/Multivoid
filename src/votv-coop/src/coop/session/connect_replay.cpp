@@ -95,6 +95,7 @@
 #include "coop/world/teto_visit.h"
 #include "coop/world/yamcha_visit.h"
 #include "coop/world/flight23_entity.h"
+#include "coop/world/roach_entity.h"
 #include "coop/player/jack_echo_shop.h"
 #include "coop/world/vent_crawler_sync.h"
 #include "coop/world/weather_sync.h"
@@ -241,6 +242,7 @@ void ConnectReplayForSlot(int slot) {
     coop::teto_visit::QueueConnectBroadcastForSlot(slot);   // Teto's visit in progress
     coop::yamcha_visit::QueueConnectBroadcastForSlot(slot);   // Yamcha's visit in progress
     coop::flight23_entity::QueueConnectBroadcastForSlot(slot);   // Flight23's hunt in progress
+    coop::roach_entity::QueueConnectBroadcastForSlot(slot);      // the Big Roach in progress
     coop::jack_echo_shop::QueueConnectBroadcastForSlot(slot);  // Jack's Moonshot pods and Hyperion bots in progress
     coop::event_world_sync::QueueConnectBroadcastForSlot(slot);  // the lake lit, the ship tower shown, a ring, a vanish, a rain, a locker's head
 }

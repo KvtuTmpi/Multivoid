@@ -39,12 +39,15 @@ void OnCue(uint8_t slot, uint8_t kind, uint8_t pick);    // game thread: another
 // Step (appended): a world event's footstep, <name>.step<N>.wav (majin_buu's Fat Buu), played through WorldPlay only.
 // Link's Master Sword (link_sword, appended): SwDraw <skin>.swdraw<N>.wav, SwSheathe .swsheathe, SwSwing .swswing,
 // SwHit .swhit, SwGrunt .swgrunt (Link's yells): one-shots at the body, each kind its own voice per body.
+// Appear .. WDeath (appended, WorldPlay only; coop/world/roach_entity, Kam 12-13): a world creature's <name>.appear<N>,
+// bark<N>, walk<N> (looped), idle<N> (looped), attack<N>, eat<N> (looped, long), hurt<N> and death<N> clips.
 // Chomp and FlyLoop (appended): a world event's bite (<name>.chomp<N>.wav, a one-shot) and flight wind
 // (<name>.flyloop<N>.wav, looping like SleepLoop) -- majin_buu's Fat Buu -- played through WorldPlay only.
 enum class Event : uint8_t { Rage, Burst, SsjLoop, PowerDown, Punch, Rumble, HumStop,
                              Wake, SleepLoop, Song, SleepStop, SongStop, GlowOn, GlowOff, Intro, Hum,
                              OcNote, OcSong, OcChime, OcSparkle, OcError, OcMusic, Step,
-                             SwDraw, SwSheathe, SwSwing, SwHit, SwGrunt, Chomp, FlyLoop };
+                             SwDraw, SwSheathe, SwSwing, SwHit, SwGrunt, Chomp, FlyLoop,
+                             Appear, Bark, Walk, Idle, Attack, Eat, WHurt, WDeath };
 void PlayEvent(Event e);
 // PlayEvent with the take chosen by the caller (`pick`, from 0; the ocarina's note or song), sent so every peer plays
 // that take. A one-shot kind only (the held and wire-only kinds go through PlayEvent). Game thread.
@@ -70,7 +73,7 @@ void StopIntro();
 // not ready yet (the caller tries again). WorldMove moves a placed channel, WorldGain sets a channel's level (a fade is
 // the caller's), WorldStop fades it out. WorldPlaying: the channel sounds now. WorldClipMs: a take's length in ms, -1
 // when it is not loaded; WorldClipCount: the loaded takes. Game thread.
-inline constexpr int kWorldChannels = 20;  // 0-3 perfect_cell/vegeta_drop, 4 majin_buu's steps, 5-6 his music, 7-13 Jack's shop (jack_echo_shop, moonshot, hyperion_bots), 14 teto_visit's song (Miku's), 15 jack_calls' blip, 16-17 majin_buu's chomp and flight, 18-19 flight23_entity's song and Kaboom
+inline constexpr int kWorldChannels = 23;  // 20-22 roach_entity's loop, one-shots and arrival; 0-3 perfect_cell/vegeta_drop, 4 majin_buu's steps, 5-6 his music, 7-13 Jack's shop (jack_echo_shop, moonshot, hyperion_bots), 14 teto_visit's song (Miku's), 15 jack_calls' blip, 16-17 majin_buu's chomp and flight, 18-19 flight23_entity's song and Kaboom
 void WorldWarm(const char* name);
 // `line`: a speaker's spoken line (perfect_cell's Cell), played at the player's hero lines level; any other world
 // sound plays at the mod effects level (coop/voice/mod_volume).

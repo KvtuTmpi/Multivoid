@@ -518,4 +518,16 @@ void OnPourIntent(int senderSlot, const coop::net::SpillPourPayload& p) {
     g_pourIntents.push_back(w);
 }
 
+bool HostShare(void* decal) {
+    coop::net::Session* s = Live();
+    if (!s || s->role() != coop::net::Role::Host || !decal) return false;
+    GS::Spill sp;
+    if (!GS::ReadSpill(decal, sp)) return false;
+    Payload p = ToWire(sp);
+    p.splash = 0;
+    p.origin = 0;
+    Broadcast(*s, decal, p);
+    return true;
+}
+
 }  // namespace coop::spill_sync

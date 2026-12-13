@@ -34,6 +34,7 @@
 #include "coop/world/teto_visit.h"      // StoryEvent (kStoryEventTeto)
 #include "coop/world/yamcha_visit.h"    // StoryEvent (kStoryEventYamcha)
 #include "coop/world/flight23_entity.h" // StoryEvent (kStoryEventFlight23)
+#include "coop/world/roach_entity.h"    // StoryEvent (kStoryEventRoach), VegetaEvent kVegOpRoachHit
 #include "coop/player/link_ocarina.h"   // LinkOcarina
 #include "coop/player/jack_echo_shop.h" // JackShop
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
@@ -231,6 +232,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         // The scare fights ride this kind (Kam 12-12): their two ops go to scare_fights, never to Vegeta's visit.
         if (ve.op == net::kVegOpScareHit || ve.op == net::kVegOpScareKill || ve.op == net::kVegOpScareWin)
             coop::scare_fights::OnWire(ve, veslot);
+        else if (ve.op == net::kVegOpRoachHit) coop::roach_entity::OnHitRequest(ve, veslot);   // the Big Roach
         else coop::vegeta_drop::OnCue(ve, veslot);
         break;
     }
@@ -248,6 +250,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         else if (se.event == net::kStoryEventTeto) coop::teto_visit::OnCue(se);
         else if (se.event == net::kStoryEventYamcha) coop::yamcha_visit::OnCue(se);
         else if (se.event == net::kStoryEventFlight23) coop::flight23_entity::OnCue(se);
+        else if (se.event == net::kStoryEventRoach) coop::roach_entity::OnCue(se);
         break;
     }
     case net::ReliableKind::LinkOcarina: {

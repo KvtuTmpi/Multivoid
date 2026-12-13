@@ -60,14 +60,16 @@ enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
                   kStep = 27,   // a world event's footstep (majin_buu), WorldPlay only
                   kSwDraw = 28, kSwSheathe = 29, kSwSwing = 30, kSwHit = 31, kSwGrunt = 32,   // Link's sword (link_sword)
                   kChomp = 33, kFlyLoop = 34,   // a world event's bite and flight loop (majin_buu), WorldPlay only
-                  kKinds = 35 };
+                  kAppear = 35, kBark = 36, kWalk = 37, kIdle = 38, kAttack = 39, kEat = 40,   // roach_entity, WorldPlay only
+                  kKinds = 41 };
 const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt",
                                           L"rage", L"burst", L"ssjloop", L"powerdown", L"punch", L"rumble",
                                           L"humstop", L"wake", L"sleeploop", L"song", L"sleepstop", L"songstop",
                                           L"glowon", L"glowoff", L"intro", L"hum",
                                           L"ocnote", L"ocsong", L"occhime", L"ocsparkle", L"ocerror", L"ocmusic",
                                           L"step", L"swdraw", L"swsheathe", L"swswing", L"swhit", L"swgrunt",
-                                          L"chomp", L"flyloop"};
+                                          L"chomp", L"flyloop",
+                                          L"appear", L"bark", L"walk", L"idle", L"attack", L"eat"};
 bool WireOnly(int kind) {
     return kind == kHumStop || kind == kSleepStop || kind == kSongStop || kind == kGlowOn || kind == kGlowOff;
 }
@@ -97,7 +99,7 @@ float SongGainAt(float s) {
 }
 constexpr unsigned kRareOneIn = 12;       // a rare hurt line takes the place of a hurt clip this seldom
 constexpr int64_t kCooldownMs[kKinds] = {1200, 3000, 500, 2000, 1200, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+                                         0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 // Miku's random hum (hero_passives, Kam 12-10): <skin>.hum<N>.wav, a one-shot at her body heard within the voices'
 // range. A skin with no hum clip hums its music box (<skin>.sleeploop<N>.wav) once through instead.
 constexpr float kHumGain = 0.6f;
@@ -142,8 +144,12 @@ constexpr size_t  kMaxClipFrames = 20u * kSampleRate;
 // (OcMusic, Kam 12-11 "play the full songs") is a whole OoT track too (30-130 s).
 constexpr size_t  kMaxLongFileBytes = 24u * 1024u * 1024u;
 constexpr size_t  kMaxLongClipFrames = 190u * kSampleRate;
-bool LongKind(int kind) { return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro || kind == kOcMusic; }
-bool LoopKind(int kind) { return kind == kSsjLoop || kind == kSleepLoop || kind == kFlyLoop; }
+bool LongKind(int kind) {
+    return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro || kind == kOcMusic || kind == kEat;
+}
+bool LoopKind(int kind) {
+    return kind == kSsjLoop || kind == kSleepLoop || kind == kFlyLoop || kind == kWalk || kind == kIdle || kind == kEat;
+}
 
 int64_t NowMs() {
     using namespace std::chrono;
@@ -1214,6 +1220,9 @@ void PlayEvent(Event e) {
     case Event::SwGrunt:   kind = kSwGrunt; break;
     case Event::Chomp:     kind = kChomp; break;
     case Event::FlyLoop:   kind = kFlyLoop; break;
+    case Event::Appear: case Event::Bark: case Event::Walk: case Event::Idle: case Event::Attack: case Event::Eat:
+    case Event::WHurt: case Event::WDeath:
+        return;   // a world creature's (roach_entity), WorldPlay only: never a body's
     }
     // The hum ends with the power-down (or a bare HumStop) whether or not anything else here can play.
     if (kind == kPowerDown || kind == kHumStop) StopHum(kLocalIdx);
@@ -1916,6 +1925,14 @@ Kind KindOfEvent(Event e) {
     case Event::SwGrunt:   return kSwGrunt;
     case Event::Chomp:     return kChomp;
     case Event::FlyLoop:   return kFlyLoop;
+    case Event::Appear:    return kAppear;
+    case Event::Bark:      return kBark;
+    case Event::Walk:      return kWalk;
+    case Event::Idle:      return kIdle;
+    case Event::Attack:    return kAttack;
+    case Event::Eat:       return kEat;
+    case Event::WHurt:     return kHurt;
+    case Event::WDeath:    return kDeath;
     }
     return kHumStop;
 }

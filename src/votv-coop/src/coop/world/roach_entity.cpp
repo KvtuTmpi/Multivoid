@@ -1,0 +1,1597 @@
+// coop/world/roach_entity.cpp -- see coop/world/roach_entity.h.
+//
+// Reused (template rule): flight23_entity end to end -- the copy (a SkeletalMeshActor wearing a pak mesh with its own
+// skeleton and clip, PlayAnimation / SetPlayRate, collision off, visitor_light, the -90 yaw of the Blender pipeline),
+// the game's event state on the copy (votv_lib::SetEvent), the host's ~10 Hz pose stream on StoryEvent with a client's
+// led easing, the shrink + eff_waWarp poof end on the host's event clock, the NavMesh walk (engine_nav FindNavPath +
+// ProjectToNav, the feet on a floor trace), the out-of-sight spawn search, the bite on the victim's own machine
+// (player_hit), the join replay, the world-unload end and the VOTVCOOP_*_TEST start. majin_buu: the base's boxes and
+// lobby, prop_food_sync's walk of every food class and his eating (every hand lets go, the host's destroy), the per-save
+// day file (atomic_file). scare_fights: the swing judged by reach and facing on the swinger's own peer, a client's blow
+// as a VegetaEvent request the host checks, the ki hooks. spill_sync: the host's decal made on every peer. roach_sync:
+// the game's own roach count and addRoach.
+
+#include "coop/world/roach_entity.h"
+
+#include "coop/atomic_file/atomic_file.h"
+#include "coop/creatures/roach_sync.h"
+#include "coop/net/protocol.h"
+#include "coop/net/session.h"
+#include "coop/player/hand_item.h"
+#include "coop/player/hero_voice.h"
+#include "coop/player/jack_calls.h"
+#include "coop/player/local_body.h"
+#include "coop/player/player_hit.h"
+#include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"
+#include "coop/props/remote_prop.h"
+#include "coop/save/save_transfer.h"
+#include "coop/text/utf8_codec.h"
+#include "coop/world/flight23_entity.h"
+#include "coop/world/jack_actors.h"
+#include "coop/world/majin_buu.h"
+#include "coop/world/perfect_cell.h"
+#include "coop/world/spill_sync.h"
+#include "coop/world/teto_visit.h"
+#include "coop/world/vegeta_drop.h"
+#include "coop/world/visitor_light.h"
+#include "coop/world/yamcha_visit.h"
+
+#include "ue_wrap/actors/food.h"
+#include "ue_wrap/actors/grime_spill.h"
+#include "ue_wrap/core/asset_load.h"
+#include "ue_wrap/core/call.h"
+#include "ue_wrap/core/gc_pin.h"
+#include "ue_wrap/core/log.h"
+#include "ue_wrap/core/object_index.h"
+#include "ue_wrap/core/paths.h"
+#include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/trace.h"
+#include "ue_wrap/core/types.h"
+#include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_nav.h"
+#include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/engine/engine_physics.h"
+#include "ue_wrap/engine/engine_player_verbs.h"
+#include "ue_wrap/engine/world_identity.h"
+#include "ue_wrap/world/daynightcycle.h"
+#include "ue_wrap/world/votv_lib.h"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <random>
+#include <string>
+#include <vector>
+
+namespace coop::roach_entity {
+namespace {
+
+namespace E  = ue_wrap::engine;
+namespace R  = ue_wrap::reflection;
+namespace N  = coop::net;
+namespace HV = coop::hero_voice;
+namespace F  = ue_wrap::food;
+namespace GS = ue_wrap::grime_spill;
+namespace OI = ue_wrap::object_index;
+
+// ---- the assets (roach.pak, mounted at /Game/Mods/VOTVCoop/roach/; Votv_mp\cockroach\build_all.ps1) ----
+constexpr const wchar_t* kMeshPath = L"/Game/Mods/VOTVCoop/roach/SK_Roach.SK_Roach";
+constexpr const wchar_t* kWalkPath = L"/Game/Mods/VOTVCoop/roach/A_Roach_Walk.A_Roach_Walk";
+constexpr float kYawOffset = -90.f;          // the Blender pipeline's mesh faces +Y in UE: the actor turns -90
+// His mesh at scale 1 in its walk (Votv_mp\cockroach\out\roach_clips.json): 170 cm long, 98 wide, ~85 tall with the
+// shell's top; the actor's origin is at his feet, in the middle of his length.
+constexpr float kMeshLengthCm = 170.f, kMeshWidthCm = 98.f, kMeshHeightCm = 85.f;
+constexpr float kChestAboveFeet = 45.f;      // his middle over his feet (x scale)
+constexpr const wchar_t* kPoofFx = L"/Game/particles/eff_waWarp.eff_waWarp";
+constexpr float kStrideCmS = 200.f;          // his walk clip at rate 1 carries him this fast (x scale)
+constexpr float kRateIdle = 0.12f, kRateEat = 0.7f, kRateBite = 2.6f, kRateMax = 3.5f;
+
+// ---- the door fit (Kam 12-13: "Biggest he can get to be able to fit into the base doors") ----
+constexpr float kDoorMarginCm = 20.f;        // his width / height this much under the narrowest door
+constexpr float kDoorFallbackW = 100.f, kDoorFallbackH = 210.f;   // no door measured
+constexpr float kScaleMin = 0.6f, kScaleMax = 1.8f;
+
+// ---- his sounds: hero_voice world clips beside the paks (LogicMods\multivoid) ----
+constexpr const char* kClipName = "roach";
+constexpr int kLoopChannel = 20, kShotChannel = 21, kAppearChannel = 22;   // hero_voice's world channels
+constexpr float kLoopGain = 0.8f, kLoopRangeCm = 2500.f;
+constexpr float kShotGain = 1.2f, kShotRangeCm = 4000.f;
+constexpr float kAppearGain = 1.0f;
+constexpr int64_t kWalkRepickMs = 6000;      // the walk loop re-picks walk0 (mostly) / walk1 / walk2
+enum Loop : uint8_t { kLoopNone = 0, kLoopWalk = 1, kLoopIdle = 2, kLoopEat = 3 };
+enum Shot : uint8_t { kShotNone = 0, kShotAppear = 1, kShotBark = 2, kShotAttack = 3, kShotHurt = 4, kShotDeath = 5 };
+
+// ---- the base (majin_buu's boxes and lobby; perfect_cell's map snapshot) ----
+struct Pt { float x, y, z; };
+struct Box { float x0, x1, y0, y1, z0, z1; };
+constexpr Box kBaseBoxes[] = {
+    {-1380.f, 100.f, 420.f, 2300.f, 6150.f, 7200.f},   // the lobby, the corridor (and the floor above)
+    {100.f, 460.f, 1400.f, 2250.f, 6150.f, 7200.f},    // the signal room
+};
+constexpr Pt kBaseCentre = {-460.f, 1360.f, 6250.f};
+constexpr Pt kLobby = {-500.f, 700.f, 6245.f};
+constexpr float kFoodZMin = 6100.f, kFoodZMax = 7100.f;
+
+// ---- the visit (defaults to confirm with Kam) ----
+constexpr float kSpeedSeek = 220.f, kSpeedChase = 400.f, kSpeedInside = 200.f, kSpeedLeave = 260.f;
+constexpr float kSpawnMinCm = 2500.f, kSpawnMaxCm = 4000.f;   // from the base's middle, outside it
+constexpr int kSpawnTries = 24;
+constexpr int64_t kSeekMs = 150000;          // no way in this long: he goes
+constexpr int64_t kInsideIdleMs = 60000;     // inside with no food and nobody seen this long: he goes
+constexpr int64_t kVisitCapMs = 8 * 60 * 1000;
+constexpr float kSeeCm = 2000.f, kSeeDzCm = 400.f;
+constexpr int64_t kSeeEveryMs = 300;
+constexpr int64_t kLoseMs = 8000;            // a chased player out of sight this long: back to his business
+constexpr int64_t kBiteEveryMs = 2500;
+constexpr float kBiteReachCm = 70.f;         // past his half-length (x scale)
+constexpr float kBiteDzCm = 200.f;
+constexpr float kAssumedMaxHp = 100.f;
+constexpr float kEatReachCm = 60.f;          // past his half-length (x scale)
+constexpr int64_t kEatMs = 4000;
+constexpr int64_t kRepathMs = 700;
+constexpr float kTurnDegS = 360.f;
+constexpr int64_t kBlockLookMs = 200;
+constexpr int64_t kDoorShutMs = 15000;       // the way in was shut: wander this long before trying it again
+constexpr float kWanderRingCm = 1700.f;
+constexpr int kWanderPoints = 8;
+constexpr int64_t kLeaveFadeAtMs = 14000;    // he crawls off this long, then fades
+constexpr int64_t kLeaveGoneMs = 1200, kLeaveEndMs = 1600;
+constexpr int64_t kDeathGoneMs = 350, kDeathEndMs = 1500;
+constexpr float kVoidZ = -50000.f;
+
+// ---- his HP (Kam: "10 crowbar swings' worth") ----
+constexpr float kHp = 10.f;
+constexpr float kMaxBlow = 10.f;             // a claimed blow is clamped to this
+constexpr float kSwingReachCm = 150.f;       // past his half-length (x scale): a crowbar's reach
+constexpr float kSwingDzCm = 250.f;
+constexpr float kFacingCos = 0.3f;
+constexpr int64_t kBlowGapMs = 250;          // one slot's blows at most this often
+constexpr float kBodyNearCm = 800.f, kKiBodyNearCm = 6600.f;
+constexpr float kBeamHitCm = 80.f;           // a Miku Beam this near his middle (x scale)
+constexpr int64_t kBeamEveryMs = 500;
+
+// ---- the mess ----
+constexpr float kGrimeEveryCm = 220.f;
+constexpr int kGrimeMax = 30;
+constexpr const wchar_t* kGrimePaths[] = {L"/Game/objects/grime_poo.grime_poo_C",
+                                          L"/Game/objects/grime_dusty.grime_dusty_C",
+                                          L"/Game/objects/grime_oil.grime_oil_C"};
+constexpr const wchar_t* kBloodPath = L"/Game/objects/grime_blood2.grime_blood2_C";
+constexpr const wchar_t* kGorePath = L"/Game/objects/prop_garbageClump_flesh.prop_garbageClump_flesh_C";
+constexpr int kGoreChunks = 6;
+constexpr int kBurstRoaches = 40;
+
+// ---- the rule ----
+constexpr int64_t kPollMs = 30000;
+constexpr float kDirtRadiusCm = 6000.f;      // spoiled food this near the base's middle counts
+constexpr float kWeightSpoiled = 1.f, kWeightRotting = 0.5f, kWeightRoach = 0.2f;
+constexpr float kDirtMin = 6.f;              // a cleaner base never gets him
+constexpr float kDirtSpan = 30.f;            // the chance a check rises over this much score past kDirtMin...
+constexpr float kChanceMin = 0.02f, kChanceMax = 0.25f;   // ...from this to this (each kPollMs check)
+constexpr int kDeathLockDays = 10;           // Kam 12-13: killed, he cannot come for 10 game days
+constexpr int64_t kTestAfterMs = 20000;
+constexpr int64_t kPoseEveryMs = 100;
+
+enum Phase : uint8_t { kPhNone = 0, kPhSeek, kPhChase, kPhInside, kPhLeave, kPhDead, kPhEnded };
+
+int64_t NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+std::atomic<N::Session*> g_session{nullptr};
+std::minstd_rand g_rng{std::random_device{}()};
+float Rand(float a, float b) { return a + (b - a) * static_cast<float>(g_rng() % 10000u) / 10000.f; }
+
+// ---- this peer's copy of him (both roles) ----
+struct Copy {
+    bool active = false;
+    int64_t startAt = 0;
+    void* actor = nullptr;
+    int32_t actorIdx = -1;
+    void* comp = nullptr;
+    uint8_t phase = kPhNone;
+    float scale = 1.f;
+    Pt pos{}, target{};
+    float yaw = 0.f, targetYaw = 0.f;
+    float rate = kRateIdle, shownRate = -1.f;
+    uint8_t loop = kLoopNone, shownLoop = 0xFF;
+    int64_t loopAt = 0;
+    uint8_t wantLoop = 0xFF;
+    int64_t wantSince = 0;
+    uint8_t shot = kShotNone, shotSeq = 0, shownShotSeq = 0;
+    bool shotSeqSeen = false;
+    bool played = false;
+    int64_t lastRateAt = 0, lastPoseAt = 0;
+    bool spawnTried = false;
+    int64_t nextSpawnAt = 0;
+    bool eventSet = false;
+    int64_t endAt = -1;
+    float shownShare = 1.f;
+    bool poofed = false;
+    Pt vel{};
+    int64_t cueAt = 0;
+};
+Copy g_c;
+ue_wrap::GcPin g_meshPin, g_animPin;
+void* g_anim = nullptr;
+int32_t g_animIdx = -1;
+bool g_animLoaded = false;
+
+// ---- the host's run of him ----
+struct Run {
+    float hp = kHp;
+    int64_t pathAt = 0;
+    Pt pathGoal{};
+    std::vector<ue_wrap::FVector> path;
+    size_t pathIdx = 1;
+    bool havePath = false;
+    float speed = 0.f;               // this tick's speed (the clip's rate)
+    int64_t nextBlockLook = 0;
+    int64_t shutUntil = 0;           // the way in was shut until then
+    int wander = -1;
+    int64_t wanderPauseUntil = 0;
+    int64_t nextSee = 0;
+    int preySlot = -1;
+    int64_t preySeenAt = 0;
+    uint8_t backPhase = kPhSeek;
+    int64_t biteAt = 0, biteShowUntil = 0;
+    void* food = nullptr;
+    int32_t foodIdx = -1;
+    int64_t eatUntil = 0;
+    std::vector<std::pair<void*, int32_t>> skipped;
+    int eaten = 0;
+    int64_t insideSince = 0, insideBusyAt = 0;
+    Pt lastGrime{};
+    bool haveLastGrime = false;
+    int grimes = 0;
+    Pt leaveGoal{};
+    int64_t leaveAt = 0;
+    int64_t lastBlow[coop::players::kMaxPeers] = {};
+    int64_t beamAt = 0;
+};
+Run g_r;
+
+// HOST trigger state
+int64_t g_nextPoll = 0;
+int g_testEnv = -1;
+bool g_testDone = true;
+int64_t g_worldInAt = 0;
+bool g_worldIn = false;
+int64_t g_noLocalSince = 0;
+uint32_t g_worldSerial = 0;
+int g_deathDay = -1000, g_lastHalf = -1000;
+bool g_daysRead = false;
+
+N::Session* Sess() { return g_session.load(std::memory_order_acquire); }
+bool IsHost() {
+    auto* s = Sess();
+    return s && s->role() == N::Role::Host;
+}
+int64_t EventMs() { return g_c.active ? NowMs() - g_c.startAt : 0; }
+
+float Dist2D(const Pt& a, const Pt& b) { return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)); }
+float Dist3D(const Pt& a, const Pt& b) {
+    return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y) + (a.z - b.z) * (a.z - b.z));
+}
+float YawTo(const Pt& from, const Pt& to) { return std::atan2(to.y - from.y, to.x - from.x) * 180.f / 3.14159265f; }
+Pt PlaceOf(void* actor) {
+    ue_wrap::FVector v{};
+    if (actor) E::TryGetActorLocation(actor, v);
+    return {v.X, v.Y, v.Z};
+}
+float Smooth01(float t) {
+    t = std::clamp(t, 0.f, 1.f);
+    return t * t * (3.f - 2.f * t);
+}
+bool InBox(const Box& b, const Pt& p) {
+    return p.x >= b.x0 && p.x <= b.x1 && p.y >= b.y0 && p.y <= b.y1 && p.z >= b.z0 && p.z <= b.z1;
+}
+bool InBase(const Pt& p) {
+    for (const Box& b : kBaseBoxes)
+        if (InBox(b, p)) return true;
+    return false;
+}
+float HalfLength() { return 0.5f * kMeshLengthCm * g_c.scale; }
+Pt Middle() { return {g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet * g_c.scale}; }
+// The distance from `p` to the segment a..b.
+float SegDist(const Pt& p, const Pt& a, const Pt& b) {
+    const float dx = b.x - a.x, dy = b.y - a.y, dz = b.z - a.z;
+    const float len2 = dx * dx + dy * dy + dz * dz;
+    float t = len2 > 1.f ? ((p.x - a.x) * dx + (p.y - a.y) * dy + (p.z - a.z) * dz) / len2 : 0.f;
+    t = std::clamp(t, 0.f, 1.f);
+    return Dist3D(p, Pt{a.x + dx * t, a.y + dy * t, a.z + dz * t});
+}
+
+// ---- the players (flight23_entity's) ----
+struct Target { int slot = -1; bool local = false; void* body = nullptr; Pt at{}; };
+bool LocalHealth(void* me, float& hp, float& maxHp) {
+    static void* s_cls = nullptr;
+    static int32_t s_h = -1, s_m = -1;
+    void* cls = me ? R::ClassOf(me) : nullptr;
+    if (!cls) return false;
+    if (cls != s_cls) {
+        s_cls = cls;
+        s_h = R::FindPropertyOffset(cls, L"save_health");
+        s_m = R::FindPropertyOffset(cls, L"save_maxHealth");
+    }
+    if (s_h < 0 || s_m < 0) return false;
+    std::memcpy(&hp, static_cast<const uint8_t*>(me) + s_h, sizeof(hp));
+    std::memcpy(&maxHp, static_cast<const uint8_t*>(me) + s_m, sizeof(maxHp));
+    return std::isfinite(hp) && std::isfinite(maxHp) && maxHp > 0.f;
+}
+std::vector<Target> LivePlayers() {
+    std::vector<Target> out;
+    auto& reg = coop::players::Registry::Get();
+    if (void* me = reg.Local(); me && R::IsLive(me)) {
+        float hp = 1.f, mx = 0.f;
+        LocalHealth(me, hp, mx);
+        if (hp > 0.f) out.push_back(Target{reg.LocalPeerId(), true, me, PlaceOf(me)});
+    }
+    for (int slot = 0; slot < coop::players::kMaxPeers; ++slot) {
+        if (reg.LifeOf(static_cast<uint8_t>(slot)) != coop::players::PuppetLife::Alive) continue;
+        coop::RemotePlayer* rp = reg.Puppet(static_cast<uint8_t>(slot));
+        void* a = rp ? rp->GetActor() : nullptr;
+        if (!a || !R::IsLive(a) || !(rp->GetHealth() > 0.f)) continue;
+        out.push_back(Target{slot, false, a, PlaceOf(a)});
+    }
+    return out;
+}
+void* BodyOf(int slot) {
+    for (const Target& t : LivePlayers())
+        if (t.slot == slot) return t.body;
+    return nullptr;
+}
+
+// The ground under `p` (static + dynamic, the players ignored, a walkable face).
+bool GroundZ(const Pt& p, float& z, float up = 150.f, float down = 400.f) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    const uint8_t statDyn[] = {0, 1};
+    void* bodies[coop::players::kMaxPeers];
+    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    ue_wrap::trace::Hit h;
+    const ue_wrap::FVector a{p.x, p.y, p.z + up}, b{p.x, p.y, p.z - down};
+    if (ue_wrap::trace::LineHitForObjects(ctx, a, b, statDyn, 2, bodies, nBodies, &h) && h.blocked &&
+        h.normal.Z >= 0.7f && std::isfinite(h.point.Z)) {
+        z = h.point.Z;
+        return true;
+    }
+    return false;
+}
+
+// Something solid between `eye` and `at` (static + dynamic, the players ignored)? `what` gets the class it hit.
+bool Blocked(const Pt& eye, const Pt& at, std::wstring* what = nullptr) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    const uint8_t statDyn[] = {0, 1};
+    void* bodies[coop::players::kMaxPeers];
+    const int nBodies = coop::players::Registry::Get().LiveBodies(bodies, coop::players::kMaxPeers);
+    ue_wrap::trace::Hit h;
+    const bool hit = ue_wrap::trace::LineHitForObjects(ctx, ue_wrap::FVector{eye.x, eye.y, eye.z},
+                                                       ue_wrap::FVector{at.x, at.y, at.z}, statDyn, 2, bodies, nBodies,
+                                                       &h) &&
+                     h.blocked;
+    if (hit && what) *what = h.actor && R::IsLive(h.actor) ? R::ClassNameOf(h.actor) : std::wstring(L"?");
+    return hit;
+}
+
+// ---- the copy ----
+bool ActorLive() { return g_c.actor && R::IsLiveByIndex(g_c.actor, g_c.actorIdx); }
+
+void* SkelComp(void* actor) {
+    const int32_t off = actor ? R::FindPropertyOffset(R::ClassOf(actor), L"SkeletalMeshComponent") : -1;
+    if (off < 0) return nullptr;
+    void* c = *reinterpret_cast<void* const*>(static_cast<const uint8_t*>(actor) + off);
+    return c && R::IsLive(c) ? c : nullptr;
+}
+
+void LoadAnim() {
+    if (g_animLoaded) return;
+    g_animLoaded = true;
+    void* a = ue_wrap::asset_load::LoadObjectByPath(kWalkPath);
+    if (!a || !R::IsLive(a)) {
+        UE_LOGW("roach_entity: his walk %ls did not load -- he slides in his rest pose", kWalkPath);
+        return;
+    }
+    g_animPin.Pin(a);
+    g_anim = a;
+    g_animIdx = R::InternalIndexOf(a);
+}
+
+bool PlayWalk() {
+    if (!g_c.comp || !ActorLive() || !g_anim || !R::IsLiveByIndex(g_anim, g_animIdx)) return false;
+    static void* s_fn = nullptr;
+    if (!s_fn) {
+        if (void* cls = R::FindClass(L"SkeletalMeshComponent")) s_fn = R::FindFunction(cls, L"PlayAnimation");
+    }
+    if (!s_fn) return false;
+    ue_wrap::ParamFrame f(s_fn);
+    if (!f.valid() || !f.Set<void*>(L"NewAnimToPlay", g_anim)) return false;
+    f.Set<bool>(L"bLooping", true);
+    g_c.shownRate = -1.f;
+    return ue_wrap::Call(g_c.comp, f);
+}
+
+void SetRate(float rate) {
+    if (!g_c.comp || !ActorLive()) return;
+    static void* s_fn = nullptr;
+    if (!s_fn) {
+        if (void* cls = R::FindClass(L"SkeletalMeshComponent")) s_fn = R::FindFunction(cls, L"SetPlayRate");
+    }
+    if (!s_fn) return;
+    ue_wrap::ParamFrame r(s_fn);
+    if (r.valid() && r.Set<float>(L"Rate", rate) && ue_wrap::Call(g_c.comp, r)) g_c.shownRate = rate;
+}
+
+void PlaceActor(const Pt& feet, float yaw) {
+    if (!ActorLive()) return;
+    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z});
+    E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+}
+
+void ApplyScale() {
+    if (!ActorLive()) return;
+    const float s = std::max(g_c.scale * g_c.shownShare, 0.02f);
+    E::SetActorScale3D(g_c.actor, ue_wrap::FVector{s, s, s});
+}
+
+void SpawnCopy(const Pt& feet) {
+    if (ActorLive() || g_c.spawnTried) return;
+    const int64_t now = NowMs();
+    if (now < g_c.nextSpawnAt) return;
+    g_c.nextSpawnAt = now + 2000;
+    void* mesh = ue_wrap::asset_load::LoadObjectByPath(kMeshPath);
+    if (!mesh || R::ClassNameOf(mesh) != L"SkeletalMesh") {
+        g_c.spawnTried = true;
+        UE_LOGW("roach_entity: his mesh %ls did not load -- roach.pak is missing; the visit runs unseen", kMeshPath);
+        return;
+    }
+    g_meshPin.Pin(mesh);
+    void* cls = R::FindClass(L"SkeletalMeshActor");
+    void* actor = cls ? E::SpawnActor(cls, ue_wrap::FVector{feet.x, feet.y, feet.z}) : nullptr;
+    void* comp = actor ? SkelComp(actor) : nullptr;
+    if (!actor || !comp || !E::SetSkeletalMesh(comp, mesh)) {
+        UE_LOGW("roach_entity: his copy was not made (class %p actor %p component %p)", cls, actor, comp);
+        if (actor) E::DestroyActor(actor);
+        return;
+    }
+    g_c.actor = actor;
+    g_c.actorIdx = R::InternalIndexOf(actor);
+    g_c.comp = comp;
+    E::SetActorEnableCollision(actor, false);   // a crawler you walk through; blows are judged by reach
+    LoadAnim();
+    g_c.shownLoop = 0xFF;
+    g_c.played = false;
+    ApplyScale();
+    PlaceActor(feet, g_c.yaw);
+    coop::visitor_light::Attach(actor, comp, kChestAboveFeet * g_c.scale, 0.f, g_c.scale, kYawOffset);
+    // The game's event state (Kam 12-13 "the game's event music"): the game's own track plays (trackOff false).
+    g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, false, actor);
+    UE_LOGI("roach_entity: his copy stands (%p) at scale %.2f (%.0f cm long, %.0f wide), event state set %d", actor,
+            g_c.scale, kMeshLengthCm * g_c.scale, kMeshWidthCm * g_c.scale, g_c.eventSet ? 1 : 0);
+}
+
+void StopSounds() {
+    HV::WorldStop(kLoopChannel);
+    g_c.shownLoop = 0xFF;
+}
+
+void BeginLocal(const Pt& feet, uint32_t eventMs, float scale) {
+    if (g_c.active) return;
+    g_c = Copy{};
+    g_c.active = true;
+    g_c.startAt = NowMs() - static_cast<int64_t>(eventMs);
+    g_c.pos = g_c.target = feet;
+    g_c.scale = scale;
+    SpawnCopy(feet);
+    HV::WorldWarm(kClipName);
+    UE_LOGI("roach_entity: the visit began here at %u ms of its clock", eventMs);
+}
+
+void EndLocal(const char* why) {
+    if (!g_c.active) return;
+    StopSounds();
+    const bool eventCleared = ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, false, g_c.actor);
+    if (ActorLive()) E::DestroyActor(g_c.actor);
+    UE_LOGI("roach_entity: the visit ended here (%s), event state cleared %d", why, eventCleared ? 1 : 0);
+    g_c = Copy{};
+}
+
+// ---- his sounds (every peer) ----
+void TickLoop() {
+    const int64_t now = NowMs();
+    const uint8_t want = (g_c.phase == kPhDead || g_c.phase == kPhEnded || g_c.poofed) ? kLoopNone : g_c.loop;
+    const Pt at = Middle();
+    // a loop changes only once the new one has held 400 ms (walk and idle flip at a stop-start; an end is at once)
+    if (want != g_c.wantLoop) { g_c.wantLoop = want; g_c.wantSince = now; }
+    const bool settled = want == kLoopNone || g_c.shownLoop == 0xFF || now - g_c.wantSince >= 400;
+    if (!settled) {
+        if (g_c.shownLoop != kLoopNone && g_c.shownLoop != 0xFF) HV::WorldMove(kLoopChannel, at.x, at.y, at.z);
+        return;
+    }
+    if (want != g_c.shownLoop || (want == kLoopWalk && now - g_c.loopAt > kWalkRepickMs)) {
+        if (want == kLoopNone) {
+            HV::WorldStop(kLoopChannel);
+            g_c.shownLoop = want;
+            return;
+        }
+        HV::WorldWarm(kClipName);
+        const HV::Event e = want == kLoopWalk ? HV::Event::Walk : want == kLoopIdle ? HV::Event::Idle : HV::Event::Eat;
+        int pick = 0;
+        if (want == kLoopWalk) {   // walk0 is the main loop; walk1/2 mixed in
+            const unsigned r = g_rng() % 10u;
+            pick = r < 6 ? 0 : r < 8 ? 1 : 2;
+            if (pick >= HV::WorldClipCount(kClipName, e)) pick = 0;
+        }
+        const int take = HV::WorldPlay(kLoopChannel, kClipName, e, pick, false, at.x, at.y, at.z, kLoopGain, 0);
+        if (take < 0) return;   // warming: tried again next tick
+        HV::WorldRange(kLoopChannel, kLoopRangeCm);
+        g_c.shownLoop = want;
+        g_c.loopAt = now;
+        return;
+    }
+    if (want != kLoopNone) HV::WorldMove(kLoopChannel, at.x, at.y, at.z);
+}
+
+void PlayShot(uint8_t shot) {
+    const Pt at = Middle();
+    HV::WorldWarm(kClipName);
+    int take = -1;
+    switch (shot) {
+    case kShotAppear:   // heard by everyone, wherever they are (Kam 12-13)
+        take = HV::WorldPlay(kAppearChannel, kClipName, HV::Event::Appear, -1, true, at.x, at.y, at.z, kAppearGain, 0);
+        break;
+    case kShotBark:
+        take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::Bark, -1, false, at.x, at.y, at.z, kShotGain, 0);
+        break;
+    case kShotAttack:
+        take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::Attack, -1, false, at.x, at.y, at.z, kShotGain, 0);
+        break;
+    case kShotHurt:
+        take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::WHurt, -1, false, at.x, at.y, at.z, kShotGain, 0);
+        break;
+    case kShotDeath:
+        take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::WDeath, -1, false, at.x, at.y, at.z, kShotGain, 0);
+        if (take < 0)   // no roach.death1.wav: a hurt clip stands in
+            take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::WHurt, -1, false, at.x, at.y, at.z, kShotGain, 0);
+        break;
+    default:
+        return;
+    }
+    if (take >= 0 && shot != kShotAppear) HV::WorldRange(kShotChannel, kShotRangeCm);
+    UE_LOGI("roach_entity: sound %u %s", static_cast<unsigned>(shot), take >= 0 ? "plays" : "did NOT play (no clip, or not warm)");
+}
+
+// The host's one-shot: played here, and its kind and count ride the next pose to every client.
+void HostShot(uint8_t shot) {
+    g_c.shot = shot;
+    ++g_c.shotSeq;
+    g_c.shownShotSeq = g_c.shotSeq;
+    g_c.lastPoseAt = 0;   // sent at once
+    PlayShot(shot);
+}
+
+// Every peer, the end (leaving or death): the copy shrinks to nothing on the host's event clock, then a poof.
+void TickVanish() {
+    if ((g_c.phase != kPhLeave && g_c.phase != kPhDead) || g_c.endAt < 0) return;
+    const int64_t in = EventMs() - g_c.endAt;
+    const int64_t gone = g_c.phase == kPhDead ? kDeathGoneMs : kLeaveGoneMs;
+    float share = 1.f;
+    if (in >= gone) share = 0.f;
+    else if (in > 0) share = 1.f - Smooth01(static_cast<float>(in) / static_cast<float>(gone));
+    if (!ActorLive()) return;
+    if (std::fabs(share - g_c.shownShare) > 0.01f || (share <= 0.f && g_c.shownShare > 0.f)) {
+        g_c.shownShare = share;
+        ApplyScale();
+        coop::visitor_light::SetShare(g_c.actor, share);
+    }
+    if (share <= 0.f && !g_c.poofed) {
+        g_c.poofed = true;
+        E::SetActorHiddenInGame(g_c.actor, true);
+        const bool fx = coop::jack_actors::Emit(kPoofFx, ue_wrap::FVector{g_c.pos.x, g_c.pos.y, g_c.pos.z + 40.f},
+                                                0.6f * g_c.scale);
+        UE_LOGI("roach_entity: he is gone (%s), poof %d", g_c.phase == kPhDead ? "dead" : "crawled off", fx ? 1 : 0);
+    }
+}
+
+void TickCopy(int64_t dtMs, bool host) {
+    if (!g_c.active) return;
+    coop::visitor_light::Tick();
+    if (!ActorLive() && g_c.actor) {
+        UE_LOGW("roach_entity: his copy is gone from the world -- made again once a player stands in one");
+        g_c.actor = nullptr;
+        g_c.comp = nullptr;
+        g_c.eventSet = false;
+        g_c.spawnTried = false;
+        g_c.nextSpawnAt = 0;
+    }
+    if (!host) {
+        const float lead = g_c.cueAt != 0 ? static_cast<float>(std::min<int64_t>(NowMs() - g_c.cueAt, 200)) / 1000.f : 0.f;
+        const Pt aim{g_c.target.x + g_c.vel.x * lead, g_c.target.y + g_c.vel.y * lead, g_c.target.z + g_c.vel.z * lead};
+        const float d = Dist3D(aim, g_c.pos);
+        const float k = d > 1500.f ? 1.f : std::min(1.f, static_cast<float>(dtMs) / 1000.f * 12.f);
+        g_c.pos.x += (aim.x - g_c.pos.x) * k;
+        g_c.pos.y += (aim.y - g_c.pos.y) * k;
+        g_c.pos.z += (aim.z - g_c.pos.z) * k;
+        const float dy = std::fmod(g_c.targetYaw - g_c.yaw + 540.f, 360.f) - 180.f;
+        g_c.yaw += dy * k;
+        if (g_c.shotSeq != g_c.shownShotSeq) {
+            g_c.shownShotSeq = g_c.shotSeq;
+            if (g_c.shotSeqSeen) PlayShot(g_c.shot);   // the first cue a joiner sees is history, not news
+        }
+        g_c.shotSeqSeen = true;
+    }
+    TickVanish();
+    PlaceActor(g_c.pos, g_c.yaw);
+    if (!g_c.played && ActorLive()) g_c.played = PlayWalk();
+    const int64_t now = NowMs();
+    if (ActorLive() && now - g_c.lastRateAt >= 150) {
+        g_c.lastRateAt = now;
+        if (std::fabs(g_c.rate - g_c.shownRate) > 0.04f) SetRate(g_c.rate);
+    }
+    TickLoop();
+}
+
+// ---- the wire ----
+uint8_t PackClip() {
+    const int q = std::clamp(static_cast<int>(std::lround(g_c.rate * 16.f)), 0, 63);
+    return static_cast<uint8_t>((g_c.loop & 3) | (q << 2));
+}
+
+N::StoryEventPayload PoseNow(uint8_t op) {
+    N::StoryEventPayload p{};
+    p.event = N::kStoryEventRoach;
+    p.op = op;
+    p.phase = g_c.phase;
+    p.clip = PackClip();
+    p.clipSeq = 0;
+    p.scene = g_c.shot;
+    p.order = g_c.shotSeq;
+    p.speaker = static_cast<uint8_t>(std::clamp(static_cast<int>(std::lround(g_c.scale * 100.f)), 1, 255));
+    p.eventMs = static_cast<uint32_t>(std::max<int64_t>(0, EventMs()));
+    p.x = g_c.pos.x;
+    p.y = g_c.pos.y;
+    p.z = g_c.pos.z;
+    p.yaw = g_c.yaw;
+    return p;
+}
+
+void Send(const N::StoryEventPayload& p, int onlySlot = -1) {
+    auto* s = Sess();
+    if (!s || !s->connected()) return;
+    if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::StoryEvent, &p, sizeof(p));
+    else s->SendReliable(N::ReliableKind::StoryEvent, &p, sizeof(p));
+}
+
+// ---- the per-save days file: "<save slot>\t<death day>\t<last half he came>" (majin_buu's shape) ----
+std::wstring DaysFile() {
+    const std::wstring dir = ue_wrap::paths::ModDataDir();
+    return dir.empty() ? std::wstring() : dir + L"\\roach_days.txt";
+}
+std::vector<std::string> ReadDayLines() {
+    std::vector<std::string> lines;
+    const std::wstring path = DaysFile();
+    if (path.empty()) return lines;
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    std::string line;
+    while (in && std::getline(in, line)) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!line.empty()) lines.push_back(line);
+    }
+    return lines;
+}
+void LoadDays() {
+    g_daysRead = true;
+    g_deathDay = -1000;
+    g_lastHalf = -1000;
+    const std::wstring& slot = coop::save_transfer::HostSlot();
+    if (slot.empty()) return;
+    const std::string key = coop::text::ToUtf8(slot) + "\t";
+    for (const std::string& l : ReadDayLines()) {
+        if (l.compare(0, key.size(), key) != 0) continue;
+        const char* p = l.c_str() + key.size();
+        char* e = nullptr;
+        g_deathDay = static_cast<int>(std::strtol(p, &e, 10));
+        if (e && *e == '\t') g_lastHalf = static_cast<int>(std::strtol(e + 1, nullptr, 10));
+    }
+    UE_LOGI("roach_entity: this save's record -- died on day %d, last came in half %d", g_deathDay, g_lastHalf);
+}
+void StoreDays() {
+    const std::wstring& slot = coop::save_transfer::HostSlot();
+    const std::wstring path = DaysFile();
+    if (slot.empty() || path.empty()) return;
+    const std::string key = coop::text::ToUtf8(slot) + "\t";
+    std::string bytes;
+    for (const std::string& l : ReadDayLines())
+        if (l.compare(0, key.size(), key) != 0) bytes += l + "\n";
+    bytes += key + std::to_string(g_deathDay) + "\t" + std::to_string(g_lastHalf) + "\n";
+    const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
+                                                                 coop::atomic_file::Mode::Replace,
+                                                                 coop::atomic_file::Sync::ToDisk);
+    if (!r.ok()) UE_LOGW("roach_entity: his days were not kept on disk (%s)", coop::atomic_file::Describe(r).c_str());
+}
+
+int ReadDay(int* hourOut) {
+    int32_t h = 0, m = 0, d = 0;
+    if (ue_wrap::daynightcycle::ReadTimeZ(h, m, d) || ue_wrap::daynightcycle::ReadSavedTime(h, m, d)) {
+        if (hourOut) *hourOut = h;
+        return d;
+    }
+    return -1;
+}
+// The 12 h half a time falls in: day d's day is 2d (06:00-17:59), its night 2d+1 (18:00 to the next 05:59).
+int HalfOf(int day, int hour) {
+    if (hour < 6) return 2 * (day - 1) + 1;
+    return hour < 18 ? 2 * day : 2 * day + 1;
+}
+
+// ---- the host's run ----
+
+float TurnToward(float yaw, float want, int64_t dtMs) {
+    const float d = std::fmod(want - yaw + 540.f, 360.f) - 180.f;
+    const float step = kTurnDegS * static_cast<float>(dtMs) / 1000.f;
+    return std::fabs(d) <= step ? want : yaw + (d > 0 ? step : -step);
+}
+
+bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
+    out.clear();
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    std::vector<ue_wrap::FVector> pts;
+    const ue_wrap::FVector a{g_c.pos.x, g_c.pos.y, g_c.pos.z}, b{goal.x, goal.y, goal.z};
+    bool ok = E::FindNavPath(ctx, a, b, pts);
+    if (!ok) {
+        const ue_wrap::FVector ext{150.f, 150.f, 300.f};
+        ue_wrap::FVector a2 = a, b2 = b;
+        const bool pa = E::ProjectToNav(ctx, a, ext, &a2), pb = E::ProjectToNav(ctx, b, ext, &b2);
+        if (pa || pb) ok = E::FindNavPath(ctx, a2, b2, pts);
+    }
+    if (!ok || pts.size() < 2) return false;
+    out = std::move(pts);
+    return true;
+}
+
+bool OnNav(const Pt& p, Pt& out, float ext = 600.f) {
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    ue_wrap::FVector q{};
+    if (!E::ProjectToNav(ctx, ue_wrap::FVector{p.x, p.y, p.z}, ue_wrap::FVector{ext, ext, 3000.f}, &q)) return false;
+    out = {q.X, q.Y, q.Z};
+    return true;
+}
+
+enum class Walk { kMoving, kArrived, kBlocked, kNoPath };
+
+// HOST: one step toward `goal` at `speed` along the NavMesh (straight on when there is no path and `straight`). A
+// solid thing just ahead (a closed door, a wall the path cuts) is kBlocked, and he does not step into it.
+Walk WalkTo(const Pt& goal, float speed, int64_t dtMs, float arriveCm, bool straight) {
+    const int64_t ms = EventMs();
+    if (Dist2D(g_c.pos, goal) <= arriveCm && std::fabs(g_c.pos.z - goal.z) < 250.f) return Walk::kArrived;
+    if (g_r.pathAt == 0 || ms - g_r.pathAt > kRepathMs || Dist2D(goal, g_r.pathGoal) > 200.f) {
+        g_r.pathAt = ms;
+        g_r.pathGoal = goal;
+        g_r.pathIdx = 1;
+        g_r.havePath = NavPathTo(goal, g_r.path);
+    }
+    if (!g_r.havePath && !straight) return Walk::kNoPath;
+    Pt next = goal;
+    while (g_r.havePath && g_r.pathIdx < g_r.path.size() &&
+           Dist2D(g_c.pos, Pt{g_r.path[g_r.pathIdx].X, g_r.path[g_r.pathIdx].Y, 0.f}) < 40.f)
+        ++g_r.pathIdx;
+    if (g_r.havePath && g_r.pathIdx < g_r.path.size())
+        next = {g_r.path[g_r.pathIdx].X, g_r.path[g_r.pathIdx].Y, g_r.path[g_r.pathIdx].Z};
+    const float dn = Dist2D(g_c.pos, next);
+    if (dn > 0.1f && ms >= g_r.nextBlockLook) {
+        g_r.nextBlockLook = ms + kBlockLookMs;
+        const float look = std::min(dn, HalfLength() + 50.f);
+        const float lift = 35.f * g_c.scale;
+        const Pt from{g_c.pos.x, g_c.pos.y, g_c.pos.z + lift};
+        const Pt to{g_c.pos.x + (next.x - g_c.pos.x) * look / dn, g_c.pos.y + (next.y - g_c.pos.y) * look / dn,
+                    std::max(g_c.pos.z, next.z) + lift};
+        std::wstring what;
+        if (Blocked(from, to, &what)) {
+            g_r.speed = 0.f;
+            static int s_said = 0;
+            if (s_said < 12) { ++s_said; UE_LOGI("roach_entity: his way is shut ahead (%ls)", what.c_str()); }
+            return Walk::kBlocked;
+        }
+    }
+    const float step = speed * static_cast<float>(dtMs) / 1000.f;
+    if (dn > 0.1f) {
+        const float m = std::min(dn, step);
+        g_c.pos.x += (next.x - g_c.pos.x) * m / dn;
+        g_c.pos.y += (next.y - g_c.pos.y) * m / dn;
+        g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, next), dtMs);
+    }
+    g_r.speed = dtMs > 0 ? std::min(dn, step) * 1000.f / static_cast<float>(dtMs) : 0.f;
+    Pt probe = g_c.pos;
+    probe.z = std::max(g_c.pos.z, next.z);
+    float z = 0.f;
+    if (GroundZ(probe, z)) g_c.pos.z = z;
+    else g_c.pos.z += (next.z - g_c.pos.z) * 0.2f;
+    return Walk::kMoving;
+}
+
+void ResetPath() { g_r.pathAt = 0; g_r.havePath = false; }
+
+void SetPhase(uint8_t ph, const char* why) {
+    if (g_c.phase == ph) return;
+    UE_LOGI("roach_entity: phase %u -> %u (%s, %lld ms in)", static_cast<unsigned>(g_c.phase), static_cast<unsigned>(ph),
+            why, static_cast<long long>(EventMs()));
+    g_c.phase = ph;
+    g_c.lastPoseAt = 0;
+    ResetPath();
+}
+
+// HOST: the nearest living player he can see (within kSeeCm, nothing solid between), or -1.
+int SeenPlayer(Target& out) {
+    float best = kSeeCm;
+    int slot = -1;
+    const Pt eye{g_c.pos.x, g_c.pos.y, g_c.pos.z + 50.f * g_c.scale};
+    for (const Target& t : LivePlayers()) {
+        const float d = Dist2D(t.at, g_c.pos);
+        if (d > best || std::fabs(t.at.z - g_c.pos.z) > kSeeDzCm) continue;
+        if (Blocked(eye, Pt{t.at.x, t.at.y, t.at.z + 50.f})) continue;
+        best = d;
+        out = t;
+        slot = t.slot;
+    }
+    return slot;
+}
+
+// HOST: his bite on `t`: a light punch for a tenth of its own max health, never a kill, on its own machine.
+void Bite(const Target& t) {
+    float dx = t.at.x - g_c.pos.x, dy = t.at.y - g_c.pos.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len > 1.f) { dx /= len; dy /= len; } else { dx = 1.f; dy = 0.f; }
+    const ue_wrap::FVector body{dx * 250.f, dy * 250.f, 120.f};
+    const ue_wrap::FVector bone{dx * 300.f, dy * 300.f, 150.f};
+    const ue_wrap::FVector at{t.at.x, t.at.y, t.at.z};
+    bool ok = false;
+    float dmg = 0.1f * kAssumedMaxHp;
+    if (t.local) {
+        float hp = 0.f, mx = 0.f;
+        if (LocalHealth(t.body, hp, mx)) dmg = std::max(0.f, std::min(0.1f * mx, hp - 1.f));   // never kills
+        ok = dmg > 0.f && E::InvokePunch(t.body, body, bone, L"lowlegs", dmg, at);
+    } else {
+        N::PlayerHitPayload p{};
+        p.verb = N::kPlayerHitVerbPunch;
+        p.bone = coop::player_hit::BoneIndex(L"lowlegs");
+        p.cue = N::kPlayerHitCueTenthMax;   // the victim's machine takes a tenth of its own max health
+        p.damage = dmg;
+        p.v0[0] = body.X; p.v0[1] = body.Y; p.v0[2] = body.Z;
+        p.v1[0] = bone.X; p.v1[1] = bone.Y; p.v1[2] = bone.Z;
+        p.v2[0] = at.X;   p.v2[1] = at.Y;   p.v2[2] = at.Z;
+        ok = coop::player_hit::Deliver(static_cast<uint8_t>(t.slot), p);
+    }
+    UE_LOGI("roach_entity: he bites slot %d (%s) for a tenth of its max health -- %s", t.slot,
+            t.local ? "the host" : "a client", ok ? "landed" : "NOT delivered (or 1 HP left)");
+}
+
+// ---- the mess (HOST) ----
+void* LoadClass(const wchar_t* path) {
+    void* c = ue_wrap::asset_load::LoadObjectByPath(path);
+    return c && R::IsLive(c) ? c : nullptr;
+}
+
+// A decal of `path`'s class flat on the floor at `at`, made here and on every client (spill_sync).
+bool DropGrime(const wchar_t* path, const Pt& at, float sizeScale) {
+    if (!GS::EnsureResolved()) return false;
+    void* cls = LoadClass(path);
+    if (!cls || !GS::IsDecalClass(cls)) {
+        static int s_said = 0;
+        if (s_said++ < 3) UE_LOGW("roach_entity: grime class %ls did not load", path);
+        return false;
+    }
+    float z = at.z;
+    GroundZ(at, z, 80.f, 200.f);
+    GS::Spill sp;
+    sp.className = R::ToString(R::NameOf(cls));   // the class's own name ("grime_poo_C")
+    sp.location = ue_wrap::FVector{at.x, at.y, z + 2.f};
+    sp.rotation = ue_wrap::FRotator{0.f, 0.f, 0.f};
+    const float s = sizeScale * Rand(0.8f, 1.2f);
+    sp.scale = ue_wrap::FVector{s, s, s};
+    sp.decalRotation = ue_wrap::FRotator{-90.f, Rand(0.f, 360.f), 0.f};   // projected straight down
+    sp.process = 100.f;   // as dirty as a decal gets
+    sp.type = static_cast<int32_t>(g_rng() % 3u);
+    void* d = GS::SpawnSpill(sp);
+    if (!d) return false;
+    const bool shared = coop::spill_sync::HostShare(d);
+    static int s_said = 0;
+    if (s_said++ < 6)
+        UE_LOGI("roach_entity: grime %ls at (%.0f, %.0f, %.0f)%s", sp.className.c_str(), at.x, at.y, z,
+                shared ? ", shared" : ", NOT shared (no session)");
+    return true;
+}
+
+void TickGrime() {
+    if (g_r.grimes >= kGrimeMax || !InBase(g_c.pos)) return;
+    if (g_r.haveLastGrime && Dist2D(g_r.lastGrime, g_c.pos) < kGrimeEveryCm) return;
+    g_r.lastGrime = g_c.pos;
+    g_r.haveLastGrime = true;
+    const Pt at{g_c.pos.x + Rand(-30.f, 30.f), g_c.pos.y + Rand(-30.f, 30.f), g_c.pos.z};
+    const wchar_t* path = kGrimePaths[g_rng() % (sizeof(kGrimePaths) / sizeof(kGrimePaths[0]))];
+    if (DropGrime(path, at, g_c.scale)) ++g_r.grimes;
+    else g_r.grimes += 3;   // a class that will not load is not tried every step
+}
+
+// His burst (Kam 12-13): gore clumps that land as the game's gore piles, blood and poo grime, and lots of small roaches.
+void Burst() {
+    const Pt at = g_c.pos;
+    int gore = 0;
+    if (void* cls = LoadClass(kGorePath)) {
+        for (int i = 0; i < kGoreChunks; ++i) {
+            const ue_wrap::FVector from{at.x + Rand(-40.f, 40.f) * g_c.scale, at.y + Rand(-40.f, 40.f) * g_c.scale,
+                                        at.z + 60.f + 15.f * static_cast<float>(i)};
+            void* b = E::SpawnActor(cls, from, false);
+            if (!b) continue;
+            ++gore;
+            if (void* root = E::RootComponentOf(b); root && E::IsComponentSimulatingPhysics(root)) {
+                const float a = Rand(0.f, 6.2831853f), v = Rand(150.f, 350.f);
+                E::SetComponentLinearVelocity(root, std::cos(a) * v, std::sin(a) * v, Rand(150.f, 350.f));
+            }
+        }
+    } else {
+        UE_LOGW("roach_entity: the gore clump %ls did not load -- only grime marks the burst", kGorePath);
+    }
+    int marks = 0;
+    for (int i = 0; i < 4; ++i) {
+        const Pt p{at.x + Rand(-90.f, 90.f) * g_c.scale, at.y + Rand(-90.f, 90.f) * g_c.scale, at.z};
+        if (DropGrime(i == 3 ? kGrimePaths[0] : kBloodPath, p, 1.3f * g_c.scale)) ++marks;
+    }
+    const int roaches = coop::roach_sync::AddRoachesAt(at.x, at.y, at.z + 5.f, kBurstRoaches, 300.f * g_c.scale, 1.f);
+    UE_LOGI("roach_entity: he bursts at (%.0f, %.0f, %.0f): %d gore clumps, %d grime marks, %d small roaches", at.x,
+            at.y, at.z, gore, marks, roaches);
+}
+
+// ---- food (majin_buu's walk) ----
+std::vector<void*> g_foodClasses;
+uint64_t g_foodClassVersion = ~uint64_t{0};
+void CollectFood(std::vector<void*>& out) {
+    struct Walk { void* world; std::vector<void*>* out; } walk{ue_wrap::world_identity::CurrentWorld(), &out};
+    if (!walk.world) return;
+    const uint64_t version = OI::ClassSetVersion();
+    if (version != g_foodClassVersion) {
+        g_foodClassVersion = version;
+        g_foodClasses.clear();
+        OI::ForEachClass([](void*, void* cls, void*) { if (F::IsFoodClass(cls)) g_foodClasses.push_back(cls); }, nullptr);
+    }
+    for (void* cls : g_foodClasses)
+        OI::ForEachInstance(
+            cls,
+            [](void* ctx, void* obj, int32_t) {
+                auto* w = static_cast<Walk*>(ctx);
+                if (ue_wrap::world_identity::WorldOf(obj) == w->world) w->out->push_back(obj);
+            },
+            &walk);
+}
+bool LooseFood(void* f) {
+    return f && R::IsLive(f) && !R::NameStartsWith(R::NameOf(f), L"Default__") && !coop::hand_item::IsHandAxisActor(f);
+}
+bool Edible(void* f) {
+    if (!LooseFood(f)) return false;
+    for (const auto& s : g_r.skipped)
+        if (s.first == f && R::IsLiveByIndex(f, s.second)) return false;
+    const Pt p = PlaceOf(f);
+    if (!std::isfinite(p.z) || p.z < kFoodZMin || p.z > kFoodZMax) return false;
+    for (const Box& b : kBaseBoxes)
+        if (p.x >= b.x0 - 60.f && p.x <= b.x1 + 60.f && p.y >= b.y0 - 60.f && p.y <= b.y1 + 60.f) return true;
+    return false;
+}
+bool NearestFood(void*& out) {
+    std::vector<void*> all;
+    CollectFood(all);
+    float best = 1e30f;
+    out = nullptr;
+    for (void* f : all) {
+        if (!Edible(f)) continue;
+        const float d = Dist2D(g_c.pos, PlaceOf(f)) + std::fabs(PlaceOf(f).z - g_c.pos.z) * 2.f;
+        if (d < best) { best = d; out = f; }
+    }
+    return out != nullptr;
+}
+void EatFood(void* f) {
+    if (!f || !R::IsLiveByIndex(f, g_r.foodIdx)) return;
+    const std::wstring cls = R::ClassNameOf(f);
+    coop::remote_prop::ReleaseAnyHandOn(f);
+    const bool gone = E::DestroyActor(f);
+    ++g_r.eaten;
+    UE_LOGI("roach_entity: he eats %ls (%d so far) -- %s", cls.c_str(), g_r.eaten, gone ? "gone" : "the destroy was REFUSED");
+}
+
+// The dirt score (HOST): spoiled food near the base, food on its last stage (half), the game's roaches.
+struct Dirt { int spoiled = 0, rotting = 0, roaches = -1; float score = 0.f; };
+Dirt MeasureDirt() {
+    Dirt d;
+    std::vector<void*> all;
+    CollectFood(all);
+    for (void* f : all) {
+        if (!LooseFood(f)) continue;
+        if (Dist2D(PlaceOf(f), kBaseCentre) > kDirtRadiusCm) continue;
+        F::Condition c;
+        if (!F::Read(f, c)) continue;
+        if (c.spoiled) ++d.spoiled;
+        else if (c.freshnessSteps <= 0) ++d.rotting;
+    }
+    d.roaches = coop::roach_sync::LiveCount();
+    d.score = kWeightSpoiled * static_cast<float>(d.spoiled) + kWeightRotting * static_cast<float>(d.rotting) +
+              kWeightRoach * static_cast<float>(std::max(d.roaches, 0));
+    return d;
+}
+
+// ---- the door fit (HOST) ----
+float FitScale() {
+    float minW = 1e30f, minH = 1e30f;
+    int n = 0;
+    for (void* d : R::FindObjectsByClass(L"door_C")) {
+        if (!d || !R::IsLive(d) || R::NameStartsWith(R::NameOf(d), L"Default__")) continue;
+        const Pt p = PlaceOf(d);
+        bool near = false;
+        for (const Box& b : kBaseBoxes)
+            if (p.x >= b.x0 - 300.f && p.x <= b.x1 + 300.f && p.y >= b.y0 - 300.f && p.y <= b.y1 + 300.f &&
+                p.z >= b.z0 - 200.f && p.z <= b.z1)
+                near = true;
+        if (!near) continue;
+        ue_wrap::FVector o{}, ext{};
+        if (!E::GetActorBounds(d, false, o, ext)) continue;
+        const float w = 2.f * std::max(ext.X, ext.Y), h = 2.f * ext.Z;
+        if (w < 60.f || w > 260.f || h < 150.f || h > 360.f) continue;   // not a person's door (a hatch, a gate)
+        ++n;
+        minW = std::min(minW, w);
+        minH = std::min(minH, h);
+    }
+    if (n == 0) { minW = kDoorFallbackW; minH = kDoorFallbackH; }
+    const float s = std::clamp(std::min((minW - kDoorMarginCm) / kMeshWidthCm, (minH - kDoorMarginCm) / kMeshHeightCm),
+                               kScaleMin, kScaleMax);
+    UE_LOGI("roach_entity: base doors measured: %d, narrowest %.0f cm wide, lowest %.0f cm tall%s -> scale %.2f: "
+            "%.0f cm long, %.0f wide, %.0f tall (margin %.0f cm); his clearance radius %.0f cm",
+            n, minW, minH, n == 0 ? " (none measured: the fallback)" : "", s, kMeshLengthCm * s, kMeshWidthCm * s,
+            kMeshHeightCm * s, kDoorMarginCm, 0.5f * kMeshWidthCm * s);
+    return s;
+}
+
+// ---- the blows (HOST) ----
+void Die(int slot);
+void HostDamage(int slot, float dmg, const char* why) {
+    if (!g_c.active || g_c.phase == kPhDead || g_c.phase == kPhEnded || g_c.phase == kPhNone) return;
+    if (!(dmg > 0.f) || !std::isfinite(dmg)) return;
+    dmg = std::min(dmg, kMaxBlow);
+    g_r.hp -= dmg;
+    UE_LOGI("roach_entity: hit by slot %d (%s, %.1f) -- %.1f / %.0f left", slot, why, static_cast<double>(dmg),
+            static_cast<double>(std::max(g_r.hp, 0.f)), static_cast<double>(kHp));
+    if (g_r.hp <= 0.f) { Die(slot); return; }
+    HostShot(kShotHurt);
+    // struck: he turns on the one who hit him
+    if (g_c.phase != kPhLeave && slot >= 0 && BodyOf(slot)) {
+        if (g_c.phase != kPhChase) g_r.backPhase = g_c.phase;
+        g_r.preySlot = slot;
+        g_r.preySeenAt = EventMs();
+        SetPhase(kPhChase, "struck");
+    }
+}
+
+void StartEnd(uint8_t phase, const char* why) {
+    g_c.phase = phase;
+    g_c.endAt = EventMs();
+    g_c.lastPoseAt = 0;
+    g_c.loop = kLoopNone;
+    Send(PoseNow(N::kStoryOpPose));
+    UE_LOGI("roach_entity: %s (%lld ms in)", why, static_cast<long long>(g_c.endAt));
+}
+
+void Die(int slot) {
+    g_c.rate = 0.f;
+    HostShot(kShotDeath);
+    StartEnd(kPhDead, "he dies");
+    Burst();
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    if (day >= 0) {
+        g_deathDay = day;
+        StoreDays();
+    }
+    UE_LOGI("roach_entity: killed by slot %d on day %d -- he cannot come again before day %d", slot, day,
+            day + kDeathLockDays);
+}
+
+void HostEnd(const char* why) {
+    g_c.phase = kPhEnded;
+    Send(PoseNow(N::kStoryOpEnd));
+    EndLocal(why);
+    g_r = Run{};
+}
+
+void StartLeave(const char* why) {
+    if (g_c.phase == kPhLeave || g_c.phase == kPhDead) return;
+    // away from the base's middle, through where he stands
+    float dx = g_c.pos.x - kBaseCentre.x, dy = g_c.pos.y - kBaseCentre.y;
+    const float len = std::sqrt(dx * dx + dy * dy);
+    if (len > 1.f) { dx /= len; dy /= len; } else { dx = 1.f; dy = 0.f; }
+    Pt goal{kBaseCentre.x + dx * 5000.f, kBaseCentre.y + dy * 5000.f, g_c.pos.z};
+    Pt onNav{};
+    if (OnNav(goal, onNav, 1500.f)) goal = onNav;
+    g_r.leaveGoal = goal;
+    g_r.leaveAt = EventMs();
+    SetPhase(kPhLeave, why);
+    UE_LOGI("roach_entity: he crawls off (%s)", why);
+}
+
+void HostRun(int64_t dtMs) {
+    const int64_t ms = EventMs();
+    g_r.speed = 0.f;
+    if (g_c.phase == kPhDead) {
+        if (ms - g_c.endAt >= kDeathEndMs) HostEnd("his body is gone");
+        return;
+    }
+    if (g_c.phase == kPhLeave && g_c.endAt >= 0) {
+        if (ms - g_c.endAt >= kLeaveEndMs) HostEnd("he crawled off");
+        return;
+    }
+    if (!std::isfinite(g_c.pos.z) || g_c.pos.z < kVoidZ) { StartEnd(kPhLeave, "he fell out of the world"); return; }
+    if (coop::perfect_cell::Active() || coop::majin_buu::Active()) { StartLeave("a bigger story came"); }
+    if (ms >= kVisitCapMs && g_c.phase != kPhLeave) StartLeave("his time is up");
+
+    // sight: a player he sees is barked at and chased (not while leaving)
+    if (g_c.phase != kPhLeave && ms >= g_r.nextSee) {
+        g_r.nextSee = ms + kSeeEveryMs;
+        Target t;
+        const int seen = SeenPlayer(t);
+        if (seen >= 0) {
+            if (g_c.phase != kPhChase) {
+                g_r.backPhase = g_c.phase;
+                g_r.preySlot = seen;
+                HostShot(kShotBark);
+                SetPhase(kPhChase, "he sees a player");
+                UE_LOGI("roach_entity: he sees slot %d -- the chase", seen);
+            }
+            if (seen == g_r.preySlot) g_r.preySeenAt = ms;
+        }
+    }
+
+    g_c.loop = kLoopWalk;
+    switch (g_c.phase) {
+    case kPhSeek: {
+        if (InBase(g_c.pos)) {
+            g_r.insideSince = ms;
+            g_r.insideBusyAt = ms;
+            SetPhase(kPhInside, "he got in");
+            break;
+        }
+        if (ms >= kSeekMs) { StartLeave("no way in"); break; }
+        if (ms >= g_r.shutUntil) {   // the way in: a NavMesh path to the lobby, nothing solid straight ahead
+            const Walk w = WalkTo(kLobby, kSpeedSeek, dtMs, 80.f, false);
+            if (w == Walk::kMoving || w == Walk::kArrived) break;
+            g_r.shutUntil = ms + kDoorShutMs;
+            UE_LOGI("roach_entity: no way in (%s) -- he crawls round the base", w == Walk::kNoPath ? "no path" : "shut");
+            ResetPath();
+        }
+        // round the base, a ring of NavMesh points, a pause at each
+        if (ms < g_r.wanderPauseUntil) { g_c.loop = kLoopIdle; break; }
+        if (g_r.wander < 0) g_r.wander = static_cast<int>(g_rng() % kWanderPoints);
+        const float a = 6.2831853f * static_cast<float>(g_r.wander) / kWanderPoints;
+        Pt p{kBaseCentre.x + std::cos(a) * kWanderRingCm, kBaseCentre.y + std::sin(a) * kWanderRingCm, g_c.pos.z};
+        OnNav(p, p);
+        const Walk w = WalkTo(p, kSpeedSeek, dtMs, 150.f, false);
+        if (w != Walk::kMoving) {
+            g_r.wander = (g_r.wander + 1) % kWanderPoints;
+            g_r.wanderPauseUntil = ms + 2000;
+            ResetPath();
+        }
+        break;
+    }
+    case kPhChase: {
+        Target prey;
+        bool have = false;
+        for (const Target& t : LivePlayers())
+            if (t.slot == g_r.preySlot) { prey = t; have = true; }
+        if (!have || ms - g_r.preySeenAt > kLoseMs) {
+            const bool inside = InBase(g_c.pos) || g_r.backPhase == kPhInside;
+            SetPhase(inside ? static_cast<uint8_t>(kPhInside) : static_cast<uint8_t>(kPhSeek),
+                     have ? "he lost sight of his prey" : "his prey is gone");
+            if (g_c.phase == kPhInside) g_r.insideBusyAt = ms;
+            break;
+        }
+        Pt feet = prey.at;
+        float fz = 0.f;
+        if (GroundZ(prey.at, fz)) feet.z = fz;
+        else feet.z -= 90.f;
+        const float reach = HalfLength() + kBiteReachCm;
+        if (Dist2D(g_c.pos, feet) <= reach && std::fabs(g_c.pos.z - feet.z) <= kBiteDzCm) {
+            g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, feet), dtMs);
+            g_c.loop = kLoopIdle;
+            if (ms - g_r.biteAt >= kBiteEveryMs) {
+                g_r.biteAt = ms;
+                g_r.biteShowUntil = ms + 400;
+                HostShot(kShotAttack);
+                Bite(prey);
+            }
+            break;
+        }
+        WalkTo(feet, kSpeedChase, dtMs, reach * 0.8f, true);
+        break;
+    }
+    case kPhInside: {
+        TickGrime();
+        if (g_r.food) {
+            if (!R::IsLiveByIndex(g_r.food, g_r.foodIdx) || !Edible(g_r.food)) { g_r.food = nullptr; break; }
+            const Pt fp = PlaceOf(g_r.food);
+            if (g_r.eatUntil > 0) {
+                g_c.loop = kLoopEat;
+                g_r.insideBusyAt = ms;
+                if (ms >= g_r.eatUntil) {
+                    EatFood(g_r.food);
+                    g_r.food = nullptr;
+                    g_r.eatUntil = 0;
+                }
+                break;
+            }
+            const Walk w = WalkTo(fp, kSpeedInside, dtMs, HalfLength() + kEatReachCm, false);
+            if (w == Walk::kArrived) {
+                g_c.yaw = YawTo(g_c.pos, fp);
+                g_r.eatUntil = ms + kEatMs;
+            } else if (w != Walk::kMoving) {
+                if (g_r.skipped.size() < 64) g_r.skipped.push_back({g_r.food, g_r.foodIdx});
+                g_r.food = nullptr;
+            }
+            break;
+        }
+        void* f = nullptr;
+        if (NearestFood(f)) {
+            g_r.food = f;
+            g_r.foodIdx = R::InternalIndexOf(f);
+            g_r.insideBusyAt = ms;
+            UE_LOGI("roach_entity: he goes for %ls", R::ClassNameOf(f).c_str());
+            ResetPath();
+            break;
+        }
+        if (ms - g_r.insideBusyAt > kInsideIdleMs) { StartLeave("no food left inside"); break; }
+        // nothing to eat: scuttle round the lobby
+        if (ms < g_r.wanderPauseUntil) { g_c.loop = kLoopIdle; break; }
+        const Box& b = kBaseBoxes[g_rng() % 2u];
+        if (g_r.wander < 100) g_r.wander = 100;
+        static Pt s_to{};
+        if (g_r.wander == 100) {
+            s_to = {Rand(b.x0 + 100.f, b.x1 - 100.f), Rand(b.y0 + 100.f, b.y1 - 100.f), g_c.pos.z};
+            g_r.wander = 101;
+        }
+        if (WalkTo(s_to, kSpeedInside, dtMs, 120.f, false) != Walk::kMoving) {
+            g_r.wander = 100;
+            g_r.wanderPauseUntil = ms + 2500;
+        }
+        break;
+    }
+    case kPhLeave: {
+        const Walk w = WalkTo(g_r.leaveGoal, kSpeedLeave, dtMs, 150.f, true);
+        if (w == Walk::kArrived || w == Walk::kBlocked || ms - g_r.leaveAt >= kLeaveFadeAtMs) {
+            g_c.loop = kLoopNone;
+            StartEnd(kPhLeave, "he fades away");
+        }
+        break;
+    }
+    default:
+        break;
+    }
+    // his clip's rate follows his speed; a bite is a quick flurry, eating a chew, standing a twitch
+    if (ms < g_r.biteShowUntil) g_c.rate = kRateBite;
+    else if (g_c.loop == kLoopEat) g_c.rate = kRateEat;
+    else if (g_r.speed > 5.f) g_c.rate = std::clamp(g_r.speed / (kStrideCmS * g_c.scale), kRateIdle, kRateMax);
+    else { g_c.rate = kRateIdle; if (g_c.loop == kLoopWalk) g_c.loop = kLoopIdle; }
+}
+
+// HOST: where he appears -- on the NavMesh kSpawnMinCm..kSpawnMaxCm from the base's middle, outside it, out of every
+// player's sight when it can be (flight23_entity's SpawnPoint).
+bool SpawnPoint(Pt& out) {
+    const std::vector<Target> players = LivePlayers();
+    bool haveAny = false;
+    for (int i = 0; i < kSpawnTries; ++i) {
+        const float a = Rand(0.f, 6.2831853f);
+        const float r = Rand(kSpawnMinCm, kSpawnMaxCm);
+        Pt p{kBaseCentre.x + std::cos(a) * r, kBaseCentre.y + std::sin(a) * r, kBaseCentre.z};
+        if (!OnNav(p, p)) continue;
+        if (InBase(p)) continue;
+        float z = 0.f;
+        if (GroundZ(p, z, 300.f, 600.f)) p.z = z;
+        bool seen = false;
+        for (const Target& t : players) {
+            if (Dist2D(t.at, p) < 1200.f) { seen = true; break; }
+            if (!Blocked(Pt{t.at.x, t.at.y, t.at.z + 60.f}, Pt{p.x, p.y, p.z + 50.f})) { seen = true; break; }
+        }
+        if (!seen) {
+            out = p;
+            UE_LOGI("roach_entity: he appears out of sight %.0f m from the base (try %d)", static_cast<double>(r / 100.f), i + 1);
+            return true;
+        }
+        if (!haveAny) { out = p; haveAny = true; }
+    }
+    if (haveAny) UE_LOGW("roach_entity: no hidden spot outside the base -- he appears in sight");
+    return haveAny;
+}
+
+void HostStart(const char* why) {
+    if (g_c.active || LivePlayers().empty()) return;
+    Pt spot{};
+    if (!SpawnPoint(spot)) {
+        UE_LOGW("roach_entity: no NavMesh spot outside the base -- not this time (%s)", why);
+        return;
+    }
+    const float scale = FitScale();
+    BeginLocal(spot, 0, scale);
+    g_r = Run{};
+    g_c.phase = kPhSeek;
+    g_c.yaw = YawTo(spot, kBaseCentre);
+    g_c.loop = kLoopIdle;
+    HostShot(kShotAppear);
+    Send(PoseNow(N::kStoryOpStart));
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    if (day >= 0 && hour >= 0) {
+        g_lastHalf = HalfOf(day, hour);
+        StoreDays();
+    }
+    UE_LOGI("roach_entity: the Big Roach comes (%s) at (%.0f, %.0f, %.0f)", why, spot.x, spot.y, spot.z);
+}
+
+// ---- the trigger (host) ----
+void TrackWorld(int64_t now) {
+    if (!coop::players::Registry::Get().Local()) {
+        if (g_noLocalSince == 0) g_noLocalSince = now;
+        if (now - g_noLocalSince > 5000) g_worldIn = false;
+        return;
+    }
+    g_noLocalSince = 0;
+    const uint32_t serial = coop::save_transfer::HostSlotSerial();
+    if (g_worldIn && serial == g_worldSerial) return;
+    g_worldIn = true;
+    g_worldSerial = serial;
+    g_worldInAt = now;
+    g_testDone = false;
+    g_daysRead = false;
+}
+
+bool OtherStoryOn() {
+    return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
+           coop::teto_visit::Active() || coop::yamcha_visit::Active() || coop::flight23_entity::Active() ||
+           HV::StoryActive() || coop::jack_calls::HostCallBusy();
+}
+
+void PollTest(int64_t now) {
+    if (g_testEnv < 0) {
+        char* v = nullptr;
+        size_t n = 0;
+        g_testEnv = (_dupenv_s(&v, &n, "VOTVCOOP_ROACH_TEST") == 0 && v && v[0] == '1') ? 1 : 0;
+        std::free(v);
+        if (g_testEnv) UE_LOGI("roach_entity: VOTVCOOP_ROACH_TEST=1 -- he comes %lld s after a world loads",
+                               static_cast<long long>(kTestAfterMs / 1000));
+    }
+    if (!g_testEnv || !g_worldIn || g_testDone || now - g_worldInAt < kTestAfterMs) return;
+    if (coop::perfect_cell::Active() || coop::majin_buu::Active() || coop::jack_calls::HostCallBusy()) return;
+    g_testDone = true;
+    HostStart("VOTVCOOP_ROACH_TEST");
+}
+
+// The dirt check (Kam 12-13: "a Natural Consequence for being dirty"): measured and logged every kPollMs; a clean base
+// never gets him, a dirtier one a bigger chance each check, at most once a game half, never inside the death lockout.
+void PollDirt() {
+    if (!g_worldIn) return;
+    if (!g_daysRead) LoadDays();
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    if (day < 0 || hour < 0) return;
+    const Dirt d = MeasureDirt();
+    const int half = HalfOf(day, hour);
+    const bool locked = day < g_deathDay + kDeathLockDays;
+    const bool cameThisHalf = half == g_lastHalf;
+    float chance = 0.f;
+    if (d.score >= kDirtMin)
+        chance = kChanceMin + (kChanceMax - kChanceMin) * std::clamp((d.score - kDirtMin) / kDirtSpan, 0.f, 1.f);
+    const char* gate = d.score < kDirtMin ? "clean enough" : locked ? "killed lately" : cameThisHalf ? "came this half"
+                       : OtherStoryOn() ? "another story runs" : nullptr;
+    bool roll = false;
+    if (!gate) roll = static_cast<float>(g_rng() % 10000u) / 10000.f < chance;
+    UE_LOGI("roach_entity: dirt check day %d %02d:00 -- spoiled %d, rotting %d, roaches %d -> score %.1f (min %.0f), "
+            "chance %.1f%% -- %s", day, hour, d.spoiled, d.rotting, d.roaches, static_cast<double>(d.score),
+            static_cast<double>(kDirtMin), static_cast<double>(chance * 100.f),
+            gate ? gate : roll ? "HE COMES" : "not this time");
+    if (!roll) return;
+    char why[96];
+    std::snprintf(why, sizeof(why), "the dirt, score %.1f on day %d %02d:00", static_cast<double>(d.score), day, hour);
+    HostStart(why);
+}
+
+// ---- a local blow (any peer: its own player) ----
+void LocalBlow(float dmg, const char* why) {
+    if (!g_c.active || g_c.phase == kPhDead || g_c.phase == kPhEnded) return;
+    const int self = coop::players::Registry::Get().LocalPeerId();
+    if (IsHost()) {
+        HostDamage(self, dmg, why);
+        return;
+    }
+    N::Session* s = Sess();
+    if (!s || !s->connected()) return;
+    N::VegetaEventPayload p{};
+    p.op = N::kVegOpRoachHit;
+    p.x = g_c.pos.x;
+    p.y = g_c.pos.y;
+    p.z = g_c.pos.z;
+    p.yaw = dmg;
+    s->SendReliable(N::ReliableKind::VegetaEvent, &p, sizeof(p));
+    UE_LOGI("roach_entity: struck him (%s, %.1f) -- asked the host", why, static_cast<double>(dmg));
+}
+
+}  // namespace
+
+void Install(coop::net::Session* session) { g_session.store(session, std::memory_order_release); }
+
+void Tick() {
+    HV::SetStory("roach", g_c.active);   // hero_voice's story priority while he visits
+    auto* s = Sess();
+    if (!s) return;
+    const int64_t now = NowMs();
+    const bool host = s->role() == N::Role::Host;
+    static int64_t s_last = 0;
+    const int64_t dt = s_last == 0 ? 0 : std::min<int64_t>(now - s_last, 200);
+    s_last = now;
+    TrackWorld(now);
+    if (host) {
+        if (!g_c.active) {
+            if (now >= g_nextPoll && g_worldIn && now - g_worldInAt > 15000) {
+                g_nextPoll = now + kPollMs;
+                PollDirt();
+            }
+            PollTest(now);
+        } else {
+            HostRun(dt);
+            if (g_c.active && now - g_c.lastPoseAt >= kPoseEveryMs) {
+                g_c.lastPoseAt = now;
+                Send(PoseNow(N::kStoryOpPose));
+            }
+        }
+    }
+    if (!g_c.active) return;
+    static int64_t s_noLocalSince = 0;
+    if (!coop::players::Registry::Get().Local()) {
+        if (s_noLocalSince == 0) s_noLocalSince = now;
+        if (now - s_noLocalSince > 5000) {
+            s_noLocalSince = 0;
+            if (host) Send(PoseNow(N::kStoryOpEnd));
+            EndLocal("the world unloaded");
+            g_r = Run{};
+        }
+        return;
+    }
+    s_noLocalSince = 0;
+    if (!ActorLive() && !g_c.spawnTried) SpawnCopy(g_c.pos);
+    TickCopy(dt, host);
+}
+
+void OnCue(const coop::net::StoryEventPayload& p) {
+    auto* s = Sess();
+    if (!s || s->role() == N::Role::Host) return;   // host-authored only
+    const bool placeOk = std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z) && std::isfinite(p.yaw) &&
+                         std::fabs(p.x) <= 1e7f && std::fabs(p.y) <= 1e7f && std::fabs(p.z) <= 1e7f;
+    if (!placeOk || p.phase > kPhEnded) return;
+    const Pt at{p.x, p.y, p.z};
+    switch (p.op) {
+    case N::kStoryOpEnd:
+        EndLocal("the host's visit ended");
+        return;
+    case N::kStoryOpStart:
+    case N::kStoryOpPose:
+        break;
+    default:
+        return;
+    }
+    const float scale = std::clamp(static_cast<float>(p.speaker) / 100.f, kScaleMin, kScaleMax);
+    if (!g_c.active) {
+        if (p.phase == kPhEnded) return;
+        BeginLocal(at, p.eventMs, scale);
+        g_c.pos = at;
+        g_c.yaw = p.yaw;
+        // a fresh start plays its arrival; a joiner mid-visit does not hear old news
+        g_c.shotSeqSeen = p.op == N::kStoryOpStart && p.eventMs < 3000;
+        g_c.shownShotSeq = g_c.shotSeqSeen ? static_cast<uint8_t>(p.order - 1) : p.order;
+    } else {
+        const int64_t start = NowMs() - static_cast<int64_t>(p.eventMs);
+        if (std::llabs(start - g_c.startAt) > 500) g_c.startAt = start;
+    }
+    if (std::fabs(scale - g_c.scale) > 0.01f) { g_c.scale = scale; ApplyScale(); }
+    if (!ActorLive() && !g_c.spawnTried) SpawnCopy(at);
+    const int64_t now = NowMs();
+    const float sec = static_cast<float>(now - g_c.cueAt) / 1000.f;
+    if (g_c.cueAt != 0 && sec > 0.02f && sec < 0.5f)
+        g_c.vel = {(at.x - g_c.target.x) / sec, (at.y - g_c.target.y) / sec, (at.z - g_c.target.z) / sec};
+    else
+        g_c.vel = {};
+    g_c.cueAt = now;
+    g_c.target = at;
+    g_c.targetYaw = p.yaw;
+    g_c.phase = p.phase;
+    g_c.loop = static_cast<uint8_t>(p.clip & 3);
+    g_c.rate = static_cast<float>(p.clip >> 2) / 16.f;
+    g_c.shot = p.scene;
+    g_c.shotSeq = p.order;
+    // the fade's start: a leave's (its loop gone) or a death -- on the host's clock, from the first cue that shows it
+    if ((p.phase == kPhDead || (p.phase == kPhLeave && (p.clip & 3) == kLoopNone)) && g_c.endAt < 0) {
+        g_c.endAt = static_cast<int64_t>(p.eventMs);
+        g_c.vel = {};
+        g_c.pos = at;
+    }
+}
+
+void QueueConnectBroadcastForSlot(int slot) {
+    if (!IsHost() || !g_c.active || g_c.phase == kPhEnded) return;
+    Send(PoseNow(N::kStoryOpStart), slot);
+    UE_LOGI("roach_entity: joiner slot %d told of the visit in progress (phase %u, %u ms in)", slot,
+            static_cast<unsigned>(g_c.phase), static_cast<unsigned>(EventMs()));
+}
+
+void OnDisconnect() {
+    if (auto* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
+    EndLocal("the session ended");
+    g_r = Run{};
+    g_session.store(nullptr, std::memory_order_release);
+}
+
+bool Active() { return g_c.active; }
+
+void OnLocalSwing(void* player) {
+    if (!g_c.active || !player || g_c.phase == kPhDead || g_c.phase == kPhEnded || g_c.poofed) return;
+    const Pt me = PlaceOf(player);
+    const Pt mid = Middle();
+    const float dx = mid.x - me.x, dy = mid.y - me.y;
+    const float h = std::sqrt(dx * dx + dy * dy);
+    if (h > HalfLength() + kSwingReachCm || std::fabs(mid.z - me.z) > kSwingDzCm) return;
+    ue_wrap::FRotator rot{};
+    const float yaw = E::TryGetActorRotation(player, rot) ? rot.Yaw * 3.14159265f / 180.f : 0.f;
+    if (h > HalfLength() && (dx * std::cos(yaw) + dy * std::sin(yaw)) / std::max(h, 1.f) < kFacingCos) return;
+    const std::string& skin = coop::local_body::LocalSkinName();
+    const float dmg = skin.rfind("goku_kakarot_ssj", 0) == 0 ? 2.f : 1.f;   // a crowbar or a fist: one; SS: two
+    LocalBlow(dmg, "a swing");
+}
+
+void OnLocalKiHit(float x, float y, float z, float radiusCm, float damage) {
+    if (!g_c.active || !(radiusCm > 0.f)) return;
+    if (Dist3D(Middle(), Pt{x, y, z}) <= radiusCm + HalfLength()) LocalBlow(damage, "a ki blow");
+}
+
+void OnLocalKiBeam(float ax, float ay, float az, float bx, float by, float bz, float radiusCm, float damage) {
+    if (!g_c.active || !(radiusCm > 0.f)) return;
+    if (SegDist(Middle(), Pt{ax, ay, az}, Pt{bx, by, bz}) <= radiusCm + 0.5f * kMeshWidthCm * g_c.scale)
+        LocalBlow(damage, "a Kamehameha");
+}
+
+void HostBeam(const ue_wrap::FVector& eye, const ue_wrap::FVector& end, float power) {
+    if (!g_c.active || !IsHost() || g_c.phase == kPhDead || g_c.phase == kPhEnded) return;
+    const int64_t now = NowMs();
+    if (now - g_r.beamAt < kBeamEveryMs) return;
+    if (SegDist(Middle(), Pt{eye.X, eye.Y, eye.Z}, Pt{end.X, end.Y, end.Z}) > kBeamHitCm * g_c.scale + 30.f) return;
+    g_r.beamAt = now;
+    HostDamage(-1, std::max(0.3f, power), "a Miku Beam");
+}
+
+void OnHitRequest(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
+    if (!IsHost() || !g_c.active || senderSlot >= coop::players::kMaxPeers) return;
+    if (!std::isfinite(p.yaw) || !std::isfinite(p.x) || !std::isfinite(p.y) || !std::isfinite(p.z)) return;
+    const int64_t now = NowMs();
+    if (now - g_r.lastBlow[senderSlot] < kBlowGapMs) return;
+    void* body = BodyOf(senderSlot);
+    const float near = p.yaw > 2.f ? kKiBodyNearCm : kBodyNearCm + HalfLength();
+    if (!body || Dist3D(PlaceOf(body), Middle()) > near) {
+        UE_LOGI("roach_entity: slot %u's blow refused -- its body is not near him here", static_cast<unsigned>(senderSlot));
+        return;
+    }
+    g_r.lastBlow[senderSlot] = now;
+    HostDamage(senderSlot, p.yaw, "a client's blow");
+}
+
+}  // namespace coop::roach_entity

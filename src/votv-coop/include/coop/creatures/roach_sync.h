@@ -66,4 +66,13 @@ void QueueConnectBroadcastForSlot(int slot);
 // Session teardown: clear assembly buffers, baselines, and the tracked set.
 void OnDisconnect();
 
+// The live roach count of this world's cockroachMaster_C (coop/world/roach_entity's dirt score), or -1 while the
+// master or its fields do not resolve. Any role. Game thread.
+int LiveCount();
+
+// HOST (or no session): `n` roaches added through the master's own addRoach(bypassCheck) scattered within `radiusCm`
+// of (x, y, z) at `size`, never past the master's cap of 128 (the Big Roach's burst, Kam 12-13). The next snapshot
+// carries them to every client. Returns how many were added. Game thread.
+int AddRoachesAt(float x, float y, float z, int n, float radiusCm, float size);
+
 }  // namespace coop::roach_sync

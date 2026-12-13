@@ -41,6 +41,11 @@ void QueueConnectBroadcastForSlot(int slot);
 
 void OnDisconnect();
 
+// HOST: a decal the mod made itself (ue_wrap::grime_spill::SpawnSpill; the Big Roach's mess, Kam 12-13) is sent like a
+// landed spill with no splash, kept for joiners, and made on every client at the same transform, so grime_sync carries
+// its cleaning. False when this is no connected host or the decal does not read. Game thread.
+bool HostShare(void* decal);
+
 // A client's receiver of a pour the host heard or relays.
 void OnPour(const coop::net::SpillPourPayload& p);
 
