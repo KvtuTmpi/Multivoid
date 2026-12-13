@@ -301,8 +301,9 @@ void TickRun(void* me, bool miku, int64_t now) {
     const int64_t t = now - g_runAt;
     if (t >= kSongMs) { EndRun(me, "song done", true); PublishHud(false, 0.f, false); return; }
     if (!g_boosted && t >= kChargeMs) BoostOn(me);
-    // the whole run (charging and boosted) drains 1 every 3 s; no start cost (Kam 12-13)
-    if (g_drainAt == 0) g_drainAt = now;
+    // only the full-charge boost drains: 1 every 3 s; charging and plain running are free (Kam 12-13)
+    if (!g_boosted) g_drainAt = 0;
+    else if (g_drainAt == 0) g_drainAt = now;
     else if (now - g_drainAt >= kBoostDrainStepMs) {   // the boost drains her sleep while it is on
         const float pts = kBoostSleepPerS * static_cast<float>(now - g_drainAt) / 1000.f;
         g_drainAt = now;
