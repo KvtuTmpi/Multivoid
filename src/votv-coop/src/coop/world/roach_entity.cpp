@@ -163,8 +163,7 @@ constexpr int64_t kBeamEveryMs = 500;
 constexpr float kGrimeEveryCm = 220.f;
 constexpr int kGrimeMax = 30;
 constexpr const wchar_t* kGrimePaths[] = {L"/Game/objects/grime_poo.grime_poo_C",
-                                          L"/Game/objects/grime_dusty.grime_dusty_C",
-                                          L"/Game/objects/grime_oil.grime_oil_C"};
+                                          L"/Game/objects/grime_dusty.grime_dusty_C"};   // no oil: it is slippery (Kam 12-13 "slipping on air")
 constexpr const wchar_t* kBloodPath = L"/Game/objects/grime_blood2.grime_blood2_C";
 constexpr const wchar_t* kGorePath = L"/Game/objects/prop_garbageClump_flesh.prop_garbageClump_flesh_C";
 constexpr int kGoreChunks = 6;
@@ -381,6 +380,8 @@ bool Blocked(const Pt& eye, const Pt& at, std::wstring* what = nullptr) {
                                                        ue_wrap::FVector{at.x, at.y, at.z}, statDyn, 2, bodies, nBodies,
                                                        &h) &&
                      h.blocked;
+    // His own floor mess (grime_*) never shuts his way.
+    if (hit && h.actor && R::IsLive(h.actor) && R::ClassNameOf(h.actor).rfind(L"grime_", 0) == 0) return false;
     if (hit && what) *what = h.actor && R::IsLive(h.actor) ? R::ClassNameOf(h.actor) : std::wstring(L"?");
     return hit;
 }
