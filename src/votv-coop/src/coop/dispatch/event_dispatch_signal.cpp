@@ -35,6 +35,7 @@
 #include "coop/world/yamcha_visit.h"    // StoryEvent (kStoryEventYamcha)
 #include "coop/world/flight23_entity.h" // StoryEvent (kStoryEventFlight23)
 #include "coop/world/roach_entity.h"    // StoryEvent (kStoryEventRoach), VegetaEvent kVegOpRoachHit
+#include "coop/world/ls_entity.h"       // StoryEvent (kStoryEventLs), VegetaEvent kVegOpLsLit
 #include "coop/player/link_ocarina.h"   // LinkOcarina
 #include "coop/player/jack_echo_shop.h" // JackShop
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
@@ -233,6 +234,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         if (ve.op == net::kVegOpScareHit || ve.op == net::kVegOpScareKill || ve.op == net::kVegOpScareWin)
             coop::scare_fights::OnWire(ve, veslot);
         else if (ve.op == net::kVegOpRoachHit) coop::roach_entity::OnHitRequest(ve, veslot);   // the Big Roach
+        else if (ve.op == net::kVegOpLsLit) coop::ls_entity::OnLitRequest(ve, veslot);         // LIGHT SWITCH
         else coop::vegeta_drop::OnCue(ve, veslot);
         break;
     }
@@ -251,6 +253,7 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         else if (se.event == net::kStoryEventYamcha) coop::yamcha_visit::OnCue(se);
         else if (se.event == net::kStoryEventFlight23) coop::flight23_entity::OnCue(se);
         else if (se.event == net::kStoryEventRoach) coop::roach_entity::OnCue(se);
+        else if (se.event == net::kStoryEventLs) coop::ls_entity::OnCue(se);
         break;
     }
     case net::ReliableKind::LinkOcarina: {

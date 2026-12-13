@@ -312,5 +312,6 @@ bool ReadServers(void* p, ServerState& out) {
 }
 
 bool CallVirusLockout(void* p) { return CallVerb(p, L"virus_pb"); }
+bool CallSolar(void* p) { return CallVerb(p, L"solar"); }
 
 }  // namespace ue_wrap::power_control

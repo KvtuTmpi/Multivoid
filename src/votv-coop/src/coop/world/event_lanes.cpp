@@ -35,6 +35,7 @@
 #include "coop/world/yamcha_visit.h"
 #include "coop/world/flight23_entity.h"
 #include "coop/world/roach_entity.h"
+#include "coop/world/ls_entity.h"
 #include "coop/player/link_ocarina.h"
 #include "coop/player/jack_echo_shop.h"
 #include "ue_wrap/core/walk_timer.h"  // per-sync [WALK-TIME] attribution (diagnostic)
@@ -60,6 +61,7 @@ void Install(coop::net::Session& session) {
     coop::yamcha_visit::Install(&session);   // Yamcha's night visit for Goku at the front door
     coop::flight23_entity::Install(&session);   // Flight23, the dancing night entity
     coop::roach_entity::Install(&session);      // the Big Roach, the dirt's own visitor
+    coop::ls_entity::Install(&session);         // LIGHT SWITCH, the basement crate's menace
     coop::link_ocarina::Install(&session);  // Link's ocarina: a song asked of the host, its answer and heal
     coop::jack_echo_shop::Install(&session);  // Jack's ECHO shop: a buy asked of the host, its Moonshot and bots
     coop::event_world_sync::Install(&session);  // the lake, the ship tower, the radio-tower vanish, the red phone, the locker roll, the meat rain
@@ -84,6 +86,7 @@ void Tick(coop::net::Session& session, bool isHost) {
     coop::yamcha_visit::Tick();   // Yamcha's visit: HOST the night roll and his run; every peer his copy, the lines, the wake-up
     coop::flight23_entity::Tick();   // Flight23: HOST the night roll and his hunt; every peer his copy, the song, the wake-up, the Kaboom
     coop::roach_entity::Tick();      // the Big Roach: HOST the dirt check and his visit; every peer his copy and sounds
+    coop::ls_entity::Tick();         // LIGHT SWITCH: HOST her crate, nights and attack; every peer her copy, sounds, flashlight
     coop::hunger_share::Tick(&session);  // the host's hunger rule on this peer's own player, once a second
     coop::hero_passives::Tick(&session);  // the worn hero's debuff on this peer's own player (Miku's hum, Jack's sanity); Jack's sale watch
     coop::custom_content_force::Tick();  // the host's Custom Content switch on this peer's rules, once a second
@@ -122,6 +125,7 @@ void OnDisconnect() {
     coop::yamcha_visit::OnDisconnect();   // Yamcha's copy and the visit
     coop::flight23_entity::OnDisconnect();   // Flight23's copy and the hunt
     coop::roach_entity::OnDisconnect();      // the Big Roach's copy and visit
+    coop::ls_entity::OnDisconnect();         // LIGHT SWITCH's copy
     coop::link_ocarina::OnDisconnect();  // the ocarina put away, the song cooldowns and the Song of Time history
     coop::jack_echo_shop::OnDisconnect();  // the ECHO closed, the pods and the Hyperion bots gone
     coop::event_world_sync::OnDisconnect();  // the held cues, the announced lockers and the two seams

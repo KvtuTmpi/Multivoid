@@ -319,6 +319,7 @@ set(VOTVCOOP_SOURCES
     src/coop/world/yamcha_visit.cpp
     src/coop/world/flight23_entity.cpp
     src/coop/world/roach_entity.cpp
+    src/coop/world/ls_entity.cpp
     src/coop/world/jack_actors.cpp
     src/coop/world/moonshot.cpp
     src/coop/world/hyperion_bots.cpp

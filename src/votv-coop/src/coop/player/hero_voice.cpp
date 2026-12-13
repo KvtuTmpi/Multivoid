@@ -61,7 +61,9 @@ enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
                   kSwDraw = 28, kSwSheathe = 29, kSwSwing = 30, kSwHit = 31, kSwGrunt = 32,   // Link's sword (link_sword)
                   kChomp = 33, kFlyLoop = 34,   // a world event's bite and flight loop (majin_buu), WorldPlay only
                   kAppear = 35, kBark = 36, kWalk = 37, kIdle = 38, kAttack = 39, kEat = 40,   // roach_entity, WorldPlay only
-                  kKinds = 41 };
+                  kLullaby = 41, kLament = 42, kScream = 43, kPc = 44, kDay7 = 45, kDay7Start = 46,   // ls_entity, WorldPlay only
+                  kWhisper = 47, kBreath = 48,   // ls_entity's harassment, WorldPlay only
+                  kKinds = 49 };
 const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt",
                                           L"rage", L"burst", L"ssjloop", L"powerdown", L"punch", L"rumble",
                                           L"humstop", L"wake", L"sleeploop", L"song", L"sleepstop", L"songstop",
@@ -69,7 +71,9 @@ const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll"
                                           L"ocnote", L"ocsong", L"occhime", L"ocsparkle", L"ocerror", L"ocmusic",
                                           L"step", L"swdraw", L"swsheathe", L"swswing", L"swhit", L"swgrunt",
                                           L"chomp", L"flyloop",
-                                          L"appear", L"bark", L"walk", L"idle", L"attack", L"eat"};
+                                          L"appear", L"bark", L"walk", L"idle", L"attack", L"eat",
+                                          L"lullaby", L"lament", L"scream", L"pc", L"day7_", L"day7_start",
+                                          L"whisper", L"breath"};
 bool WireOnly(int kind) {
     return kind == kHumStop || kind == kSleepStop || kind == kSongStop || kind == kGlowOn || kind == kGlowOff;
 }
@@ -114,7 +118,7 @@ constexpr int     kLocalHumWaitTicks = 600;  // the own hum's retries while its 
 
 constexpr int     kSampleRate = 48000;
 constexpr int     kMaxVoices = 32;   // 16, plus room for goku_kit's lanes (KitPlay: up to 8 per Goku)
-constexpr int     kMaxVariants = 8;
+constexpr int     kMaxVariants = 10;   // ls_entity's whisper1-9
 constexpr float   kRangeCm = 3000.0f;        // silent at 30 m, linear
 constexpr float   kPi = 3.14159265358979f;
 constexpr int     kHurtSteps = 2;            // of 255: smaller drops stay silent
@@ -145,7 +149,8 @@ constexpr size_t  kMaxClipFrames = 20u * kSampleRate;
 constexpr size_t  kMaxLongFileBytes = 24u * 1024u * 1024u;
 constexpr size_t  kMaxLongClipFrames = 190u * kSampleRate;
 bool LongKind(int kind) {
-    return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro || kind == kOcMusic || kind == kEat;
+    return kind == kSong || kind == kSleepLoop || kind == kWake || kind == kIntro || kind == kOcMusic || kind == kEat ||
+           kind == kLullaby || kind == kLament || kind == kDay7 || kind == kDay7Start;   // ls_entity's tracks run 17-37 s
 }
 bool LoopKind(int kind) {
     return kind == kSsjLoop || kind == kSleepLoop || kind == kFlyLoop || kind == kWalk || kind == kIdle || kind == kEat;
@@ -1222,6 +1227,8 @@ void PlayEvent(Event e) {
     case Event::FlyLoop:   kind = kFlyLoop; break;
     case Event::Appear: case Event::Bark: case Event::Walk: case Event::Idle: case Event::Attack: case Event::Eat:
     case Event::WHurt: case Event::WDeath:
+    case Event::Lullaby: case Event::Lament: case Event::Scream: case Event::Pc: case Event::Day7: case Event::Day7Start:
+    case Event::Whisper: case Event::Breath:
         return;   // a world creature's (roach_entity), WorldPlay only: never a body's
     }
     // The hum ends with the power-down (or a bare HumStop) whether or not anything else here can play.
@@ -1933,6 +1940,14 @@ Kind KindOfEvent(Event e) {
     case Event::Eat:       return kEat;
     case Event::WHurt:     return kHurt;
     case Event::WDeath:    return kDeath;
+    case Event::Lullaby:   return kLullaby;
+    case Event::Lament:    return kLament;
+    case Event::Scream:    return kScream;
+    case Event::Pc:        return kPc;
+    case Event::Day7:      return kDay7;
+    case Event::Day7Start: return kDay7Start;
+    case Event::Whisper:   return kWhisper;
+    case Event::Breath:    return kBreath;
     }
     return kHumStop;
 }

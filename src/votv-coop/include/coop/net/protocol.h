@@ -68,7 +68,8 @@ inline constexpr uint32_t kMagic = 0x564D5450u;
 // a VotV sub-level such as the backrooms, and stays in the session; coop/session/dimension_away.h).
 // Kam 12-13 Big Roach: 2926 -> 2927 (StoryEvent kStoryEventRoach; VegetaEvent kVegOpRoachHit, a client's blow on him;
 // PlayerHit kPlayerHitCueTenthMax, his bite for a tenth of the victim's own max health).
-inline constexpr uint16_t kProtocolVersion = 2927;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader); 2925 Jack call ring at Tim's body; 2926 away bit; 2927 Big Roach
+// Kam 12-13 LIGHT SWITCH: 2927 -> 2928 (StoryEvent kStoryEventLs, op kLsOpFx; VegetaEvent kVegOpLsLit, a client's flashlight on her; coop/world/ls_entity).
+inline constexpr uint16_t kProtocolVersion = 2928;  // 2906 VegetaEvent .. 2912 StoryEvent (Buu); 2913 LinkOcarina; 2914 PK; 2915 crater; 2916 JackShop; 2917 bot commands; 2918 CL4P repair; 2919 CL4P Omega actions; 2920 scare fights; 2921 Teto; 2922 Yamcha + Goku SSJ kit; 2923 Goku SS lines; 2924 Jack calls Tim (JackShop Call* ops, hunter Loader); 2925 Jack call ring at Tim's body; 2926 away bit; 2927 Big Roach; 2928 LIGHT SWITCH
 
 // Default LAN port (overridable via multivoid.ini "net.port=").
 inline constexpr uint16_t kDefaultPort = 47621;
@@ -4689,6 +4690,9 @@ inline constexpr uint8_t kVegOpScareWin  = 11;
 // kVegOpRoachHit (CLIENT to host, Kam 12-13, coop/world/roach_entity): its own player's blow on the Big Roach -- x, y, z
 // where the client saw him, yaw the damage in crowbar swings (the host clamps it).
 inline constexpr uint8_t kVegOpRoachHit  = 12;
+// kVegOpLsLit (CLIENT to host, Kam 12-13, coop/world/ls_entity): its own player's flashlight is on LIGHT SWITCH -- x, y, z
+// her chest where the client saw her.
+inline constexpr uint8_t kVegOpLsLit     = 13;
 inline constexpr uint8_t kScareKrampus   = 0;
 inline constexpr uint8_t kScareFigura    = 1;
 inline constexpr uint8_t kScareInsomniac = 2;
@@ -4912,6 +4916,11 @@ inline constexpr uint8_t kStoryEventFlight23 = 5;  // coop/world/flight23_entity
 // 1 walk, 2 idle, 3 eat) | his clip's play rate x16 (bits 2-7); `scene` = his last one-shot sound kind and `order` its
 // count (a change plays it once); `speaker` = his scale x100 (sized to the base's doors).
 inline constexpr uint8_t kStoryEventRoach = 6;  // coop/world/roach_entity
+// LIGHT SWITCH (coop/world/ls_entity, Kam 12-13): one copy, no lines. On a start or pose cue `phase` = the manifestation
+// kind (1 by her crate, 2 an apparition, 3 the attack), `clip` = her clip, `speaker` = her opacity x255. kLsOpFx: an
+// effect every peer plays (`scene` = the effect, `order` its take, `speaker` its argument, x,y,z its place).
+inline constexpr uint8_t kStoryEventLs = 7;  // coop/world/ls_entity
+inline constexpr uint8_t kLsOpFx  = 20;
 inline constexpr uint8_t kYamBranchNone = 0, kYamBranchGet = 1, kYamBranchOut = 2, kYamBranchNoGoku = 3;
 struct StoryEventPayload {
     uint8_t  event;      // 1 -- kStoryEvent*
