@@ -34,6 +34,7 @@
 #include "coop/player/roster_ledger.h"
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
+#include "coop/world/scare_fights.h"
 #include "l10n/l10n.h"
 
 #include "ue_wrap/core/game_thread.h"
@@ -227,6 +228,7 @@ coop::commands::mv::Ports RealMvPorts() {
     p.hostHoldsLog = &HostHoldsLog;
     p.now = &coop::permissions::host::NowSeconds;
     p.notify = &ReplyTo;
+    p.creature = &coop::scare_fights::CreatureCommand;
     return p;
 }
 

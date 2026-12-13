@@ -8,6 +8,7 @@
 #include "coop/world/scare_fights.h"
 
 #include "coop/creatures/owner_entity_sync.h"
+#include "coop/element/registry.h"
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/goku_kit.h"
@@ -16,16 +17,23 @@
 #include "coop/player/players_registry.h"
 #include "coop/player/remote_player.h"
 #include "coop/session/player_handshake.h"
+#include "coop/world/event_active_sync.h"
 #include "coop/world/story_reactions.h"
 
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/object_index.h"
 #include "ue_wrap/core/reflection.h"
+#include "ue_wrap/core/reflection_props.h"
+#include "ue_wrap/core/trace.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_component.h"
 #include "ue_wrap/engine/engine_pawn.h"
+#include "ue_wrap/world/votv_lib.h"
+#include "ue_wrap/world/world_singleton.h"
 
 #include <algorithm>
+#include <cctype>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -267,6 +275,7 @@ void HostHit(int slot, bool local, int kind, const FVector& claimed, float damag
         return;
     }
     Prune();
+    OnHeroHit(actor);   // the safety net (Kam 12-13): a blow may not send it through a wall or out of the world
     Foe& f = FoeOf(actor, kind);
     const Kind& k = kKinds[kind];
     if (!f.started) {
@@ -317,9 +326,186 @@ void LocalBlow(int kind, const FVector& at, float damage, const char* why) {
     UE_LOGI("scare_fights: %s struck (%s) -- asked the host", kKinds[kind].name, why);
 }
 
+
+// ---- the safety net and the stuck event (Kam 12-13) ----
+// A creature a hero struck, watched for kKnockWatchMs: where it was struck, its last good place, and the put-backs.
+struct Knock {
+    void* actor;
+    int32_t idx;
+    FVector struck;
+    FVector good;
+    int64_t untilMs;
+    int putBacks;
+};
+std::vector<Knock> g_knocks;
+constexpr int64_t kKnockWatchMs = 4000;
+constexpr int64_t kKnockStepMs = 50;
+constexpr float   kKnockFarCm = 2500.f;      // farther than this from where it was struck: flown off
+constexpr float   kKnockFallCm = 1500.f;     // this far below where it was struck: through the floor
+constexpr float   kKnockSweepMinCm = 40.f;   // a step shorter than this is not swept
+constexpr int     kKnockMaxPutBacks = 4;
+constexpr size_t  kKnockMax = 24;
+// Below this the place is out of the world (the map's ground lies around +5000..+20000 cm). A Krampus or an
+// Insomniac found there is ended.
+constexpr float   kVoidZ = -50000.f;
+constexpr int64_t kStuckEveryMs = 2000;
+int64_t g_knockStepAt = 0;
+int64_t g_stuckAt = 0;
+
+bool Finite(const FVector& v) { return std::isfinite(v.X) && std::isfinite(v.Y) && std::isfinite(v.Z); }
+
+int ScareKindOf(void* actor) {
+    const std::wstring cls = R::ClassNameOf(actor);
+    for (int k = 0; k < N::kScareCount; ++k)
+        if (cls == kKinds[k].cls) return k;
+    return -1;
+}
+
+bool IsScareClass(const std::string& cls) {
+    for (int k = 0; k < N::kScareCount; ++k) {
+        std::string n;
+        for (const wchar_t* w = kKinds[k].cls; *w; ++w) n.push_back(static_cast<char>(*w));
+        if (cls == n) return true;
+    }
+    return false;
+}
+
+// Its movement stopped where it was put: a CharacterMovementComponent's Velocity zeroed (a flung body keeps it).
+void StopMoving(void* actor) {
+    void* cm = E::GetCharacterMovementComponent(actor);
+    if (!cm || !R::IsLive(cm)) return;
+    static void* s_cls = nullptr;
+    static int32_t s_vel = -1;
+    void* cls = R::ClassOf(cm);
+    if (cls != s_cls) { s_cls = cls; s_vel = R::FindPropertyOffset(cls, L"Velocity"); }
+    if (s_vel < 0) return;
+    *reinterpret_cast<FVector*>(static_cast<uint8_t*>(cm) + s_vel) = FVector{};
+}
+
+bool PutAt(void* actor, const FVector& at) {
+    ue_wrap::FRotator rot{};
+    E::TryGetActorRotation(actor, rot);
+    const bool ok = E::TeleportTo(actor, at, rot) || E::SetActorLocation(actor, at);
+    if (ok) StopMoving(actor);
+    return ok;
+}
+
+void StepKnocks(int64_t now) {
+    for (size_t i = 0; i < g_knocks.size();) {
+        Knock& k = g_knocks[i];
+        if (now > k.untilMs || !R::IsLiveByIndex(k.actor, k.idx)) { g_knocks.erase(g_knocks.begin() + i); continue; }
+        FVector cur{};
+        const bool read = E::TryGetActorLocation(k.actor, cur) && Finite(cur);
+        const char* why = nullptr;
+        FVector back = k.struck;
+        if (!read) {
+            why = "its place does not read";
+        } else if (cur.Z < kVoidZ) {
+            why = "below the world's floor";
+        } else if (cur.Z < k.struck.Z - kKnockFallCm) {
+            why = "fell far below where it was struck";
+        } else if (std::hypot(cur.X - k.struck.X, cur.Y - k.struck.Y) > kKnockFarCm) {
+            why = "flew farther than 25 m";
+        } else if (Dist(cur, k.good) >= kKnockSweepMinCm) {
+            ue_wrap::trace::Hit h;
+            if (ue_wrap::trace::LineHitStatDyn(k.actor, k.good, cur, &h) && h.blocked) {
+                why = "went through a wall";
+                back = k.good;
+            } else {
+                k.good = cur;
+            }
+        }
+        if (why) {
+            if (k.putBacks >= kKnockMaxPutBacks) {
+                UE_LOGW("scare_fights: %ls %s again -- %d put-backs already, left as it is", R::ClassNameOf(k.actor).c_str(),
+                        why, k.putBacks);
+                g_knocks.erase(g_knocks.begin() + i);
+                continue;
+            }
+            ++k.putBacks;
+            const bool ok = PutAt(k.actor, back);
+            UE_LOGI("scare_fights: %ls %s after a hero's blow (at (%.0f, %.0f, %.0f)) -- put back at (%.0f, %.0f, %.0f) %s",
+                    R::ClassNameOf(k.actor).c_str(), why, cur.X, cur.Y, cur.Z, back.X, back.Y, back.Z,
+                    ok ? "ok" : "FAILED");
+            k.good = back;
+        }
+        ++i;
+    }
+}
+
+// lib_C::setEvent(false, trackOff) on a live context: the count the game still holds comes down.
+bool EndEventOn(void* ctx, bool trackOff) {
+    return ctx && ue_wrap::votv_lib::SetEvent(false, trackOff, ctx);
+}
+
+void StepStuck() {
+    // A live Krampus or Insomniac out of the world: ended its own way. (Each peer's own Shadow Figura is its owner's.)
+    for (int kind : {static_cast<int>(N::kScareKrampus), static_cast<int>(N::kScareInsomniac)}) {
+        for (void* a : InstancesOf(kind)) {
+            if (coop::owner_entity_sync::MirrorOwnerSlot(a) >= 0) continue;
+            FVector p{};
+            const bool read = E::TryGetActorLocation(a, p) && Finite(p);
+            if (read && p.Z >= kVoidZ) continue;
+            bool trackOff = false;
+            coop::event_active_sync::TrackOffOf(a, &trackOff);
+            const bool ok = E::DestroyActor(a);
+            const bool still = coop::event_active_sync::IsRegistered(a);
+            const bool ended = still && EndEventOn(a, trackOff);
+            UE_LOGW("scare_fights: %s is out of the world (%s (%.0f, %.0f, %.0f)) -- K2_DestroyActor %s%s",
+                    kKinds[kind].name, read ? "at" : "no readable place", p.X, p.Y, p.Z, ok ? "ok" : "FAILED",
+                    still ? (ended ? "; its event was still counted: setEvent(false) ok" : "; its event is STILL counted")
+                          : "; its event ended with it");
+        }
+    }
+    // A dead scare the game still counts: ended on the gamemode (a live context that removes no sender).
+    const auto dead = coop::event_active_sync::TakeDeadSenders(&IsScareClass);
+    if (dead.empty()) return;
+    void* gm = ue_wrap::world_singleton::Gamemode();
+    for (const auto& d : dead) {
+        const bool ok = EndEventOn(gm, d.trackOff);
+        UE_LOGW("scare_fights: %s's event is stuck (its actor is gone, began %llds ago, still counted) -- "
+                "setEvent(false, trackOff=%d) on the gamemode %s: saving and sleep come back",
+                d.className.c_str(), d.ageSec, d.trackOff ? 1 : 0, ok ? "ok" : "FAILED");
+    }
+}
+
+void Tick() {
+    if (!IsAuthority()) { g_knocks.clear(); return; }
+    const int64_t now = NowMs();
+    if (!g_knocks.empty() && now - g_knockStepAt >= kKnockStepMs) {
+        g_knockStepAt = now;
+        StepKnocks(now);
+    }
+    if (now - g_stuckAt >= kStuckEveryMs) {
+        g_stuckAt = now;
+        StepStuck();
+    }
+}
+
+std::string Lower(std::string s) {
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+struct ClassScan {
+    std::string part;
+    std::vector<void*> classes;
+};
+void ScanClass(void* ctx, void* cls, void*) {
+    auto* c = static_cast<ClassScan*>(ctx);
+    if (!cls || c->classes.size() >= 64) return;
+    const std::wstring w = R::ToString(R::NameOf(cls));
+    std::string n;
+    for (wchar_t ch : w) n.push_back((ch > 0 && ch < 128) ? static_cast<char>(ch) : '?');
+    if (Lower(n).find(c->part) != std::string::npos) c->classes.push_back(cls);
+}
+
 }  // namespace
 
-void Install(coop::net::Session* s) { g_session.store(s, std::memory_order_release); }
+void Install(coop::net::Session* s) {
+    g_session.store(s, std::memory_order_release);
+    Tick();
+}
 
 void OnLocalSwing(void* player) {
     if (!player || !IsGokuSkin(coop::local_body::LocalSkinName())) return;
@@ -402,6 +588,92 @@ void OnWire(const coop::net::VegetaEventPayload& p, uint8_t senderSlot) {
         const bool ok = E::DestroyActor(best);
         UE_LOGI("scare_fights: our Shadow Figura beaten (the host's word) -- K2_DestroyActor %s", ok ? "ok" : "FAILED");
     }
+}
+
+bool IsCreature(void* actor) {
+    if (!actor || !R::IsLive(actor)) return false;
+    auto& players = coop::players::Registry::Get();
+    if (players.IsLocal(actor) || players.IsPuppet(actor) || players.IsPuppetBody(actor)) return false;
+    if (ScareKindOf(actor) >= 0) return true;
+    const coop::element::Registry& reg = coop::element::Registry::Get();
+    const coop::element::Element* e = reg.Get(reg.EidForActor(actor));
+    return e && e->GetType() == coop::element::ElementType::Npc;
+}
+
+void OnHeroHit(void* actor) {
+    if (!IsAuthority() || !IsCreature(actor)) return;
+    FVector at{};
+    if (!E::TryGetActorLocation(actor, at) || !Finite(at)) return;
+    const int32_t idx = R::InternalIndexOf(actor);
+    const int64_t until = NowMs() + kKnockWatchMs;
+    for (Knock& k : g_knocks)
+        if (k.actor == actor && k.idx == idx) {   // struck again: the newest place is where it was struck
+            k.struck = at;
+            k.good = at;
+            k.untilMs = until;
+            return;
+        }
+    if (g_knocks.size() >= kKnockMax) g_knocks.erase(g_knocks.begin());
+    g_knocks.push_back(Knock{actor, idx, at, at, until, 0});
+}
+
+std::string CreatureCommand(bool kill, const std::string& classPart) {
+    const char* verb = kill ? "kill" : "bring";
+    if (classPart.size() < 3) return "Name at least 3 letters of the creature's class (krampus, insomniac, figura...).";
+    if (!IsAuthority()) return "Only the host can do that.";
+    void* me = coop::players::Registry::Get().Local();
+    FVector here{};
+    if (!me || !E::TryGetActorLocation(me, here)) return "You have no body in a world right now.";
+    ClassScan scan;
+    scan.part = Lower(classPart);
+    ue_wrap::object_index::ForEachClass(&ScanClass, &scan);
+    void* best = nullptr;
+    float bestD = 1e30f;
+    FVector bestAt{};
+    int matches = 0;
+    for (void* cls : scan.classes) {
+        Collect c;
+        OI::ForEachInstance(cls, &CollectOne, &c);
+        for (void* a : c.out) {
+            if (R::NameStartsWith(R::NameOf(a), L"Default__") || !IsCreature(a)) continue;
+            FVector p{};
+            const bool read = E::TryGetActorLocation(a, p) && Finite(p);
+            ++matches;
+            const float d = read ? Dist(p, here) : 1e29f;   // a place that does not read still counts, last
+            if (d < bestD) { bestD = d; best = a; bestAt = p; }
+        }
+    }
+    if (!best) {
+        UE_LOGI("scare_fights: /mv creature %s '%s' -- no live creature's class holds it", verb, classPart.c_str());
+        return "No live creature's class holds '" + classPart + "'.";
+    }
+    std::string name;
+    for (wchar_t ch : R::ClassNameOf(best)) name.push_back((ch > 0 && ch < 128) ? static_cast<char>(ch) : '?');
+    const std::string more = matches > 1 ? " (" + std::to_string(matches - 1) + " more matched; the nearest was taken)" : "";
+    if (!kill) {
+        ue_wrap::FRotator rot{};
+        E::TryGetActorRotation(me, rot);
+        const float yaw = rot.Yaw * 3.14159265f / 180.f;
+        const FVector to{here.X + std::cos(yaw) * 150.f, here.Y + std::sin(yaw) * 150.f, here.Z};
+        const bool ok = PutAt(best, to);
+        UE_LOGI("scare_fights: /mv creature bring '%s' -> %s from (%.0f, %.0f, %.0f), %.0f m away, to (%.0f, %.0f, %.0f) %s",
+                classPart.c_str(), name.c_str(), bestAt.X, bestAt.Y, bestAt.Z, bestD / 100.f, to.X, to.Y, to.Z,
+                ok ? "ok" : "FAILED");
+        return ok ? "Brought " + name + " to you" + more + "." : "Could not move " + name + ".";
+    }
+    bool trackOff = false;
+    coop::event_active_sync::TrackOffOf(best, &trackOff);
+    const bool wasCounted = coop::event_active_sync::IsRegistered(best);
+    const bool ok = E::DestroyActor(best);
+    const bool still = coop::event_active_sync::IsRegistered(best);
+    const bool ended = still && EndEventOn(best, trackOff);
+    UE_LOGI("scare_fights: /mv creature kill '%s' -> %s at (%.0f, %.0f, %.0f): K2_DestroyActor %s; event %s", classPart.c_str(),
+            name.c_str(), bestAt.X, bestAt.Y, bestAt.Z, ok ? "ok" : "FAILED",
+            !wasCounted ? "none counted" : !still ? "ended with it" : ended ? "still counted, setEvent(false) ok"
+                                                                             : "STILL counted, setEvent(false) FAILED");
+    if (!ok) return "Could not remove " + name + ".";
+    if (still && !ended) return "Removed " + name + ", but its event is still counted" + more + ".";
+    return "Removed " + name + (wasCounted ? "; its event is over" : "") + more + ".";
 }
 
 }  // namespace coop::scare_fights

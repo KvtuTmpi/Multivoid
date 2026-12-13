@@ -1580,6 +1580,7 @@ void KameHit() {
     if (void* fx = coop::goku_quirks::HardGroundImpactFx(); fx && h.blocked)
         coop::goku_quirks::SpawnFxAt(me, fx, h.point, ue_wrap::FRotator{}, 1.2f);
     if (h.blocked && h.actor && h.actor != me && R::IsLive(h.actor)) {
+        coop::scare_fights::OnHeroHit(h.actor);   // Kam 12-13: never through a wall or out of the world
         coop::hit_intent::KiScope ki;   // a client's addDamage goes to the host as the Kamehameha's
         const bool ok = ue_wrap::int_objects::InvokeAddDamage(h.actor, me, kBeamDamage * KamePower(g_kx.level), h.point,
                                                                 Mul(dir, kBeamImpulse * KamePower(g_kx.level)));

@@ -23,6 +23,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string>
 
 namespace coop::net {
 class Session;
@@ -41,5 +42,26 @@ void OnLocalKiHit(float x, float y, float z, float radiusCm, float damage);
 // A ki beam by the local Goku (goku_kit's Kamehameha, Kam 12-12 Update 7): every scare within `radiusCm` of the segment
 // from (ax, ay, az) to (bx, by, bz) takes `damage` punches, once each.
 void OnLocalKiBeam(float ax, float ay, float az, float bx, float by, float bz, float radiusCm, float damage);
+
+// The safety net (Kam 12-13: "i punched him as SS in the upstairs hallway havesnt seen him since"). AUTHORITY only
+// (the host, or a game with no session), where a creature's body is the real one and not a pose-driven mirror.
+//   - A creature (an Npc element or one of the three scares, never a player) a hero struck is watched for
+//     kKnockWatchMs: each step its move is swept from the last good place (a {WorldStatic, WorldDynamic} trace that
+//     ignores it), and a move through a wall puts it back at that last good place; a fall far below where it was
+//     struck, a place past the world's floor, or a flight farther than kKnockFarCm puts it back where it was struck.
+//   - Every 2 s a live Krampus or Insomniac out of the world (below the void line, or a place that will not read)
+//     is ended the game's own way, K2_DestroyActor (its ReceiveDestroyed is its setEvent false), and a dead scare
+//     whose event the game still counts (event_active_sync::TakeDeadSenders) is ended with lib_C::setEvent(false)
+//     on the gamemode, so saving and sleep come back. Each is logged.
+// `actor` is what the blow struck (the game's hit actor or the beam's); anything else is ignored. Game thread.
+void OnHeroHit(void* actor);
+// Is `actor` a creature the net above may watch (an Npc element or a scare, live, not a player). Game thread.
+bool IsCreature(void* actor);
+
+// `/mv creature bring|kill <class>` (host console only; Kam 12-13 "Maybe just teleport him back to me or kill
+// him?"): the live creature nearest the host whose class name holds `classPart` (any case) is brought 1.5 m in front
+// of the host, or ended with K2_DestroyActor, and when its event is still counted after that, setEvent(false) with
+// the flag it began with. Returns the reply line; logged. Game thread.
+std::string CreatureCommand(bool kill, const std::string& classPart);
 
 }  // namespace coop::scare_fights

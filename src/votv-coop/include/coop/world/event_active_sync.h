@@ -16,6 +16,9 @@
 
 #pragma once
 
+#include <string>
+#include <vector>
+
 namespace coop::net {
 class Session;
 struct EventSnapshotPayload;
@@ -36,6 +39,24 @@ void SendJoinSnapshotForSlot(int slot);
 // CLIENT, game thread (event_feed drain): one in-flight event entry from the host. Logs it;
 // mapped rows go to event_fire_sync::ReplayInFlightRow (policy + active-override live there).
 void OnReliable(const coop::net::EventSnapshotPayload& payload);
+
+// HOST, game thread (Kam 12-13, the Krampus that never ended): what the watch knows of a sender. The
+// deactivateAmbientTrack flag `sender` began its event with (false and `out` untouched when the watch did not
+// see it begin), and whether the game's activeEvents_senders holds `sender` now.
+bool TrackOffOf(void* sender, bool* out);
+bool IsRegistered(void* sender);
+
+// HOST, game thread: an event whose sender died without its setEvent(false). Its slot in activeEvents_senders
+// was nulled by the collector and activeEvents still counts it, so getEvent stays true (no save, no sleep) for
+// good. Each begun-and-never-ended sender that is dead now, of a class `wanted` accepts, is taken out of the
+// watch's table and handed back, while the senders array holds at least that many dead slots more than were
+// already ended this way; the caller ends each with lib_C::setEvent(false, trackOff, <a live context>).
+struct DeadEvent {
+    std::string className;
+    bool trackOff;
+    long long ageSec;
+};
+std::vector<DeadEvent> TakeDeadSenders(bool (*wanted)(const std::string& className));
 
 // Teardown: drop the begin times, clear the session.
 void OnDisconnect();

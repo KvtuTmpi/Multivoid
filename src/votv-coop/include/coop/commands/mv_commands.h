@@ -51,6 +51,9 @@ struct Ports {
     int64_t (*now)() = nullptr;
     // One reply line to a caller, now or later (a seated player, or the host's own feed).
     void (*notify)(const Caller& to, std::string_view line) = nullptr;
+    // `/mv creature bring|kill <class>` (Kam 12-13, a lost Krampus): the engine's answer, one reply line
+    // (scare_fights::CreatureCommand). Null in a registry with no world: the leaf says so.
+    std::string (*creature)(bool kill, const std::string& classPart) = nullptr;
 };
 
 // Registers the `mv` root into `reg`. False when the registry refuses it.

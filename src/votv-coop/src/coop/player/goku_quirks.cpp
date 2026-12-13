@@ -9,6 +9,7 @@
 #include "coop/player/ki_fx.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
+#include "coop/world/scare_fights.h"
 #include "ue_wrap/actors/wisp.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
@@ -20,8 +21,10 @@
 #include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/sdk_profile.h"
+#include "ue_wrap/core/trace.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/engine_pawn.h"
 #include "ue_wrap/engine/hit_result.h"
 #include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/daynightcycle.h"
@@ -1224,6 +1227,26 @@ void SpawnHitFx(const SG::Call& c) {
     ue_wrap::hit_result::Hit h;
     if (!hr || bytes <= 0 || !ue_wrap::hit_result::Parse(hr, bytes, &h)) return;
     PunchFx(c.object, h.location, h.normal, h.physMaterial, SsjOn());
+    // Kam 12-13 (the Krampus punched out of the upstairs hallway): a creature the fist struck is watched, so it is
+    // never left in a wall or out of the world (scare_fights' safety net, the host's).
+    if (h.actor) coop::scare_fights::OnHeroHit(h.actor);
+}
+
+// Is the fist about to land on a creature: the camera's line, as far as the swing reaches and a little more, against
+// pawns only. Then Super Saiyan's x50 push stays off (the damage keeps it): a walking creature indoors was thrown
+// through the walls by it (Kam 12-13).
+constexpr float kAimCreatureCm = 400.f;
+bool AimsAtCreature(void* me) {
+    const ue_wrap::FVector eye = E::GetCameraLocation();
+    const ue_wrap::FRotator r = E::GetCameraRotation();
+    const float p = r.Pitch * 3.14159265f / 180.f, y = r.Yaw * 3.14159265f / 180.f;
+    const ue_wrap::FVector end{eye.X + std::cos(p) * std::cos(y) * kAimCreatureCm,
+                               eye.Y + std::cos(p) * std::sin(y) * kAimCreatureCm, eye.Z + std::sin(p) * kAimCreatureCm};
+    const uint8_t pawn = 2;   // EObjectTypeQuery3: Pawn
+    void* const ignore[1] = {me};
+    ue_wrap::trace::Hit h;
+    if (!ue_wrap::trace::LineHitForObjects(me, eye, end, &pawn, 1, ignore, 1, &h) || !h.blocked) return false;
+    return coop::scare_fights::IsCreature(h.actor);
 }
 
 SG::Verdict OnAttackPre(const SG::Call& c) {
@@ -1234,9 +1257,10 @@ SG::Verdict OnAttackPre(const SG::Call& c) {
     float* f = g_o.weapon >= 0 && g_o.wForce >= 0 ? FloatAt(me, g_o.weapon + g_o.wForce) : nullptr;
     if (!d || !f) return SG::Verdict::Run;
     const float m = SsjOn() ? kSsjMul : 1.f;
+    const float fm = SsjOn() && AimsAtCreature(me) ? 1.f : m;   // no x50 push on a creature (Kam 12-13)
     g_savedDamage = *d; g_savedForce = *f; g_scaled = true;
     *d = g_savedDamage * kDamageMul * m;
-    *f = g_savedForce * kForceMul * m;
+    *f = g_savedForce * kForceMul * fm;
     // One of the skin's punch takes: normal Goku has four DBZ hits, Super Saiyan the two strong punches.
     // attack() runs once per swing (the fire loop re-enters it only after playFPanim's reload runs out).
     coop::hero_voice::PlayEvent(HV::Punch);

@@ -55,15 +55,18 @@ bool g_watchLive = false;
 void* g_setEventFn = nullptr;      // lib_C::setEvent, resolved from its class on first need
 int32_t g_offActive = -1;          // isEventActive
 int32_t g_offContext = -1;         // __WorldContext, the sender
+int32_t g_offTrackOff = -1;        // deactivateAmbientTrack (-1: not read, the begin keeps false)
 
 // When each event the watch saw begin began, for the snapshot's elapsed time and the END line.
 struct Began {
     int32_t objIdx;         // the sender's slot (recycled-slot-safe liveness)
     std::string className;  // ClassOf(sender), narrowed: the event's implementation class
     long long ms;           // steady-clock ms at its setEvent(true)
+    bool trackOff;          // its deactivateAmbientTrack: the matching false must carry the same flag
 };
 std::unordered_map<void*, Began> g_began;
 uint32_t g_beganGen = 0;           // the world the begin times belong to
+int g_deadEnded = 0;               // dead senders' events ended by TakeDeadSenders in this world (their slots stay)
 
 long long NowMs() {
     using namespace std::chrono;
@@ -169,6 +172,7 @@ bool ResolveSetEvent() {
         return false;
     }
     g_offContext = ctx;
+    g_offTrackOff = R::FindParamOffset(g_setEventFn, L"deactivateAmbientTrack");
     return true;
 }
 
@@ -179,6 +183,7 @@ void ForgetOtherWorlds() {
     if (gen == g_beganGen) return;
     g_began.clear();
     g_beganGen = gen;
+    g_deadEnded = 0;
 }
 
 // HOST: an event began or ended, after the game's own bookkeeping ran, so the refcount the lines
@@ -193,7 +198,9 @@ void OnSetEventPost(const sg::Call& call) {
     ForgetOtherWorlds();
     const long long now = NowMs();
     if (active) {
-        const auto [it, fresh] = g_began.emplace(sender, Began{R::InternalIndexOf(sender), Narrow(R::ClassNameOf(sender)), now});
+        const bool trackOff = g_offTrackOff >= 0 && call.locals[g_offTrackOff] != 0;
+        const auto [it, fresh] =
+            g_began.emplace(sender, Began{R::InternalIndexOf(sender), Narrow(R::ClassNameOf(sender)), now, trackOff});
         if (fresh) UE_LOGI("event_active: BEGIN class=%s n=%d", it->second.className.c_str(), ReadRefcount());
         return;
     }
@@ -305,9 +312,48 @@ void OnReliable(const coop::net::EventSnapshotPayload& payload) {
     coop::event_fire_sync::ReplayInFlightRow(row);
 }
 
+bool TrackOffOf(void* sender, bool* out) {
+    const auto it = g_began.find(sender);
+    if (it == g_began.end() || !R::IsLiveByIndex(sender, it->second.objIdx)) return false;
+    if (out) *out = it->second.trackOff;
+    return true;
+}
+
+bool IsRegistered(void* sender) {
+    AE::Senders arr{};
+    if (!sender || !AE::EnsureResolved() || !AE::ReadSenders(arr) || arr.num < 0 || arr.num > 4096 || !arr.data)
+        return false;
+    for (int32_t i = 0; i < arr.num; ++i)
+        if (arr.data[i] == sender) return true;
+    return false;
+}
+
+std::vector<DeadEvent> TakeDeadSenders(bool (*wanted)(const std::string& className)) {
+    std::vector<DeadEvent> out;
+    ForgetOtherWorlds();
+    AE::Senders arr{};
+    if (!wanted || !AE::EnsureResolved() || !AE::ReadSenders(arr) || arr.num < 0 || arr.num > 4096) return out;
+    int deadSlots = 0;
+    for (int32_t i = 0; i < arr.num; ++i) {
+        void* o = arr.data ? arr.data[i] : nullptr;
+        if (!o || !R::IsLive(o)) ++deadSlots;
+    }
+    int32_t count = 0;
+    if (!AE::ReadCount(count) || count <= 0) return out;
+    const long long now = NowMs();
+    for (auto it = g_began.begin(); it != g_began.end() && deadSlots - g_deadEnded > 0;) {
+        if (R::IsLiveByIndex(it->first, it->second.objIdx) || !wanted(it->second.className)) { ++it; continue; }
+        out.push_back(DeadEvent{it->second.className, it->second.trackOff, (now - it->second.ms) / 1000});
+        ++g_deadEnded;
+        it = g_began.erase(it);
+    }
+    return out;
+}
+
 void OnDisconnect() {
     g_began.clear();
     g_beganGen = 0;
+    g_deadEnded = 0;
     g_session.store(nullptr, std::memory_order_release);
 }
 

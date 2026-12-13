@@ -8,11 +8,15 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 #include "coop/dev/perf_probe.h"
 #include "coop/player/players_registry.h"
 #include "ue_wrap/core/cached_obj_ref.h"
+#include "ue_wrap/core/fname_utils.h"
+#include "ue_wrap/core/object_index.h"
+#include "ue_wrap/core/reflection_props.h"
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/core/game_thread.h"
 #include "ue_wrap/core/log.h"
@@ -292,6 +296,74 @@ bool InterfaceOwnsTextLive(bool resolving) {
     return (resolving ? ActiveInterfaceResolving() : ActiveInterfaceCached()) != nullptr;
 }
 
+// The engine's own console (UConsole, the viewport's ViewportConsole; UE4SS ConsoleEnabler makes one
+// and binds F10 and Tilde to it, Kam 12-13: typing at it, V and T opened our menus). It is not a widget,
+// so neither term above sees it. Its state is the FName ConsoleState (NAME_None closed, "Typing" the
+// one-line prompt, "Open" the full console), which is not a reflected property in 4.27: the tick finds
+// the instance and the names, and the field is found by value the first time the console is seen open
+// (an aligned FName inside the object equal to Typing or Open), then read at that offset alone. The
+// keystroke path reads memory only.
+ue_wrap::CachedObjRef g_console;
+R::FName g_nameTyping{}, g_nameOpen{};
+int32_t g_consoleSize = 0;
+int32_t g_consoleStateOff = -1;
+std::atomic<bool> g_consoleOpen{false};
+
+void FirstConsoleInstance(void* ctx, void* obj, int32_t) {
+    void** out = static_cast<void**>(ctx);
+    if (*out || !obj || !R::IsLive(obj)) return;
+    if (R::NameStartsWith(R::NameOf(obj), L"Default__")) return;
+    *out = obj;
+}
+
+// The tick: resolve the names once and the console when it is not held (the slow cadence only, a
+// class lookup and an instance walk of one class).
+void ResolveConsole(bool slow) {
+    if (g_nameTyping.ComparisonIndex == 0 && ue_wrap::fname_utils::Resolved()) {
+        g_nameTyping = ue_wrap::fname_utils::StringToFName(L"Typing");
+        g_nameOpen = ue_wrap::fname_utils::StringToFName(L"Open");
+    }
+    if (!slow || g_console.Get()) return;
+    void* cls = ue_wrap::object_index::ClassByName(L"Console");
+    if (!cls) return;
+    void* found = nullptr;
+    ue_wrap::object_index::ForEachInstance(cls, &FirstConsoleInstance, &found);
+    if (!found) return;
+    const int32_t size = R::StructSize(R::ClassOf(found));
+    if (size <= 0x28 || size > 0x1000) return;
+    g_consoleSize = size;
+    g_console.Set(found);
+    UE_LOGI("input_owner: the engine console %p (%ls, %d bytes) is watched -- mod hotkeys stay off while it is open",
+            found, R::ClassNameOf(found).c_str(), size);
+}
+
+bool SameName(const R::FName& a, const R::FName& b) {
+    return a.ComparisonIndex == b.ComparisonIndex && a.Number == b.Number;
+}
+
+// Memory reads only: safe at the keystroke.
+bool ConsoleOpenLive() {
+    if (g_nameTyping.ComparisonIndex == 0) return false;
+    void* con = g_console.Get();
+    if (!con) return false;
+    const uint8_t* base = static_cast<const uint8_t*>(con);
+    const auto isOpen = [&](int32_t off) {
+        R::FName n;
+        std::memcpy(&n, base + off, sizeof(n));
+        return SameName(n, g_nameTyping) || SameName(n, g_nameOpen);
+    };
+    if (g_consoleStateOff >= 0) return isOpen(g_consoleStateOff);
+    // Not located yet: past UObject's own 0x28 bytes, every 4-aligned FName in the object.
+    for (int32_t off = 0x28; off + static_cast<int32_t>(sizeof(R::FName)) <= g_consoleSize; off += 4) {
+        if (isOpen(off)) {
+            g_consoleStateOff = off;
+            UE_LOGI("input_owner: the engine console's state found at +0x%X (it is open now)", off);
+            return true;
+        }
+    }
+    return false;
+}
+
 bool CallBoolNoArgs(void* widget, void* fn) {
     if (!widget || !fn) return false;
     bool ret = false;
@@ -410,6 +482,8 @@ void TickGameThread(bool doFullScan) {
     // array, so it may not ride the 10 Hz path.
     if (doFullScan) InstallInputModeSeam();
     ResolveOnce();
+    ResolveConsole(doFullScan);
+    g_consoleOpen.store(ConsoleOpenLive(), std::memory_order_relaxed);
     if (!g_fnHasKeyboardFocus || !g_clsUserWidget) {
         // Unresolved means unknown, and unknown reads as "the game might own text", so MayTakeKey
         // fails open.
@@ -530,7 +604,7 @@ void PublishOverlayOwnsText(bool owns) {
 }
 
 bool GameOwnsText() {
-    return g_ifaceOwnsText.load(std::memory_order_relaxed) ||
+    return g_consoleOpen.load(std::memory_order_relaxed) || g_ifaceOwnsText.load(std::memory_order_relaxed) ||
            g_scanOwnsText.load(std::memory_order_relaxed);
 }
 bool OverlayOwnsText() { return g_overlayOwnsText.load(std::memory_order_relaxed); }
@@ -570,6 +644,8 @@ bool MayTakeKey(unsigned vk) {
     // A key the game cannot turn into text is ours whoever owns the keyboard; F1 works inside the
     // console.
     if (!KeyCouldBeConsumedByText(vk)) return true;
+    // One of our own text fields (the chat bar, an ImGui field) has focus: the letter is typed there.
+    if (OverlayOwnsText()) return false;
     // Not yet observed from the game thread: unknown, so fail open toward the game.
     if (!g_everTicked.load(std::memory_order_relaxed)) return false;
 
@@ -582,6 +658,7 @@ bool MayTakeKey(unsigned vk) {
         // The interface term live; the scan term as published, since it walks GUObjectArray and
         // covers menu-only surfaces whose staleness costs a hotkey, never a character.
         if (InterfaceOwnsTextLive(/*resolving=*/false)) return false;
+        if (ConsoleOpenLive()) return false;   // the engine console (F10 / Tilde), Kam 12-13
         return !g_scanOwnsText.load(std::memory_order_relaxed);
     }
     return !GameOwnsText();

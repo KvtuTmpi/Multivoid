@@ -343,6 +343,15 @@ Handler ReloadLeaf(const Ports& p) {
     };
 }
 
+// `creature bring|kill <class>`: host console only (it acts at the host's feet, in the host's world).
+Handler CreatureLeaf(const Ports& p, bool kill) {
+    return [p, kill](Context& ctx) {
+        if (!p.hosted()) { ctx.Reply(kNoSession); return; }
+        if (p.creature == nullptr) { ctx.Reply("Creature commands are not available here."); return; }
+        ctx.Reply(p.creature(kill, ctx.texts[0]));
+    };
+}
+
 // A spec of the tree. Every changing leaf carries a Notify qualifier on the log node; the user
 // leaves carry the offline gate their PlayerOrId target needs.
 CommandSpec Spec(const char* name, std::string description) {
@@ -426,6 +435,19 @@ bool Register(Registry& reg, const Ports& p) {
                                false, true));
     mv.subVerbs.push_back(Leaf("listgroups", "Lists the groups.", {}, ListGroupsLeaf(p), false, false));
     mv.subVerbs.push_back(Leaf("reload", "Reloads the permission files from disk.", {}, ReloadLeaf(p), false, false));
+    {
+        const ArgSpec classArg{"class", ArgKind::Word, false};
+        CommandSpec creature = Spec("creature", "A lost creature (Kam 12-13): bring it to you or end it.");
+        CommandSpec bring = Leaf("bring", "Brings the nearest live creature whose class holds the word to you.",
+                                 {classArg}, CreatureLeaf(p, false), false, false);
+        bring.consoleOnly = true;
+        CommandSpec kill = Leaf("kill", "Ends the nearest live creature whose class holds the word, and its event.",
+                                {classArg}, CreatureLeaf(p, true), false, false);
+        kill.consoleOnly = true;
+        creature.subVerbs.push_back(std::move(bring));
+        creature.subVerbs.push_back(std::move(kill));
+        mv.subVerbs.push_back(std::move(creature));
+    }
     return reg.Register(std::move(mv), nullptr);
 }
 
