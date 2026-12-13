@@ -62,8 +62,8 @@ enum Kind : int { kHurt = 0, kDeath = 1, kJump = 2, kRagdoll = 3, kRareHurt = 4,
                   kChomp = 33, kFlyLoop = 34,   // a world event's bite and flight loop (majin_buu), WorldPlay only
                   kAppear = 35, kBark = 36, kWalk = 37, kIdle = 38, kAttack = 39, kEat = 40,   // roach_entity, WorldPlay only
                   kLullaby = 41, kLament = 42, kScream = 43, kPc = 44, kDay7 = 45, kDay7Start = 46,   // ls_entity, WorldPlay only
-                  kWhisper = 47, kBreath = 48,   // ls_entity's harassment, WorldPlay only
-                  kKinds = 49 };
+                  kWhisper = 47, kBreath = 48, kCrawl = 49,   // ls_entity's harassment, WorldPlay only
+                  kKinds = 50 };
 const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll", L"rarehurt",
                                           L"rage", L"burst", L"ssjloop", L"powerdown", L"punch", L"rumble",
                                           L"humstop", L"wake", L"sleeploop", L"song", L"sleepstop", L"songstop",
@@ -73,7 +73,7 @@ const wchar_t* const kKindName[kKinds] = {L"hurt", L"death", L"jump", L"ragdoll"
                                           L"chomp", L"flyloop",
                                           L"appear", L"bark", L"walk", L"idle", L"attack", L"eat",
                                           L"lullaby", L"lament", L"scream", L"pc", L"day7_", L"day7_start",
-                                          L"whisper", L"breath"};
+                                          L"whisper", L"breath", L"crawl"};
 bool WireOnly(int kind) {
     return kind == kHumStop || kind == kSleepStop || kind == kSongStop || kind == kGlowOn || kind == kGlowOff;
 }
@@ -1228,7 +1228,7 @@ void PlayEvent(Event e) {
     case Event::Appear: case Event::Bark: case Event::Walk: case Event::Idle: case Event::Attack: case Event::Eat:
     case Event::WHurt: case Event::WDeath:
     case Event::Lullaby: case Event::Lament: case Event::Scream: case Event::Pc: case Event::Day7: case Event::Day7Start:
-    case Event::Whisper: case Event::Breath:
+    case Event::Whisper: case Event::Breath: case Event::Crawl:
         return;   // a world creature's (roach_entity), WorldPlay only: never a body's
     }
     // The hum ends with the power-down (or a bare HumStop) whether or not anything else here can play.
@@ -1948,6 +1948,7 @@ Kind KindOfEvent(Event e) {
     case Event::Day7Start: return kDay7Start;
     case Event::Whisper:   return kWhisper;
     case Event::Breath:    return kBreath;
+    case Event::Crawl:     return kCrawl;
     }
     return kHumStop;
 }

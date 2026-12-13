@@ -103,8 +103,9 @@ constexpr const wchar_t* kMeshPath = L"/Game/Mods/VOTVCoop/ls/SK_LS.SK_LS";
 constexpr const wchar_t* kClipPaths[] = {
     L"/Game/Mods/VOTVCoop/ls/A_LS_Idle.A_LS_Idle",   L"/Game/Mods/VOTVCoop/ls/A_LS_Stare.A_LS_Stare",
     L"/Game/Mods/VOTVCoop/ls/A_LS_Walk.A_LS_Walk",   L"/Game/Mods/VOTVCoop/ls/A_LS_Run.A_LS_Run",
-    L"/Game/Mods/VOTVCoop/ls/A_LS_Scream.A_LS_Scream"};
-enum Clip : uint8_t { kClipIdle = 0, kClipStare, kClipWalk, kClipRun, kClipScream, kClipCount };
+    L"/Game/Mods/VOTVCoop/ls/A_LS_Scream.A_LS_Scream",
+    L"/Game/Mods/VOTVCoop/ls/A_LS_Crawl.A_LS_Crawl"};   // optional (Kam's Grudge crawl, to come): the day-7 chase
+enum Clip : uint8_t { kClipIdle = 0, kClipStare, kClipWalk, kClipRun, kClipScream, kClipCrawl, kClipCount };
 constexpr float kYawOffset = -90.f;           // the Blender pipeline's mesh faces +Y in UE
 constexpr float kChestCm = 140.f;             // her chest over her feet (she is 190 cm)
 constexpr int kMatSlots = 2;                  // body, hair
@@ -123,7 +124,7 @@ constexpr const wchar_t* kNoteClasses[] = {L"prop_notebook_paper_C", L"prop_note
 
 // ---- her sounds: hero_voice world clips ls.<kind><N>.wav beside the paks ----
 constexpr const char* kClipName = "ls";
-constexpr int kChLoop = 23, kChShot = 24, kChWide = 25;   // hero_voice's world channels (kWorldChannels 26)
+constexpr int kChLoop = 23, kChShot = 24, kChWide = 25, kChCrawl = 26;   // hero_voice's world channels (kWorldChannels 26)
 constexpr float kShotRangeCm = 4500.f, kChaseRangeCm = 7000.f;
 
 // ---- the rules (Kam 12-13; numbers to confirm) ----
@@ -296,7 +297,7 @@ struct Copy {
 Copy g_c;
 ue_wrap::GcPin g_meshPin, g_clipPins[kClipCount];
 void* g_clips[kClipCount] = {};
-int32_t g_clipIdx[kClipCount] = {-1, -1, -1, -1, -1};
+int32_t g_clipIdx[kClipCount] = {-1, -1, -1, -1, -1, -1};
 bool g_clipsLoaded = false;
 enum Manifest : uint8_t { kMfNone = 0, kMfReveal = 1, kMfApparition = 2, kMfAttack = 3 };
 
@@ -313,7 +314,8 @@ void LoadClips() {
     for (int i = 0; i < kClipCount; ++i) {
         void* a = ue_wrap::asset_load::LoadObjectByPath(kClipPaths[i]);
         if (!a || !R::IsLive(a)) {
-            UE_LOGW("ls_entity: her clip %ls did not load", kClipPaths[i]);
+            if (i == kClipCrawl) UE_LOGI("ls_entity: no crawl clip in ls.pak yet -- her day-7 chase runs");
+            else UE_LOGW("ls_entity: her clip %ls did not load", kClipPaths[i]);
             continue;
         }
         g_clipPins[i].Pin(a);
@@ -322,6 +324,7 @@ void LoadClips() {
     }
 }
 bool PlayClip(uint8_t clip) {
+    if (clip == kClipCrawl && !g_clips[kClipCrawl]) clip = kClipRun;   // no crawl here (yet): she runs
     if (clip >= kClipCount || !g_c.comp || !ActorLive() || !g_clips[clip] || !R::IsLiveByIndex(g_clips[clip], g_clipIdx[clip]))
         return false;
     static void* s_fn = nullptr;
@@ -414,9 +417,12 @@ void EndEvent(const char* why) {
     UE_LOGI("ls_entity: the event state she set is ended (%s) on %s: %d", why, ActorLive() ? "her copy" : "the gamemode",
             ok ? 1 : 0);
 }
+void LockDoors(bool lock, const char* why);
 void EndLocal(const char* why) {
     if (!g_c.active) return;
     HV::WorldStop(kChLoop);
+    HV::WorldStop(kChCrawl);
+    LockDoors(false, why);   // never left locked past her
     EndEvent(why);
     if (ActorLive()) E::DestroyActor(g_c.actor);
     UE_LOGI("ls_entity: her copy went here (%s)", why);
@@ -448,6 +454,7 @@ void TickCopy(int64_t dtMs, bool host) {
     if (ActorLive() && g_c.clip != g_c.shownClip && PlayClip(g_c.clip)) g_c.shownClip = g_c.clip;
     if (ActorLive() && std::fabs(g_c.opacity - g_c.shownOpacity) > 0.01f) ApplyOpacity(g_c.opacity);
     if (HV::WorldPlaying(kChLoop)) HV::WorldMove(kChLoop, g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestCm);
+    if (HV::WorldPlaying(kChCrawl)) HV::WorldMove(kChCrawl, g_c.pos.x, g_c.pos.y, g_c.pos.z + 30.f);
 }
 
 // ===================================================================================================================
@@ -467,8 +474,10 @@ enum Fx : uint8_t {
     kFxPhantom = 12,    // a game sound with nothing behind it: kPhantoms[order] at x,y,z, gain speaker/100
     kFxSteps = 13,      // phantom footsteps: `order` steps walking up to x,y,z from the side `speaker` x2 degrees
     kFxSwitch = 14,     // she flipped the light switch at x,y,z: its lights now `order` (1 on, 0 off) on every peer
+    kFxDoors = 15,      // her night-7 attack: the base's outside doors locked (`order` 1) or let go (0) on every peer
 };
 void ApplySwitch(const Pt& at, bool on);
+void LockDoors(bool lock, const char* why);
 // Her phantom sounds (Kam 12-13: "player footstep sounds, door opening sounds, light switch sounds, pretty much anything
 // to make the player paranoid"): the game's own assets, played where nothing happens.
 constexpr const wchar_t* kPhantoms[] = {
@@ -799,6 +808,7 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
     case kFxSwitch:
         if (!IsHost()) ApplySwitch(at, order != 0);
         break;
+    case kFxDoors: LockDoors(order != 0, order != 0 ? "her attack" : "the host let them go"); break;
     case kFxSteps: {
         const float a = static_cast<float>(speaker) * 2.f * 3.14159265f / 180.f;
         g_steps.total = g_steps.left = std::clamp<int>(order, 2, 14);
@@ -821,10 +831,15 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         const HV::Event e = speaker == 1 ? HV::Event::Scream : HV::Event::Day7;
         if (HV::WorldPlay(kChLoop, kClipName, e, order, false, at.x, at.y, at.z, 1.2f, 0) < 0) return false;
         HV::WorldRange(kChLoop, kChaseRangeCm);
+        // Kam's bone-snapping crawl (ls.crawl1..N.wav, optional): under the screams, a new take whenever one ends
+        if (!HV::WorldPlaying(kChCrawl) && HV::WorldClipCount(kClipName, HV::Event::Crawl) > 0 &&
+            HV::WorldPlay(kChCrawl, kClipName, HV::Event::Crawl, -1, false, at.x, at.y, at.z, 0.8f, 0) >= 0)
+            HV::WorldRange(kChCrawl, kChaseRangeCm);
         break;
     }
     case kFxChaseStop:
         HV::WorldStop(kChLoop);
+        HV::WorldStop(kChCrawl);
         if (g_shotWish.fx == kFxChase) g_shotWish.until = 0;
         break;
     case kFxPassOut: {
@@ -1676,6 +1691,55 @@ bool Apparition(void* sw, void* root, int night) {
     }
     return false;
 }
+// ---- every peer: her night-7 lock on the base's OUTSIDE doors (Kam 12-13) ----
+// An outside door: near the base, open sky (no roof in 30 m up) on one side of it and a roof on the other. Locked =
+// shut (force-snap) and unpowered (`active` false), held so every 250 ms: her cut's blackout opens doors that do not
+// ignore one, and a press opens an unpowered door by hand while the power is off. Let go (each door's own `active`
+// back) when she gets someone, after 2 minutes, when her copy goes, the world unloads or the session ends.
+struct LockedDoor { void* d; int32_t idx; bool wasActive; };
+std::vector<LockedDoor> g_locked;
+int64_t g_lockedAt = 0, g_lockTickAt = 0;
+constexpr int64_t kDoorLockCapMs = 120000;
+bool SkyAbove(const Pt& p) { return Clear(p, {p.x, p.y, p.z + 3000.f}); }
+void LockDoors(bool lock, const char* why) {
+    if (!lock) {
+        if (g_locked.empty()) return;
+        int n = 0;
+        for (const LockedDoor& l : g_locked)
+            if (l.d && R::IsLiveByIndex(l.d, l.idx)) { ue_wrap::door::WriteActive(l.d, l.wasActive); ++n; }
+        g_locked.clear();
+        g_lockedAt = 0;
+        UE_LOGI("ls_entity: the base's outside doors are let go (%s): %d", why, n);
+        return;
+    }
+    if (!g_locked.empty() || !ue_wrap::door::EnsureResolved()) return;
+    for (void* d : R::FindObjectsByClass(L"door_C")) {
+        if (!d || !R::IsLive(d)) continue;
+        const Pt at = PlaceOf(d);
+        if (!NearBase(at)) continue;
+        const ue_wrap::FVector f = E::GetActorForwardVector(d);
+        const Pt a{at.x + f.X * 180.f, at.y + f.Y * 180.f, at.z + 100.f}, b{at.x - f.X * 180.f, at.y - f.Y * 180.f, at.z + 100.f};
+        if (SkyAbove(a) == SkyAbove(b)) continue;   // both sides roofed (or both open): not an outside door
+        bool act = true;
+        ue_wrap::door::TryReadActive(d, act);
+        g_locked.push_back({d, R::InternalIndexOf(d), act});
+    }
+    g_lockedAt = NowMs();
+    g_lockTickAt = 0;
+    UE_LOGI("ls_entity: %zu outside doors of the base LOCKED (%s)", g_locked.size(), why);
+}
+void TickDoors(int64_t now) {
+    if (g_locked.empty()) return;
+    if (now - g_lockedAt > kDoorLockCapMs) { LockDoors(false, "2 minutes passed"); return; }
+    if (now < g_lockTickAt) return;
+    g_lockTickAt = now + 250;
+    for (const LockedDoor& l : g_locked) {
+        if (!l.d || !R::IsLiveByIndex(l.d, l.idx)) continue;
+        bool open = false, act = false;
+        if (ue_wrap::door::TryReadOpenIntent(l.d, open) && open) ue_wrap::door::ForceClose(l.d);
+        if (ue_wrap::door::TryReadActive(l.d, act) && act) ue_wrap::door::WriteActive(l.d, false);
+    }
+}
 bool PickPrey(Target& t);
 // Kam 12-13 "make her smart": the rooms she darkened (switches she put out). While a player is in one and its light
 // is still off, she works faster there and picks that player first.
@@ -1989,7 +2053,10 @@ bool StartAttack(int nightIdx) {
     if (!SomeoneInBase(t)) return false;   // she only strikes inside the base: she waits for them to come home
     PowerCut("her attack");
     HostFx(kFxDay7Start, kBaseCentre);
-    Pt at = AroundPlayer(t, 1500.f, 2200.f);
+    HostFx(kFxDoors, kBaseCentre, 1);   // Kam: the base doors LOCK so nobody can escape
+    // Kam: "she comes from her hole in the basement" -- her box behind the fake wall (or where it stood)
+    Pt at = BoxLive() ? PlaceOf(g_box) : g_s.box ? g_s.boxAt : g_s.boxAt0;
+    if (Dist3D(at, Pt{}) < 1.f) at = AroundPlayer(t, 1500.f, 2200.f);
     StartManifest(kMfAttack, at, 1.f, kClipScream, "night 7 -- the attack");
     g_m.prey = t.slot;
     g_m.chaseAt = NowMs() + kChaseScreamMs;
@@ -2030,10 +2097,11 @@ void TickChase(int64_t now, int64_t dtMs) {
         StartFade("her prey left the base");
         return;
     }
-    g_c.clip = kClipRun;
+    g_c.clip = g_clips[kClipCrawl] ? kClipCrawl : kClipRun;
     if (Dist2D(g_c.pos, prey.at) < kCatchCm && std::fabs(g_c.pos.z - prey.at.z) < 200.f) {
         g_m.caught = true;
         HostFx(kFxChaseStop, g_c.pos);
+        HostFx(kFxDoors, kBaseCentre, 0);   // Kam: "doors of course unlock when she gets someone"
         HostFx(kFxScream, {g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestCm}, static_cast<uint8_t>(RandInt(16)), 120);
         HostFx(kFxPassOut, prey.at, 0, static_cast<uint8_t>(prey.slot));
         g_c.clip = kClipScream;
@@ -2469,11 +2537,13 @@ void Tick() {
             Send(PoseNow(N::kStoryOpPose));
         }
     }
+    TickDoors(now);
     if (coop::players::Registry::Get().Local()) {
         TickSanity(now, dt);   // her mark on this player's sanity, also after she goes
         TickPcScare(now);
     } else {
         g_san = San{};         // a world unloaded: nothing to give back
+        g_locked.clear();      // its doors are gone with it
         g_scare.startAt = 0;
     }
     if (!g_c.active) return;
@@ -2557,6 +2627,7 @@ void QueueConnectBroadcastForSlot(int slot) {
 void OnDisconnect() {
     if (auto* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
     EndLocal("the session ended");
+    LockDoors(false, "the session ended");
     g_san = San{};
     g_m = Run{};
     g_seq = kSeqNone;
