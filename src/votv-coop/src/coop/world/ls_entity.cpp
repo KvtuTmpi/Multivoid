@@ -145,7 +145,7 @@ constexpr float kChaseSpeed = 560.f, kCatchCm = 130.f;
 constexpr int64_t kChaseCapMs = 180000;
 constexpr int64_t kChaseScreamMs = 3000;      // she screams this long before the chase starts
 // The nightly acts: one every kActEveryMs (night 1) .. kActEvery7Ms (night 7), +-35%.
-constexpr int64_t kActEveryMs = 100000, kActEvery7Ms = 25000;
+constexpr int64_t kActEveryMs = 120000, kActEvery7Ms = 15000;   // between bursts: night 1 .. night 7 (geometric)
 // The base (roach_entity's boxes, widened down for the basement).
 struct Pt { float x, y, z; };
 constexpr Pt kBaseCentre = {-460.f, 1360.f, 6250.f};
@@ -461,7 +461,9 @@ enum Fx : uint8_t {
     kFxBreath = 11,     // ls.breath<order+1> at x,y,z, gain speaker/100 (a low scream when there is none)
     kFxPhantom = 12,    // a game sound with nothing behind it: kPhantoms[order] at x,y,z, gain speaker/100
     kFxSteps = 13,      // phantom footsteps: `order` steps walking up to x,y,z from the side `speaker` x2 degrees
+    kFxSwitch = 14,     // she flipped the light switch at x,y,z: its lights now `order` (1 on, 0 off) on every peer
 };
+void ApplySwitch(const Pt& at, bool on);
 // Her phantom sounds (Kam 12-13: "player footstep sounds, door opening sounds, light switch sounds, pretty much anything
 // to make the player paranoid"): the game's own assets, played where nothing happens.
 constexpr const wchar_t* kPhantoms[] = {
@@ -842,6 +844,9 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         break;
     }
     case kFxPhantom: PlayPhantom(order, at, speaker / 100.f); break;
+    case kFxSwitch:
+        if (!IsHost()) ApplySwitch(at, order != 0);
+        break;
     case kFxSteps: {
         const float a = static_cast<float>(speaker) * 2.f * 3.14159265f / 180.f;
         g_steps.total = g_steps.left = std::clamp<int>(order, 2, 14);
@@ -914,8 +919,44 @@ void Send(const N::StoryEventPayload& p, int onlySlot = -1) {
     else s->SendReliable(N::ReliableKind::StoryEvent, &p, sizeof(p));
 }
 // HOST: an effect here and on every client.
+// ---- HOST: never two of her sounds at once (Kam 12-13) -- every audible thing she does holds this until it ends ----
+int64_t g_busyUntil = 0;
+bool g_actDid = false;   // the act under way did something
+void HoldSound(int ms) {
+    g_actDid = true;
+    if (ms > 0) g_busyUntil = std::max(g_busyUntil, NowMs() + ms);
+}
+int ClipMs(HV::Event e, uint8_t order, int fallback) {
+    const int n = HV::WorldClipCount(kClipName, e);
+    const int ms = n > 0 ? HV::WorldClipMs(kClipName, e, order % n) : -1;
+    return ms > 0 ? ms : fallback;
+}
+int PhantomMs(int i) {   // the game sound's own SoundBase.Duration (a looping one counts 8 s)
+    void* snd = PhantomSound(i);
+    if (!snd) return 2500;
+    const int32_t off = R::FindPropertyOffset(R::ClassOf(snd), L"Duration");
+    if (off < 0) return 2500;
+    const float s = *reinterpret_cast<const float*>(static_cast<uint8_t*>(snd) + off);
+    return std::isfinite(s) && s > 0.f ? static_cast<int>(std::min(s, 8.f) * 1000.f) : 2500;
+}
+int FxSoundMs(uint8_t fx, uint8_t order) {
+    switch (fx) {
+    case kFxLament: return ClipMs(HV::Event::Lament, 0, 17300);
+    case kFxLullaby: return ClipMs(HV::Event::Lullaby, 0, 30000);
+    case kFxDay7Start: return ClipMs(HV::Event::Day7Start, 0, 6000);
+    case kFxScream: return ClipMs(HV::Event::Scream, order, 3000);
+    case kFxPc: return ClipMs(HV::Event::Pc, order, 2000);
+    case kFxWhisper: return ClipMs(HV::Event::Whisper, order, 3000);
+    case kFxBreath: return ClipMs(HV::Event::Breath, order, 3000);
+    case kFxPhantom: return PhantomMs(order);
+    case kFxSteps: return 520 * std::clamp<int>(order, 2, 14) + 300;
+    case kFxCut: return 2000;
+    default: return 0;
+    }
+}
 void HostFx(uint8_t fx, const Pt& at, uint8_t order = 0, uint8_t speaker = 0) {
     PlayFx(fx, order, speaker, at);
+    HoldSound(FxSoundMs(fx, order));
     if (!IsHost()) return;
     N::StoryEventPayload p{};
     p.event = N::kStoryEventLs;
@@ -1554,6 +1595,8 @@ SG::Verdict OnSellPre(const SG::Call& call) {
 
 // ---- HOST: the nights ----
 int64_t g_nextAct = 0;
+int g_burstLeft = 0, g_burstTries = 0;
+uint32_t g_burstUsed = 0;
 std::vector<std::pair<void*, int32_t>> g_switches;
 int64_t g_switchesAt = 0;
 void ListSwitches(int64_t now) {
@@ -1611,25 +1654,64 @@ bool Apparition(void* sw, void* root, int night) {
     }
     return false;
 }
+bool PickPrey(Target& t);
+// A client lands her flip: the switch nearest x,y,z through its own use() (the switch moves and its lamps with it),
+// then the group set outright if the breaker gate held use() back.
+void ApplySwitch(const Pt& at, bool on) {
+    if (!LS::EnsureSwitchResolved() || !LS::EnsureResolved()) return;
+    ListSwitches(NowMs());
+    void* best = nullptr;
+    float bd = 80.f;
+    for (auto& [sw, idx] : g_switches) {
+        if (!R::IsLiveByIndex(sw, idx)) continue;
+        const float dd = Dist3D(PlaceOf(sw), at);
+        if (dd < bd) { bd = dd; best = sw; }
+    }
+    void* root = best ? LS::SwitchRoot(best) : nullptr;
+    bool cur = !on;
+    if (!root || !LS::TryReadActive(root, cur) || cur == on) return;
+    LS::CallUse(best);
+    if (LS::TryReadActive(root, cur) && cur != on) LS::ApplyGroupState(root, on);
+}
+// Kam 12-13: she really turns the lights off where a player is (the switch nearest them, in their room first), off
+// four times in five; a flip she makes stays until a player flips it back. Every peer lands it (kFxSwitch).
 void ActLight(int night) {
     if (!LS::EnsureSwitchResolved() || !LS::EnsureResolved()) return;
     ListSwitches(NowMs());
     if (g_switches.empty()) return;
-    for (int tries = 0; tries < 6; ++tries) {
-        auto& [sw, idx] = g_switches[RandInt(static_cast<int>(g_switches.size()))];
+    Target t{};
+    if (!PickPrey(t)) return;
+    const bool wantOn = Rand(0.f, 1.f) >= 0.8f;
+    struct C { void* sw; void* root; float d; };
+    std::vector<C> cs;
+    for (auto& [sw, idx] : g_switches) {
         if (!R::IsLiveByIndex(sw, idx)) continue;
         void* root = LS::SwitchRoot(sw);
-        bool gate = false;
+        bool gate = false, on = false;
         if (!root || !LS::TryReadBreaker(root, gate) || !gate) continue;   // its breaker is off: a press moves nothing
-        bool was = false;
-        LS::TryReadActive(root, was);
-        if (!LS::CallUse(sw)) continue;
-        bool now = was;
-        LS::TryReadActive(root, now);
-        UE_LOGI("ls_entity: night %d -- she flips a light switch (%d -> %d)", night, was ? 1 : 0, now ? 1 : 0);
-        if (was && !now && Rand(0.f, 1.f) < 0.2f + 0.08f * static_cast<float>(night)) Apparition(sw, root, night);
-        return;
+        if (!LS::TryReadActive(root, on) || on == wantOn) continue;        // already the way she wants it
+        cs.push_back({sw, root, Dist3D(PlaceOf(sw), t.at)});
     }
+    if (cs.empty()) return;
+    std::sort(cs.begin(), cs.end(), [](const C& a, const C& b) { return a.d < b.d; });
+    size_t pool = 0;
+    while (pool < cs.size() && cs[pool].d < 1200.f) ++pool;   // the room they are in
+    if (pool == 0) pool = std::min<size_t>(cs.size(), 2);     // else the nearest
+    const C& c = cs[RandInt(static_cast<int>(pool))];
+    bool was = !wantOn, now = !wantOn;
+    LS::TryReadActive(c.root, was);
+    LS::CallUse(c.sw);
+    LS::TryReadActive(c.root, now);
+    if (now != wantOn) {
+        LS::ApplyGroupState(c.root, wantOn);
+        LS::TryReadActive(c.root, now);
+    }
+    if (now == was) return;
+    HostFx(kFxSwitch, PlaceOf(c.sw), now ? 1 : 0);
+    UE_LOGI("ls_entity: night %d -- she turns the lights %s near slot %d (%.0f cm away)", night, now ? "ON" : "OFF",
+            t.slot, static_cast<double>(c.d));
+    HoldSound(700);   // the switch's own click
+    if (was && !now && Rand(0.f, 1.f) < 0.2f + 0.08f * static_cast<float>(night)) Apparition(c.sw, c.root, night);
 }
 bool PickPrey(Target& t) {
     if (SomeoneInBase(t)) return true;
@@ -1728,6 +1810,7 @@ void ActPush(int night) {
     if (!SomeoneInBase(t)) return;
     const Pt at = AroundPlayer(t, 300.f, 700.f);
     RadialPush({at.x, at.y, at.z + 40.f}, 260.f, 350.f + 90.f * static_cast<float>(night));
+    HoldSound(1800);   // things falling
     UE_LOGI("ls_entity: night %d -- she pushes things over near slot %d", night, t.slot);
 }
 void ActDoor(int night) {
@@ -1743,6 +1826,7 @@ void ActDoor(int night) {
     void* d = shut[RandInt(static_cast<int>(shut.size()))];
     const bool ok = ue_wrap::door::CallDoorOpen(d, /*bypass*/ false);   // keycards and locks hold: a locked door stays shut
     UE_LOGI("ls_entity: night %d -- she opens a door %d", night, ok ? 1 : 0);
+    if (ok) HoldSound(1800);
 }
 void ActPc(int night) {
     ue_wrap::laptop::PowerState ps;
@@ -1759,7 +1843,9 @@ void ActPc(int night) {
     HostFx(kFxPc, at, static_cast<uint8_t>(RandInt(16)));
     UE_LOGI("ls_entity: night %d -- she turns the computer off", night);
 }
-void HostAct(int night) {
+int ActType(int what) { return what == 6 ? 2 : what; }   // a whisper near or behind is one kind
+// One act, never a kind already in `used` (a bit per ActType); the act done, or -1 when nothing happened.
+int HostAct(int night, uint32_t used) {
     struct W { int what; float w; };
     const float n = static_cast<float>(night);
     // Early nights mostly phantom sounds (subtle); screams and whispers grow with the night.
@@ -1767,13 +1853,19 @@ void HostAct(int night) {
                     {4, night >= 2 ? 0.4f * n : 0.f}, {5, night >= 3 ? 0.35f * n : 0.f}, {6, 0.5f + 0.6f * n},
                     {7, std::max(1.5f, 9.f - 1.1f * n)}};
     float sum = 0.f;
-    for (const W& w : ws) sum += w.w;
+    for (const W& w : ws) sum += (used >> ActType(w.what)) & 1u ? 0.f : w.w;
+    if (sum <= 0.f) return -1;
     float r = Rand(0.f, sum);
-    int what = 0;
+    int what = -1;
     for (const W& w : ws) {
-        if (r < w.w) { what = w.what; break; }
-        r -= w.w;
+        const float ww = (used >> ActType(w.what)) & 1u ? 0.f : w.w;
+        if (ww <= 0.f) continue;
+        what = w.what;
+        if (r < ww) break;
+        r -= ww;
     }
+    if (what < 0) return -1;
+    g_actDid = false;
     g_dbg.last = static_cast<uint8_t>(1 + what);
     g_dbg.lastAt = NowMs();
     switch (what) {
@@ -1786,6 +1878,7 @@ void HostAct(int night) {
     case 6: ActWhisper(night, false); break;
     default: ActPhantom(night); break;
     }
+    return g_actDid ? what : -1;
 }
 
 // ---- HOST: the night-7 attack ----
@@ -2044,12 +2137,29 @@ void HostClock(int64_t now) {
             }
         }
     }
-    if (now < g_nextAct) return;
+    // Kam 12-13: a burst of 3 different acts, each after the last one's sound ended + 1-4 s, never two sounds at once;
+    // between bursts ~120 s on night 1, ~45 s on night 4, ~15 s on night 7 (+-35%, a third of that under the test).
+    if (now < g_nextAct || now < g_busyUntil) return;
+    if (LivePlayers().empty()) { g_nextAct = now + 5000; return; }
+    if (g_burstLeft <= 0) { g_burstLeft = 3; g_burstUsed = 0; g_burstTries = 0; }
+    const int what = HostAct(night, g_burstUsed);
+    if (what >= 0) {
+        g_burstUsed |= 1u << ActType(what);
+        --g_burstLeft;
+    } else if (++g_burstTries >= 10) {
+        g_burstLeft = 0;   // nothing more she can do now
+    } else {
+        g_nextAct = now + 300;   // that act found nothing: another kind at once
+        return;
+    }
+    const int64_t after = std::max(now, g_busyUntil);
+    if (g_burstLeft > 0) {
+        g_nextAct = after + static_cast<int64_t>(Rand(1000.f, 4000.f));
+        return;
+    }
     const float f = static_cast<float>(night - 1) / (kNights - 1);
-    const float every = static_cast<float>(kActEveryMs) + (static_cast<float>(kActEvery7Ms) - kActEveryMs) * f;
-    g_nextAct = now + static_cast<int64_t>(every * Rand(0.65f, 1.35f) * (g_testEnv == 1 ? 0.3f : 1.f));
-    if (LivePlayers().empty()) return;
-    HostAct(night);
+    const float gap = static_cast<float>(kActEveryMs) * std::pow(static_cast<float>(kActEvery7Ms) / kActEveryMs, f);
+    g_nextAct = after + static_cast<int64_t>(gap * Rand(0.65f, 1.35f) * (g_testEnv == 1 ? (1.f / 3.f) : 1.f));
 }
 
 // ---- every peer: its own player's flashlight on her ----
