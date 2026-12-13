@@ -474,7 +474,7 @@ void SpawnCopy(const Pt& feet) {
     g_c.played = false;
     ApplyScale();
     PlaceActor(feet, g_c.yaw);
-    coop::visitor_light::Attach(actor, comp, kChestAboveFeet * g_c.scale, 0.f, g_c.scale, kYawOffset);
+    // No visitor_light (Kam 12-13 "dont make him glow"): he stays as dark as the room he is in.
     // The game's event state (Kam 12-13 "the game's event music"): the game's own track plays (trackOff false).
     g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, false, actor);
     UE_LOGI("roach_entity: his copy stands (%p) at scale %.2f (%.0f cm long, %.0f wide), event state set %d", actor,
@@ -593,7 +593,7 @@ void TickVanish() {
     if (std::fabs(share - g_c.shownShare) > 0.01f || (share <= 0.f && g_c.shownShare > 0.f)) {
         g_c.shownShare = share;
         ApplyScale();
-        coop::visitor_light::SetShare(g_c.actor, share);
+
     }
     if (share <= 0.f && !g_c.poofed) {
         g_c.poofed = true;
@@ -606,7 +606,7 @@ void TickVanish() {
 
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
-    coop::visitor_light::Tick();
+
     if (!ActorLive() && g_c.actor) {
         UE_LOGW("roach_entity: his copy is gone from the world -- made again once a player stands in one");
         g_c.actor = nullptr;
