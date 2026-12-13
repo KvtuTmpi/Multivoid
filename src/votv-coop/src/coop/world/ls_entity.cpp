@@ -48,6 +48,8 @@
 #include "ue_wrap/core/script_gate.h"
 #include "ue_wrap/core/trace.h"
 #include "ue_wrap/core/types.h"
+#include "ue_wrap/desk/comp_pane.h"
+#include "ue_wrap/desk/console_desk.h"
 #include "ue_wrap/devices/door.h"
 #include "ue_wrap/devices/laptop.h"
 #include "ue_wrap/devices/lightswitch.h"
@@ -340,7 +342,10 @@ void SpawnCopy() {
     g_c.actorIdx = R::InternalIndexOf(actor);
     g_c.comp = comp;
     E::SetActorEnableCollision(actor, false);   // a ghost: nothing bumps her
-    for (int i = 0; i < kMatSlots; ++i) g_c.mids[i] = E::CreateDynamicMaterialInstance(comp, i);
+    for (int i = 0; i < kMatSlots; ++i) {
+        g_c.mids[i] = E::CreateDynamicMaterialInstance(comp, i);
+        if (g_c.mids[i]) E::SetScalarParameterValue(g_c.mids[i], L"glow", 0.f);   // Kam 12-13: she must NOT glow
+    }
     LoadClips();
     g_c.shownClip = 0xFF;
     g_c.shownOpacity = -1.f;
@@ -363,20 +368,37 @@ void BeginLocal(const Pt& feet, float yaw, uint32_t eventMs, uint8_t phase) {
     SpawnCopy();
     HV::WorldWarm(kClipName);
 }
+// The game's event state she set, ended whatever became of her copy (the Krampus lesson: a sender that died without
+// its setEvent(false) left saving and sleep off for good). On her live copy when it stands, else on the gamemode, a
+// live context that takes the count down without removing a sender. A world that unloaded took its count with it.
+void EndEvent(const char* why) {
+    if (!g_c.eventSet) return;
+    g_c.eventSet = false;
+    if (!ActorLive() && IsHost()) {
+        // The host's watch sees her dead copy still counted; scare_fights' stuck step (it takes dead SkeletalMeshActor
+        // senders) ends it once -- ending it here as well would take the count down twice.
+        UE_LOGI("ls_entity: her copy died with the event on (%s) -- scare_fights' stuck step ends it", why);
+        return;
+    }
+    void* ctx = ActorLive() ? g_c.actor : ue_wrap::world_singleton::Gamemode();
+    const bool ok = ctx && ue_wrap::votv_lib::SetEvent(false, true, ctx);
+    UE_LOGI("ls_entity: the event state she set is ended (%s) on %s: %d", why, ActorLive() ? "her copy" : "the gamemode",
+            ok ? 1 : 0);
+}
 void EndLocal(const char* why) {
     if (!g_c.active) return;
     HV::WorldStop(kChLoop);
-    const bool cleared = ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, true, g_c.actor);
+    EndEvent(why);
     if (ActorLive()) E::DestroyActor(g_c.actor);
-    UE_LOGI("ls_entity: her copy went here (%s), event state cleared %d", why, cleared ? 1 : 0);
+    UE_LOGI("ls_entity: her copy went here (%s)", why);
     g_c = Copy{};
 }
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
     if (!ActorLive() && g_c.actor) {
+        EndEvent("her copy left the world");
         g_c.actor = nullptr;
         g_c.comp = nullptr;
-        g_c.eventSet = false;
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;
     }
@@ -507,7 +529,22 @@ void TickWideWish() {
     if (NowMs() > g_wideWish.until) { g_wideWish.until = 0; return; }
     if (WidePlay(g_wideWish.e, g_wideWish.pick) >= 0) g_wideWish.until = 0;
 }
+// A one-shot whose clips were not warm yet is tried again for a few seconds (the Roach's first sound was lost so).
+struct ShotWish { uint8_t fx = 0, order = 0, speaker = 0; Pt at{}; int64_t until = 0, nextAt = 0; };
+ShotWish g_shotWish;
+bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at);
 void PlayFx(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
+    if (PlayFxOnce(fx, order, speaker, at)) return;
+    g_shotWish = {fx, order, speaker, at, NowMs() + 4000, NowMs() + 250};
+}
+void TickShotWish(int64_t now) {
+    if (g_shotWish.until == 0 || now < g_shotWish.nextAt) return;
+    if (now > g_shotWish.until) { g_shotWish.until = 0; return; }
+    g_shotWish.nextAt = now + 250;
+    if (PlayFxOnce(g_shotWish.fx, g_shotWish.order, g_shotWish.speaker, g_shotWish.at)) g_shotWish.until = 0;
+}
+// True when it is done (or has its own retry); false when a clip of hers was not warm yet.
+bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
     HV::WorldWarm(kClipName);
     switch (fx) {
     case kFxLament: Wide(HV::Event::Lament, -1); break;
@@ -526,8 +563,9 @@ void PlayFx(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         const int n = HV::WorldClipCount(kClipName, HV::Event::Scream);
         const int pick = n > 0 ? order % n : -1;
         if (HV::WorldPlay(kChShot, kClipName, HV::Event::Scream, pick, false, at.x, at.y, at.z,
-                          std::clamp(speaker / 100.f, 0.05f, 1.5f), 0) >= 0)
-            HV::WorldRange(kChShot, kShotRangeCm);
+                          std::clamp(speaker / 100.f, 0.05f, 1.5f), 0) < 0)
+            return false;
+        HV::WorldRange(kChShot, kShotRangeCm);
         break;
     }
     case kFxWhisper:
@@ -540,8 +578,9 @@ void PlayFx(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
             n = HV::WorldClipCount(kClipName, e);
             gain *= 0.25f;
         }
-        if (HV::WorldPlay(kChShot, kClipName, e, n > 0 ? order % n : -1, false, at.x, at.y, at.z, gain, 0) >= 0)
-            HV::WorldRange(kChShot, 1800.f);   // close by: only the one she haunts hears it well
+        if (n <= 0 || HV::WorldPlay(kChShot, kClipName, e, order % n, false, at.x, at.y, at.z, gain, 0) < 0)
+            return false;
+        HV::WorldRange(kChShot, 1800.f);   // close by: only the one she haunts hears it well
         break;
     }
     case kFxPhantom: PlayPhantom(order, at, speaker / 100.f); break;
@@ -557,27 +596,40 @@ void PlayFx(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
     }
     case kFxPc: {
         const int n = HV::WorldClipCount(kClipName, HV::Event::Pc);
-        if (HV::WorldPlay(kChShot, kClipName, HV::Event::Pc, n > 0 ? order % n : -1, false, at.x, at.y, at.z, 1.f, 0) >= 0)
-            HV::WorldRange(kChShot, kShotRangeCm);
+        if (HV::WorldPlay(kChShot, kClipName, HV::Event::Pc, n > 0 ? order % n : -1, false, at.x, at.y, at.z, 1.f, 0) < 0)
+            return false;
+        HV::WorldRange(kChShot, kShotRangeCm);
         break;
     }
     case kFxChase: {
         const HV::Event e = speaker == 1 ? HV::Event::Scream : HV::Event::Day7;
-        if (HV::WorldPlay(kChLoop, kClipName, e, order, false, at.x, at.y, at.z, 1.2f, 0) >= 0)
-            HV::WorldRange(kChLoop, kChaseRangeCm);
+        if (HV::WorldPlay(kChLoop, kClipName, e, order, false, at.x, at.y, at.z, 1.2f, 0) < 0) return false;
+        HV::WorldRange(kChLoop, kChaseRangeCm);
         break;
     }
-    case kFxChaseStop: HV::WorldStop(kChLoop); break;
+    case kFxChaseStop:
+        HV::WorldStop(kChLoop);
+        if (g_shotWish.fx == kFxChase) g_shotWish.until = 0;
+        break;
     case kFxPassOut: {
         auto& reg = coop::players::Registry::Get();
         if (speaker != reg.LocalPeerId()) break;
         void* me = reg.Local();
-        const bool ok = me && R::IsLive(me) && E::SetMainPlayerRagdollMode(me, true, true, false);
+        bool ragdoll = false, dead = false;
+        if (!me || !R::IsLive(me)) break;
+        if (E::ReadMainPlayerRagdollState(me, ragdoll, dead) && (ragdoll || dead)) {
+            UE_LOGI("ls_entity: she caught this player, already down (ragdoll %d dead %d) -- no pass-out on top",
+                    ragdoll ? 1 : 0, dead ? 1 : 0);
+            break;
+        }
+        // The game's faint (ragdollMode(true, passOut, false)): not a death, so no death/revive path runs.
+        const bool ok = E::SetMainPlayerRagdollMode(me, true, true, false);
         UE_LOGI("ls_entity: she caught this player -- passed out (the game's own pass-out) %d", ok ? 1 : 0);
         break;
     }
     default: break;
     }
+    return true;
 }
 
 // ===================================================================================================================
@@ -624,6 +676,7 @@ void HostFx(uint8_t fx, const Pt& at, uint8_t order = 0, uint8_t speaker = 0) {
 struct Save {
     bool box = false;
     Pt boxAt{};
+    Pt boxAt0{};                // where she first put it
     bool armed = false;
     int cycleStart = -1000;     // the night index of her night 1; -1000 = not woken
     int lastAttack = -1000;
@@ -679,6 +732,10 @@ void LoadState() {
         g_s.relics.clear();
         for (const std::string& r : Split(f[10], ','))
             if (!r.empty()) g_s.relics.push_back(coop::text::FromUtf8Lossy(r.c_str()));
+        g_s.boxAt0 = g_s.boxAt;
+        if (f.size() >= 14)
+            g_s.boxAt0 = {std::strtof(f[11].c_str(), nullptr), std::strtof(f[12].c_str(), nullptr),
+                          std::strtof(f[13].c_str(), nullptr)};
     }
     UE_LOGI("ls_entity: this save's record -- crate %d at (%.0f, %.0f, %.0f), %zu valuables, armed %d, night 1 = %d, "
             "last attack %d, cured %d", g_s.box ? 1 : 0, g_s.boxAt.x, g_s.boxAt.y, g_s.boxAt.z, g_s.relics.size(),
@@ -698,7 +755,9 @@ void StoreState() {
                   g_s.revealed ? 1 : 0);
     std::string relics;
     for (const std::wstring& r : g_s.relics) relics += (relics.empty() ? "" : ",") + coop::text::ToUtf8(r);
-    bytes += key + head + relics + "\n";
+    char tail[96];
+    std::snprintf(tail, sizeof(tail), "\t%.0f\t%.0f\t%.0f", g_s.boxAt0.x, g_s.boxAt0.y, g_s.boxAt0.z);
+    bytes += key + head + relics + tail + "\n";
     const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
                                                                  coop::atomic_file::Mode::Replace,
                                                                  coop::atomic_file::Sync::ToDisk);
@@ -712,6 +771,9 @@ int32_t g_boxIdx = -1;
 int64_t g_nextBoxPoll = 0, g_nextBoxFind = 0;
 int g_relicsSeen = -1;
 int g_actNight = -1000;
+int g_boxMisses = 0;
+uint8_t g_seq = 0;            // Seq: her waking's lament, then the cut
+int64_t g_seqAt = 0;
 int64_t g_worldInAt = 0;
 bool g_worldIn = false;
 int64_t g_noLocalSince = 0;
@@ -736,7 +798,9 @@ void TrackWorld(int64_t now) {
     g_boxIdx = -1;
     g_relicsSeen = -1;
     g_nextBoxFind = 0;
+    g_boxMisses = 0;
     g_actNight = -1000;
+    g_seq = 0;                // her waking's power cut belonged to the old world; her cycle is already kept
 }
 void ReadEnv() {
     if (g_testEnv >= 0) return;
@@ -769,7 +833,8 @@ float OpacityFor(int night) { return std::clamp(0.2f + 0.8f * static_cast<float>
 bool OtherStoryOn() {
     return coop::perfect_cell::Active() || coop::vegeta_drop::Active() || coop::majin_buu::Active() ||
            coop::teto_visit::Active() || coop::yamcha_visit::Active() || coop::flight23_entity::Active() ||
-           coop::roach_entity::Active() || coop::jack_calls::HostCallBusy();
+           coop::roach_entity::Active() || coop::jack_calls::HostCallBusy() ||
+           (HV::StoryActive() && !g_c.active && g_seq == 0);   // another's story flag (hers is down while she is idle)
 }
 
 // ---- HOST: the crate ----
@@ -778,6 +843,10 @@ void* LoadClassPath(const wchar_t* path) {
     void* c = ue_wrap::asset_load::LoadObjectByPath(path);
     return c && R::IsLive(c) ? c : nullptr;
 }
+void PlaceBox(const char* why, bool withRelics);
+// Her crate in a loaded world: the save keeps it (a prop with its inventory), so it is looked for -- among the game's
+// containers and the crate classes, near where it was put or last seen -- and placed again only when three looks
+// 10 s apart find none (a world that was never saved after she placed it). Never a second one beside a found one.
 void FindBox() {
     if (BoxLive() || !g_s.box) return;
     const int64_t now = NowMs();
@@ -785,17 +854,30 @@ void FindBox() {
     g_nextBoxFind = now + 10000;
     void* gm = ue_wrap::world_singleton::Gamemode();
     if (!gm) return;
+    std::vector<void*> cands;
     void* list[2048];
     const size_t n = CI::AllContainers(gm, list, 2048);
+    cands.assign(list, list + n);
+    for (const wchar_t* cls : {L"prop_container_oldCrate_C", L"prop_container_crate_C"})
+        for (void* a : R::FindObjectsByClass(cls)) cands.push_back(a);
     float best = 250.f;
-    for (size_t i = 0; i < n; ++i) {
-        const float d = Dist3D(PlaceOf(list[i]), g_s.boxAt);
-        if (d < best) { best = d; g_box = list[i]; }
+    for (void* c : cands) {
+        if (!c || !R::IsLive(c)) continue;
+        const Pt at = PlaceOf(c);
+        const float dd = std::min(Dist3D(at, g_s.boxAt), Dist3D(at, g_s.boxAt0));
+        if (dd < best) { best = dd; g_box = c; }
     }
     if (g_box) {
         g_boxIdx = R::InternalIndexOf(g_box);
-        UE_LOGI("ls_entity: her crate found again (%.0f cm from where it was put)", best);
+        g_boxMisses = 0;
+        UE_LOGI("ls_entity: her crate found again (%.0f cm from where it was)", best);
+        return;
     }
+    if (++g_boxMisses < 3) return;
+    g_boxMisses = 0;
+    UE_LOGW("ls_entity: her crate is not in this world (never saved?) -- placed again%s",
+            g_s.cycleStart > -1000 ? " with her note only (she is awake)" : "");
+    PlaceBox("placed again", g_s.cycleStart <= -1000);
 }
 // The valuables: list_props rows a player can carry and sell, worth about kBoxPointsMin..Max together, the
 // precious-sounding ones first. Never a battery (that is her cure).
@@ -914,7 +996,7 @@ bool BoxSpot(Pt& out) {
     out = p;
     return true;
 }
-void PlaceBox(const char* why) {
+void PlaceBox(const char* why, bool withRelics) {
     void* gm = ue_wrap::world_singleton::Gamemode();
     void* spawnFn = gm ? R::FindFunction(R::ClassOf(gm), L"spawnPropThroughGamemode") : nullptr;
     if (!gm || !spawnFn) return;
@@ -938,6 +1020,7 @@ void PlaceBox(const char* why) {
     if (g_s.relics.empty()) g_s.relics = PickRelics();
     int filed = 0;
     for (const std::wstring& r : g_s.relics) {
+        if (!withRelics) break;
         void* item = SpawnRow(gm, spawnFn, r, {where.x, where.y, where.z + 80.f});
         if (item && CI::AddItemAsObject(inv, item)) ++filed;
         else UE_LOGW("ls_entity: '%ls' did not go into her crate", r.c_str());
@@ -954,6 +1037,7 @@ void PlaceBox(const char* why) {
     }
     g_box = box;
     g_boxIdx = R::InternalIndexOf(box);
+    if (!g_s.box) g_s.boxAt0 = where;
     g_s.box = true;
     g_s.boxAt = where;
     g_relicsSeen = filed;
@@ -982,12 +1066,30 @@ struct Run {
     size_t pathIdx = 1;
     int64_t pathAt = 0;
     bool caught = false;
+    Pt progressAt{};
+    int64_t progressMs = 0;      // last time she got 1 m nearer her prey
+    float bestDist = 1e30f;
+    int relocations = 0;
+    void* doorWait = nullptr;    // a closed door in her way she opened (or found locked)
 };
 Run g_m;
 int64_t g_lastPoseAt = 0;
 
-void StartManifest(uint8_t kind, const Pt& at, float opacity, uint8_t clip, const char* why) {
+// The floor under a standing spot: a WorldStatic trace from knee height down (never from above, which lands on a table
+// or a prop), the point kept when nothing is hit.
+Pt OnFloor(const Pt& p) {
+    void* ctx = Ctx();
+    if (!ctx) return p;
+    ue_wrap::trace::Hit h;
+    const uint8_t stat[] = {0};
+    if (ue_wrap::trace::LineHitForObjects(ctx, ue_wrap::FVector{p.x, p.y, p.z + 50.f}, ue_wrap::FVector{p.x, p.y, p.z - 250.f},
+                                          stat, 1, nullptr, 0, &h) && h.blocked)
+        return {p.x, p.y, h.point.Z};
+    return p;
+}
+void StartManifest(uint8_t kind, const Pt& atIn, float opacity, uint8_t clip, const char* why) {
     if (g_c.active) EndLocal("a new manifestation");
+    const Pt at = OnFloor(atIn);
     Target t{};
     float yaw = 0.f;
     if (Nearest(at, t)) yaw = YawTo(at, t.at);
@@ -1039,10 +1141,14 @@ bool PowerBack() {
 
 // ---- HOST: the trigger and the reveal ----
 enum Seq : uint8_t { kSeqNone = 0, kSeqLament, kSeqCut };
-uint8_t g_seq = kSeqNone;
-int64_t g_seqAt = 0;
 void Trigger(const char* why) {
     if (g_s.cured || g_seq != kSeqNone || g_s.cycleStart > -1000) return;
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    const int idx = NightIndex(day, hour);
+    g_s.cycleStart = idx > -1000 ? idx : std::max(day, 0);   // tonight is her night 1
+    g_s.armed = true;
+    StoreState();
     g_seq = kSeqLament;
     const int ms = HV::WorldClipMs(kClipName, HV::Event::Lament, 0);
     g_seqAt = NowMs() + (ms > 0 ? ms : 17300) + 400;
@@ -1051,17 +1157,12 @@ void Trigger(const char* why) {
 }
 void TickSeq(int64_t now) {
     if (g_seq != kSeqLament || now < g_seqAt) return;
+    const bool others = OtherStoryOn();   // asked while her own waking still holds her story flag
     g_seq = kSeqNone;
-    int hour = -1;
-    const int day = ReadDay(&hour);
-    const int idx = NightIndex(day, hour);
-    g_s.cycleStart = idx > -1000 ? idx : day;   // tonight is her night 1
-    g_s.armed = true;
-    StoreState();
     PowerCut("her waking");
     HostFx(kFxLullaby, kBaseCentre);
     // she waits by her crate, staring, for whoever goes to the breakers
-    if (g_s.box && !OtherStoryOn()) {
+    if (g_s.box && !others) {
         Pt at{g_s.boxAt.x + 80.f, g_s.boxAt.y, g_s.boxAt.z - 40.f};
         Pt nav{};
         if (OnNav(at, nav, 200.f)) at = nav;
@@ -1075,6 +1176,10 @@ void PollBox(int64_t now) {
     g_nextBoxPoll = now + kPollBoxMs;
     FindBox();
     if (!BoxLive()) return;
+    if (const Pt now2 = PlaceOf(g_box); Dist3D(now2, g_s.boxAt) > 100.f) {   // carried: remember where it is now
+        g_s.boxAt = now2;
+        StoreState();
+    }
     void* inv = CI::InventoryOf(g_box);
     std::vector<ue_wrap::inventory_item::Item> items;
     if (!inv || !CI::ReadContents(inv, items, 256)) return;
@@ -1086,7 +1191,8 @@ void PollBox(int64_t now) {
         if (ue_wrap::inventory_item::IsEmpty(it)) continue;
         const std::wstring n = Lower(it.name), c = Lower(it.classPath);
         if (want.count(n)) ++relics;
-        if (n.find(L"batt") != std::wstring::npos || c.find(L"batt") != std::wstring::npos) battery = true;
+        const bool batt = n.find(L"batt") != std::wstring::npos || c.find(L"batt") != std::wstring::npos;
+        if (batt && n.find(L"charger") == std::wstring::npos && c.find(L"charger") == std::wstring::npos) battery = true;
     }
     if (battery && !g_s.cured) {
         g_s.cured = true;
@@ -1146,6 +1252,14 @@ bool SomeoneInBase(Target& out) {
     if (in.empty()) return false;
     out = in[RandInt(static_cast<int>(in.size()))];
     return true;
+}
+Pt AroundPlayerAt(const Pt& at, float r0, float r1) {
+    for (int i = 0; i < 8; ++i) {
+        const float a = Rand(0.f, 6.2831853f), r = Rand(r0, r1);
+        Pt nav{};
+        if (OnNav({at.x + r * std::cos(a), at.y + r * std::sin(a), at.z}, nav, 200.f)) return nav;
+    }
+    return at;
 }
 Pt AroundPlayer(const Target& t, float r0, float r1) {
     for (int i = 0; i < 8; ++i) {
@@ -1309,12 +1423,19 @@ void ActDoor(int night) {
     }
     if (shut.empty()) return;
     void* d = shut[RandInt(static_cast<int>(shut.size()))];
-    const bool ok = ue_wrap::door::CallDoorOpen(d, true);
+    const bool ok = ue_wrap::door::CallDoorOpen(d, /*bypass*/ false);   // keycards and locks hold: a locked door stays shut
     UE_LOGI("ls_entity: night %d -- she opens a door %d", night, ok ? 1 : 0);
 }
 void ActPc(int night) {
     ue_wrap::laptop::PowerState ps;
     if (!ue_wrap::laptop::ReadPower(ps) || !ps.isOpened || ps.anim) return;
+    ue_wrap::console_desk::Scalars ds;
+    ue_wrap::comp_pane::CompScalars cs;
+    if ((ue_wrap::console_desk::ReadScalars(ds) && ds.dlDownloading != 0.f) ||
+        (ue_wrap::comp_pane::ReadCompScalars(cs) && cs.decodeActive)) {
+        UE_LOGI("ls_entity: night %d -- a signal is downloading or decoding: she leaves the computer be", night);
+        return;
+    }
     if (!ue_wrap::laptop::CallPowerToggle()) return;
     const Pt at = PlaceOf(ue_wrap::laptop::Instance());
     HostFx(kFxPc, at, static_cast<uint8_t>(RandInt(16)));
@@ -1399,13 +1520,69 @@ void TickChase(int64_t now, int64_t dtMs) {
         StartFade("she got them");
         return;
     }
-    // along the NavMesh, re-pathed twice a second; straight on (a ghost) when there is none
+    // Stuck (a locked door, no route, a ledge): after 6 s without getting 1 m nearer she is gone from there and stands
+    // up again 10-14 m from her prey on the NavMesh, out of their sight when it can be (the Roach's door camping).
+    const float dPrey = Dist3D(g_c.pos, prey.at);
+    if (g_m.progressMs == 0 || dPrey < g_m.bestDist - 100.f) { g_m.bestDist = dPrey; g_m.progressMs = now; }
+    if (now - g_m.progressMs > 6000) {
+        if (++g_m.relocations > 6) { StartFade("she could not reach anyone"); return; }
+        Pt spot = g_c.pos;
+        for (int i = 0; i < 12; ++i) {
+            Pt p = AroundPlayerAt(prey.at, 1000.f, 1400.f);
+            if (Clear({p.x, p.y, p.z + 150.f}, {prey.at.x, prey.at.y, prey.at.z + 150.f}) && i < 8) continue;   // unseen first
+            spot = p;
+            break;
+        }
+        g_c.pos = OnFloor(spot);
+        g_m.path.clear();
+        g_m.pathAt = 0;
+        g_m.progressMs = now;
+        g_m.bestDist = Dist3D(g_c.pos, prey.at);
+        UE_LOGI("ls_entity: the chase was stuck -- she stands up again at (%.0f, %.0f, %.0f), %.0f cm from slot %d",
+                g_c.pos.x, g_c.pos.y, g_c.pos.z, g_m.bestDist, prey.slot);
+        return;
+    }
+    // along the NavMesh, re-pathed twice a second; with no route she waits (the watchdog above moves her), never
+    // through a wall
     void* ctx = Ctx();
     if (ctx && now - g_m.pathAt > 500) {
         g_m.pathAt = now;
         g_m.path.clear();
         g_m.pathIdx = 1;
-        if (!E::FindNavPath(ctx, V(g_c.pos), V(prey.at), g_m.path)) g_m.path.clear();
+        std::vector<ue_wrap::FVector> pts;
+        const ue_wrap::FVector ext{150.f, 150.f, 300.f};
+        ue_wrap::FVector a = V(g_c.pos), b = V(prey.at);
+        bool ok = E::FindNavPath(ctx, a, b, pts);
+        if (!ok && (E::ProjectToNav(ctx, V(g_c.pos), ext, &a) | E::ProjectToNav(ctx, V(prey.at), ext, &b)))
+            ok = E::FindNavPath(ctx, a, b, pts);
+        if (ok && pts.size() >= 2) g_m.path = std::move(pts);
+    }
+    if (g_m.path.size() < 2 && Dist3D(g_c.pos, prey.at) > 300.f) { g_c.clip = kClipStare; return; }
+    // a closed door just ahead: the game's own open (its locks hold); she waits at a locked one
+    static int64_t s_doorScan = 0;
+    if (now - s_doorScan > 200) {
+        s_doorScan = now;
+        g_m.doorWait = nullptr;
+        for (void* dr : R::FindObjectsByClass(L"door_C")) {
+            if (!dr || !R::IsLive(dr)) continue;
+            const Pt dp = PlaceOf(dr);
+            if (Dist2D(dp, g_c.pos) > 160.f || std::fabs(dp.z - g_c.pos.z) > 250.f) continue;
+            bool open = true;
+            if (!ue_wrap::door::TryReadOpenIntent(dr, open) || open) continue;
+            // only a door on her way: in front of her within 70 degrees
+            const float toDoor = YawTo(g_c.pos, dp), dyaw = std::fabs(std::fmod(toDoor - g_c.yaw + 540.f, 360.f) - 180.f);
+            if (dyaw > 70.f) continue;
+            ue_wrap::door::CallDoorOpen(dr, /*bypass*/ false);
+            g_m.doorWait = dr;
+            break;
+        }
+    }
+    if (g_m.doorWait) {
+        bool open = false;
+        if (R::IsLive(g_m.doorWait) && ue_wrap::door::TryReadOpenIntent(g_m.doorWait, open) && !open) {
+            g_c.clip = kClipStare;   // at the door, waiting
+            return;
+        }
     }
     Pt goal = prey.at;
     while (g_m.pathIdx < g_m.path.size()) {
@@ -1419,7 +1596,7 @@ void TickChase(int64_t now, int64_t dtMs) {
     g_c.pos.x += dx / d * step;
     g_c.pos.y += dy / d * step;
     g_c.pos.z += std::clamp(dz, -step, step);
-    g_c.yaw = YawTo(g_c.pos, prey.at);
+    g_c.yaw = YawTo(g_c.pos, goal);
 }
 
 // ---- HOST: light on her ----
@@ -1447,6 +1624,12 @@ void HostManifest(int64_t now, int64_t dtMs) {
             if (g_m.kind == kMfReveal) { g_s.revealed = true; StoreState(); }
             FinishManifest();
         }
+        return;
+    }
+    if (!std::isfinite(g_c.pos.x) || !std::isfinite(g_c.pos.y) || !std::isfinite(g_c.pos.z) ||
+        std::fabs(g_c.pos.x) > 1e6f || std::fabs(g_c.pos.y) > 1e6f || std::fabs(g_c.pos.z) > 1e6f) {
+        UE_LOGW("ls_entity: her pose is lost -- she ends here");
+        FinishManifest();
         return;
     }
     Target t{};
@@ -1508,7 +1691,7 @@ void HostClock(int64_t now) {
         (day >= kBoxDay || (g_testEnv == 1 && now - g_worldInAt >= kTestAfterMs))) {
         if (now >= g_nextState) {
             g_nextState = now + 30000;
-            PlaceBox(day >= kBoxDay ? "day 10" : "VOTVCOOP_LS_TEST");
+            PlaceBox(day >= kBoxDay ? "day 10" : "VOTVCOOP_LS_TEST", true);
         }
     }
     if (g_s.box) PollBox(now);
@@ -1516,7 +1699,7 @@ void HostClock(int64_t now) {
     if (g_s.cured) return;
     const int idx = NightIndex(day, hour);
     const int night = NightNumber(idx);
-    if (night <= 0 || g_c.active || g_seq != kSeqNone) return;
+    if (night <= 0 || g_c.active || g_seq != kSeqNone || OtherStoryOn()) return;   // another visitor out: she waits
     if (idx != g_actNight) {   // a new night: her first act comes soon
         g_actNight = idx;
         g_nextAct = now + static_cast<int64_t>(Rand(20000.f, 45000.f));
@@ -1548,11 +1731,16 @@ void HostClock(int64_t now) {
 int64_t g_litSentAt = 0;
 const wchar_t* const kFlashClasses[] = {L"prop_equipment_flashlight_C", L"prop_equipment_flashlight_b_C",
                                         L"prop_equipment_flashlight_c_C"};
+// This player's own worn flashlight (the three flashlight classes only) loses `amount` of its 0..100 charge, never
+// below 0; an unreadable charge is left alone.
 void DrainFlashlight(float amount) {
     for (const wchar_t* cls : kFlashClasses) {
         std::wstring v;
         if (!ue_wrap::inventory::ReadWornItemProperty(cls, L"battery", v)) continue;
-        const float was = std::wcstof(v.c_str(), nullptr);
+        wchar_t* end = nullptr;
+        const float was = std::wcstof(v.c_str(), &end);
+        if (end == v.c_str() || !std::isfinite(was)) return;
+        if (was <= 0.f) return;
         const float now = std::max(0.f, was - amount);
         wchar_t buf[32];
         std::swprintf(buf, 32, L"%.3f", static_cast<double>(now));
@@ -1576,7 +1764,14 @@ void TickLocalFlashlight(int64_t now, int64_t dtMs, bool host) {
     if (d > kFlashReachCm || d < 1.f) return;
     if ((dx * fx + dy * fy + dz * fz) / d < kFlashCos) return;
     if (!Clear({cam.X, cam.Y, cam.Z}, chest)) return;
-    DrainFlashlight(kFlashDrainPerS * static_cast<float>(dtMs) / 1000.f);
+    static float s_drain = 0.f;
+    static int64_t s_drainAt = 0;
+    s_drain += kFlashDrainPerS * static_cast<float>(dtMs) / 1000.f;
+    if (now - s_drainAt >= 250) {   // the item's saved stream rewritten 4 times a second, not every frame
+        s_drainAt = now;
+        DrainFlashlight(s_drain);
+        s_drain = 0.f;
+    }
     if (host) {
         g_m.litLocalAt = now;
         return;
@@ -1602,8 +1797,10 @@ void Install(coop::net::Session* session) {
 }
 
 void Tick() {
-    HV::SetStory("ls", g_c.active);
+    // Her story flag: the other visitors wait while it is up (and she waits for theirs). On the host her waking counts.
+    HV::SetStory("ls", g_c.active || g_seq != 0);
     TickWideWish();
+    TickShotWish(NowMs());
     TickSteps(NowMs());
     auto* s = Sess();
     if (!s) return;
@@ -1643,6 +1840,10 @@ void Tick() {
         return;
     }
     s_noLocalSince = 0;
+    if (!host && g_c.cueAt != 0 && now - g_c.cueAt > 6000) {   // the host's 10 Hz poses stopped: never left standing
+        EndLocal("the host's cues stopped");
+        return;
+    }
     TickCopy(dt, host);
     TickLocalFlashlight(now, dt, host);
 }
