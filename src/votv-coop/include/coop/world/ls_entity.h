@@ -1,9 +1,10 @@
 // coop/world/ls_entity.h -- LIGHT SWITCH ("LS"), a serious horror menace (Kam 12-13, Update 8).
 //
-// The box (host): from in-game day 10, an old crate (prop_container_oldCrate_C) is placed in the room behind the game's
-// own basement fake wall (prop_basementSecretWall_C), beside the existing note there. It holds valuables worth about
-// 5000 points (list_props rows picked by price, kept per save) and a sheet of paper (prop_notebook_paper_C) with her
-// warning. The host reads the crate's contents every few seconds: a valuable gone ARMS her; selling one of them
+// The box (host): from in-game day 10, a box the game neither locks nor breaks (prop_container_suitcase_C) is placed in
+// the room behind the game's own basement fake wall (prop_basementSecretWall_C), beside the existing note there. It
+// holds 5000 points of small, safe valuables (3 gold ingots + a gravity gun; nothing radioactive, nothing too big) and
+// a sheet of paper (prop_notebook_paper_C) with her warning. If it is broken anyway, no second one comes: the loss arms
+// her and a battery left where it stood cures her. The host reads the box's contents every few seconds: a valuable gone ARMS her; selling one of them
 // (lib_C::sellObject on the host, which the coin gun's arbiter and the drone's sell location both run) while armed
 // TRIGGERS her. ANY battery (a row naming "batt") put into the crate CURES her for good.
 // The trigger: ls.lament1 plays for everyone; when it ends the base power is cut by the game's own blackout

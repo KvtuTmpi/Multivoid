@@ -105,9 +105,13 @@ constexpr float kYawOffset = -90.f;           // the Blender pipeline's mesh fac
 constexpr float kChestCm = 140.f;             // her chest over her feet (she is 190 cm)
 constexpr int kMatSlots = 2;                  // body, hair
 constexpr const wchar_t* kHeartbeatPath = L"/Game/audio/effects/heartbeat1.heartbeat1";
+// Her box: a container the game neither locks nor breaks (not in list_breakableProps; the old crate is nailed shut and
+// both crates break -- Kam's first test broke it). The suitcase is the starter suitcase's class, proven openable.
 constexpr const wchar_t* kBoxClassPaths[] = {
-    L"/Game/objects/prop_container_oldCrate.prop_container_oldCrate_C",
-    L"/Game/objects/prop_container_crate.prop_container_crate_C"};
+    L"/Game/objects/prop_container_suitcase.prop_container_suitcase_C",
+    L"/Game/objects/prop_treasureChest.prop_treasureChest_C"};
+constexpr const wchar_t* kBoxClassNames[] = {L"prop_container_suitcase_C", L"prop_treasureChest_C",
+                                             L"prop_container_oldCrate_C", L"prop_container_crate_C"};
 constexpr const wchar_t* kPaperClassPath = L"/Game/objects/prop_notebook_paper.prop_notebook_paper_C";
 constexpr const wchar_t* kNoteClasses[] = {L"prop_notebook_paper_C", L"prop_notebook_paperSheet_C", L"prop_paper_C",
                                            L"prop_notebook_uneditable_C", L"prop_notebook_paper_u_C",
@@ -122,8 +126,6 @@ constexpr float kShotRangeCm = 4500.f, kChaseRangeCm = 7000.f;
 constexpr int kBoxDay = 10;                   // the crate comes from this game day
 constexpr int kNightFrom = 20, kNightTo = 6;  // she acts 20:00-06:00
 constexpr int kNights = 7;
-constexpr int kBoxPointsMin = 4700, kBoxPointsMax = 5300;
-constexpr int kBoxItemsMax = 8;
 constexpr float kVanishNearCm = 400.f;        // a player this near and she goes
 constexpr int64_t kLightVanishMs = 5000;      // light on her this long running and she goes
 constexpr float kFlashDrainPerS = 15.f;       // a flashlight's battery (0..100) lost per second on her
@@ -713,6 +715,12 @@ std::vector<std::string> Split(const std::string& s, char sep) {
     }
     return out;
 }
+constexpr const wchar_t* kRelicRows[] = {L"goldingot", L"goldingot", L"goldingot", L"gravgun"};
+bool BadRelic(const std::wstring& row) {
+    const std::wstring l = Lower(row);
+    return l.rfind(L"rad", 0) == 0 || l.find(L"uran") != std::wstring::npos || l.find(L"radcrystal") != std::wstring::npos ||
+           l.find(L"floortv") != std::wstring::npos || l.find(L"argem") != std::wstring::npos || l == L"core";
+}
 void LoadState() {
     g_saveRead = true;
     g_s = Save{};
@@ -732,6 +740,12 @@ void LoadState() {
         g_s.relics.clear();
         for (const std::string& r : Split(f[10], ','))
             if (!r.empty()) g_s.relics.push_back(coop::text::FromUtf8Lossy(r.c_str()));
+        bool bad = false;
+        for (const std::wstring& r : g_s.relics) bad = bad || BadRelic(r);
+        if (bad) {
+            UE_LOGW("ls_entity: this save's valuables list holds a radioactive or oversized row -- replaced");
+            g_s.relics = std::vector<std::wstring>(std::begin(kRelicRows), std::end(kRelicRows));
+        }
         g_s.boxAt0 = g_s.boxAt;
         if (f.size() >= 14)
             g_s.boxAt0 = {std::strtof(f[11].c_str(), nullptr), std::strtof(f[12].c_str(), nullptr),
@@ -772,6 +786,7 @@ int64_t g_nextBoxPoll = 0, g_nextBoxFind = 0;
 int g_relicsSeen = -1;
 int g_actNight = -1000;
 int g_boxMisses = 0;
+bool g_boxSeenLive = false, g_boxGoneLogged = false;   // her box stood in this world / its loss was reported
 uint8_t g_seq = 0;            // Seq: her waking's lament, then the cut
 int64_t g_seqAt = 0;
 int64_t g_worldInAt = 0;
@@ -799,6 +814,8 @@ void TrackWorld(int64_t now) {
     g_relicsSeen = -1;
     g_nextBoxFind = 0;
     g_boxMisses = 0;
+    g_boxSeenLive = false;
+    g_boxGoneLogged = false;
     g_actNight = -1000;
     g_seq = 0;                // her waking's power cut belonged to the old world; her cycle is already kept
 }
@@ -849,16 +866,29 @@ void PlaceBox(const char* why, bool withRelics);
 // 10 s apart find none (a world that was never saved after she placed it). Never a second one beside a found one.
 void FindBox() {
     if (BoxLive() || !g_s.box) return;
+    if (g_boxSeenLive) {
+        // Her box stood in this world and is gone now: broken or destroyed under the players' hands. No new one (a
+        // duplicate); her valuables lie loose and are still hers (a sale still wakes her: the sale watch goes by
+        // name), the loss arms her, and a battery laid where it stood still feeds her (PollLooseBattery).
+        if (!g_boxGoneLogged) {
+            g_boxGoneLogged = true;
+            if (!g_s.armed) { g_s.armed = true; StoreState(); }
+            UE_LOGW("ls_entity: her box is gone from the world (broken?) -- not placed again; armed; a battery left "
+                    "where it stood still cures her");
+        }
+        return;
+    }
     const int64_t now = NowMs();
     if (now < g_nextBoxFind) return;
     g_nextBoxFind = now + 10000;
+    g_box = nullptr;   // a dead box's stale pointer is no find
     void* gm = ue_wrap::world_singleton::Gamemode();
     if (!gm) return;
     std::vector<void*> cands;
     void* list[2048];
     const size_t n = CI::AllContainers(gm, list, 2048);
     cands.assign(list, list + n);
-    for (const wchar_t* cls : {L"prop_container_oldCrate_C", L"prop_container_crate_C"})
+    for (const wchar_t* cls : kBoxClassNames)
         for (void* a : R::FindObjectsByClass(cls)) cands.push_back(a);
     float best = 250.f;
     for (void* c : cands) {
@@ -870,6 +900,7 @@ void FindBox() {
     if (g_box) {
         g_boxIdx = R::InternalIndexOf(g_box);
         g_boxMisses = 0;
+        g_boxSeenLive = true;
         UE_LOGI("ls_entity: her crate found again (%.0f cm from where it was)", best);
         return;
     }
@@ -879,55 +910,13 @@ void FindBox() {
             g_s.cycleStart > -1000 ? " with her note only (she is awake)" : "");
     PlaceBox("placed again", g_s.cycleStart <= -1000);
 }
-// The valuables: list_props rows a player can carry and sell, worth about kBoxPointsMin..Max together, the
-// precious-sounding ones first. Never a battery (that is her cure).
+// The valuables (list_props prices, read from the game's table 12-13): the dearest sellable rows are goldingot 1500,
+// gravgun 500, rad 375 (RADIOACTIVE -- Kam's first test nearly killed Goku), the floor TVs 300 (too big for a box),
+// large truffles 225. Hers: three gold ingots and a gravity gun, 5000 points, all small. Nothing radioactive or big
+// ever: a stored list from an older build that holds one is replaced.
 std::vector<std::wstring> PickRelics() {
-    std::vector<std::wstring> out;
-    void* table = R::FindObject(L"list_props", L"DataTable");
-    if (!table) return out;
-    std::vector<ue_wrap::data_table::RowRef> rows;
-    if (!ue_wrap::data_table::Rows(table, rows, "ls_entity")) return out;
-    void* rs = ue_wrap::data_table::RowStruct(table);
-    auto col = [&](const wchar_t* prefix, std::vector<std::wstring>& v) {
-        std::wstring m = rs ? ue_wrap::data_table::MemberName(rs, prefix) : std::wstring();
-        if (m.empty()) m = std::wstring(prefix).substr(0, std::wstring(prefix).size() - 1);
-        return ue_wrap::data_table::ColumnAsStrings(table, m, v) && v.size() == rows.size();
-    };
-    std::vector<std::wstring> price, hidden, collect, heavy;
-    if (!col(L"price_", price)) {
-        UE_LOGW("ls_entity: list_props' price column did not read -- no valuables");
-        return out;
-    }
-    const bool haveHidden = col(L"hidden_", hidden), haveCollect = col(L"canCollect_", collect), haveHeavy = col(L"heavy_", heavy);
-    static const wchar_t* kPrecious[] = {L"gold", L"gem", L"crystal", L"jewel", L"diamond", L"ruby", L"emerald",
-                                         L"artifact", L"relic", L"statue", L"idol", L"crown", L"ring", L"coin",
-                                         L"meteor", L"ore", L"skull", L"pearl", L"silver", L"amber"};
-    struct Cand { std::wstring name; int price; bool precious; };
-    std::vector<Cand> cands;
-    for (size_t i = 0; i < rows.size(); ++i) {
-        const int p = std::atoi(coop::text::ToUtf8(price[i]).c_str());
-        if (p < 250 || p > 1600) continue;
-        if (haveHidden && Lower(hidden[i]) == L"true") continue;
-        if (haveCollect && Lower(collect[i]) == L"false") continue;
-        if (haveHeavy && Lower(heavy[i]) == L"true") continue;
-        const std::wstring name = R::ToString(rows[i].key);
-        const std::wstring low = Lower(name);
-        if (name.empty() || low.find(L"batt") != std::wstring::npos) continue;
-        bool precious = false;
-        for (const wchar_t* k : kPrecious) precious = precious || low.find(k) != std::wstring::npos;
-        cands.push_back({name, p, precious});
-    }
-    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
-        return a.precious != b.precious ? a.precious : a.price > b.price;
-    });
-    int total = 0;
-    for (const Cand& c : cands) {
-        if (static_cast<int>(out.size()) >= kBoxItemsMax || total >= kBoxPointsMin) break;
-        if (total + c.price > kBoxPointsMax) continue;
-        out.push_back(c.name);
-        total += c.price;
-    }
-    UE_LOGI("ls_entity: her valuables -- %zu items worth %d points (of %zu candidates)", out.size(), total, cands.size());
+    std::vector<std::wstring> out(std::begin(kRelicRows), std::end(kRelicRows));
+    UE_LOGI("ls_entity: her valuables -- 3 gold ingots + a gravity gun (5000 points)");
     return out;
 }
 void* SpawnRow(void* gm, void* fn, const std::wstring& name, const Pt& at) {
@@ -1012,6 +1001,12 @@ void PlaceBox(const char* why, bool withRelics) {
     const Pt where{at.x, at.y, at.z + 40.f};
     void* box = E::SpawnActor(cls, V(where));
     void* inv = box ? CI::InventoryOf(box) : nullptr;
+    if (box) {   // never locked (prop_container's own `locked`; the old crate defaults it on)
+        int32_t off = -1;
+        uint8_t mask = 0;
+        if (R::FindBoolProperty(R::ClassOf(box), L"locked", off, mask) && off >= 0)
+            *(static_cast<uint8_t*>(box) + off) &= static_cast<uint8_t>(~mask);
+    }
     if (!inv) {
         UE_LOGW("ls_entity: her crate did not spawn or has no inventory (%p)", box);
         if (box) E::DestroyActor(box);
@@ -1022,8 +1017,9 @@ void PlaceBox(const char* why, bool withRelics) {
     for (const std::wstring& r : g_s.relics) {
         if (!withRelics) break;
         void* item = SpawnRow(gm, spawnFn, r, {where.x, where.y, where.z + 80.f});
-        if (item && CI::AddItemAsObject(inv, item)) ++filed;
-        else UE_LOGW("ls_entity: '%ls' did not go into her crate", r.c_str());
+        if (item && CI::AddItemAsObject(inv, item)) { ++filed; continue; }
+        if (item && R::IsLive(item)) E::DestroyActor(item);   // never left loose beside the box (Kam's spilled TVs)
+        UE_LOGW("ls_entity: '%ls' did not fit her box -- not placed", r.c_str());
     }
     // Her note, a sheet of paper with two pages of her warning.
     bool noted = false;
@@ -1037,6 +1033,7 @@ void PlaceBox(const char* why, bool withRelics) {
     }
     g_box = box;
     g_boxIdx = R::InternalIndexOf(box);
+    g_boxSeenLive = true;
     if (!g_s.box) g_s.boxAt0 = where;
     g_s.box = true;
     g_s.boxAt = where;
@@ -1175,7 +1172,24 @@ void PollBox(int64_t now) {
     if (now < g_nextBoxPoll) return;
     g_nextBoxPoll = now + kPollBoxMs;
     FindBox();
-    if (!BoxLive()) return;
+    if (!BoxLive()) {
+        // Her box broke: a battery laid where it stood (within 2 m) feeds her all the same.
+        if (g_boxGoneLogged && !g_s.cured) {
+            for (const wchar_t* cls : {L"prop_batts_C", L"prop_batts_acc_C", L"prop_atvcarbattery_C", L"prop_wirebattery_C"})
+                for (void* a : R::FindObjectsByClass(cls)) {
+                    if (!a || !R::IsLive(a) || Dist3D(PlaceOf(a), g_s.boxAt) > 200.f) continue;
+                    g_s.cured = true;
+                    StoreState();
+                    g_seq = kSeqNone;
+                    if (g_c.active) StartFade("she was fed -- cured");
+                    HostFx(kFxChaseStop, g_c.pos);
+                    UE_LOGI("ls_entity: a battery (%ls) lies where her box stood -- she is fed and sleeps for good",
+                            R::ClassNameOf(a).c_str());
+                    return;
+                }
+        }
+        return;
+    }
     if (const Pt now2 = PlaceOf(g_box); Dist3D(now2, g_s.boxAt) > 100.f) {   // carried: remember where it is now
         g_s.boxAt = now2;
         StoreState();
