@@ -17,6 +17,9 @@
 // The song's follow (Kam 12-12): hyperion_bots' Follow (engine_nav path, start/stop distances, catch-up step-in); its
 // glow: skin_effects' state glow on a body and visitor_light's on a copy (scs_rig point lights); its guard:
 // revive_protection's flag (mainPlayer_C.startInvinc) held by Miku's own peer.
+// Her run-off (Kam 12-12 "she just fades away and runs SUPER fast"): the follow's engine_nav path again, the game's
+// kerfurOmegaV1_a_run clip, a shrink of the copy's scale (her kel material, mat_object_sk, is opaque with no opacity
+// parameter), visitor_light's light dimmed with it, and moonshot's eff_waWarp poof (jack_actors::Emit) as she goes.
 
 #include "coop/world/teto_visit.h"
 
@@ -36,6 +39,7 @@
 #include "coop/session/player_handshake.h"
 #include "coop/text/utf8_codec.h"
 #include "coop/world/majin_buu.h"
+#include "coop/world/jack_actors.h"
 #include "coop/world/perfect_cell.h"
 #include "coop/world/vegeta_drop.h"
 #include "coop/world/visitor_light.h"
@@ -89,13 +93,14 @@ namespace HV = coop::hero_voice;
 // heroes/mk.sh -> heroes/teto/outpak/kasane_teto_npc_v01.pak), shipped beside the other visitors' paks.
 constexpr const char* kSkin = "kasane_teto_npc_v01";
 // The game's own clips on that skeleton (no root motion; the idle and walk loop every 1.5 s).
-enum Clip : uint8_t { kIdle, kWalk, kWave, kGive, kClips };
+enum Clip : uint8_t { kIdle, kWalk, kWave, kGive, kRun, kClips };
 struct ClipDef { const wchar_t* path; bool loop; float rate; float fallbackSec; };
 const ClipDef kClipDefs[kClips] = {
     {L"/Game/meshes/kerfurAnthro/sk/anim/kerfurOmegaV1_a_idle.kerfurOmegaV1_a_idle", true, 1.f, 1.5f},
     {L"/Game/meshes/kerfurAnthro/sk/anim/kerfurOmegaV1_a_walk.kerfurOmegaV1_a_walk", true, 1.f, 1.5f},
     {L"/Game/meshes/kerfurAnthro/sk/anim/kerfurOmegaV1_a2_pat.kerfurOmegaV1_a2_pat", false, 1.f, 2.0f},       // her wave
     {L"/Game/meshes/kerfurAnthro/sk/anim/kerfurOmegaV1_a_givePaper.kerfurOmegaV1_a_givePaper", false, 1.f, 2.0f},
+    {L"/Game/meshes/kerfurAnthro/sk/anim/kerfurOmegaV1_a_run.kerfurOmegaV1_a_run", true, 1.8f, 1.0f},   // her run-off
 };
 // Her bread: the game's loaf (prop "bread", prop_cookingFood_bread_C), its mesh on her right hand bone; the real prop
 // is spawned by the host when she hands it over or leaves it.
@@ -117,6 +122,18 @@ constexpr Pt kFrontDoor = {125.f, 696.f, 6233.f};
 constexpr Pt kDoorSpot = {245.f, 860.f, 6245.f};   // outside, beside the door path, facing the door
 // Out to the yard (majin_buu's door path, outward), then she is gone.
 const Pt kPathOut[] = {{317.f, 1068.f, 6250.f}, {700.f, 1300.f, 6300.f}, {900.f, 1500.f, 6260.f}};
+
+// ---- the run-off (Kam 12-12: "she just fades away and runs SUPER fast so nobody can catch her and see her
+// vanishing") -- every way her visit ends on its own: away from the nearest player, toward the yard or the front door,
+// on the NavMesh path where there is one, shrinking to nothing as she goes; then the visit ends ----
+constexpr float kRunSpeed = 1400.f;          // cm/s: past any player's sprint
+constexpr float kRunAwayCm = 3000.f;         // no yard or door away from the player: this far straight away
+constexpr int64_t kRunShrinkFromMs = 300;    // she is seen to bolt first...
+constexpr int64_t kRunGoneMs = 2000;         // ...and is gone (the poof) by this
+constexpr int64_t kRunEndMs = 2400;          // the visit ends
+constexpr float kRunWalkRate = 3.f;          // the walk clip's rate when the run clip did not load
+constexpr const wchar_t* kPoofFx = L"/Game/particles/eff_waWarp.eff_waWarp";   // moonshot's / arirship_c's warp
+constexpr float kPoofScale = 0.6f;
 struct Box { float x0, x1, y0, y1, z0, z1; };
 constexpr Box kBaseBoxes[] = {
     {-1380.f, 100.f, 420.f, 2300.f, 6150.f, 6600.f},   // the lobby and the corridor
@@ -160,9 +177,9 @@ constexpr float kFollowKeepCm = 200.f;       // she stays about 2 m from Miku
 constexpr float kFollowStartCm = 300.f;      // she sets off when Miku is further than this...
 constexpr float kFollowStopCm = 230.f;       // ...and stops inside this
 constexpr float kFollowRunCm = 600.f;        // further than this she hurries, up to kFollowFastSpeed
-constexpr float kFollowFastSpeed = 420.f;    // cm/s: keeps up with a running player
-constexpr float kFollowWarpCm = 2500.f;      // left this far behind for kFollowWarpMs: she steps in beside Miku
-constexpr int64_t kFollowWarpMs = 3000;
+constexpr float kFollowFastSpeed = 1400.f;   // cm/s: keeps up with Miku's run and her boosted sprint (Kam 12-12)
+constexpr float kFollowWarpCm = 1500.f;      // left this far behind for kFollowWarpMs: she steps in beside Miku
+constexpr int64_t kFollowWarpMs = 1500;
 constexpr int64_t kFollowRepathMs = 700;
 // The glow: Teto's red on her copy, Miku's blue on Miku's body, on every peer, pulsing against each other.
 constexpr uint32_t kTetoGlowColor = 0xFFFF2020u;   // FColor packed 0xAARRGGBB (skin_effects' packing)
@@ -221,6 +238,13 @@ struct Copy {
     int64_t songStartAt = 0;     // this peer's clock at the song's 0 (0: not started here)
     bool songOn = false;
     bool eventSet = false;       // setEvent(true) ran on her actor (Perfect Cell's way)
+    // the run-off (every peer): when it began on the host's event clock (-1: not running), the scale share shown
+    int64_t runAt = -1;
+    float shownShare = 1.f;
+    bool poofed = false;
+    // a client's lead on the run (her speed outruns plain easing toward a 10 Hz pose)
+    Pt vel{};
+    int64_t cueAt = 0;
     // the song's glow (every peer): her red light, and the blue on Miku's body here
     void* redLight = nullptr;
     int32_t redIdx = -1;
@@ -263,6 +287,10 @@ struct Run {
     Pt pathGoal{};
     std::vector<ue_wrap::FVector> path;
     size_t pathIdx2 = 1;
+    // the run-off
+    Pt runDir{};
+    std::vector<ue_wrap::FVector> runPath;
+    size_t runIdx = 1;
 };
 Run g_r;
 
@@ -380,8 +408,9 @@ void LoadAnims() {
         }
         ++ok;
     }
-    UE_LOGI("teto_visit: %d of %d of the game's kerfurOmegaV1 clips loaded (wave %.2f s, give %.2f s)", ok,
-            static_cast<int>(kClips), static_cast<double>(g_clipSec[kWave]), static_cast<double>(g_clipSec[kGive]));
+    UE_LOGI("teto_visit: %d of %d of the game's kerfurOmegaV1 clips loaded (wave %.2f s, give %.2f s, run %s)", ok,
+            static_cast<int>(kClips), static_cast<double>(g_clipSec[kWave]), static_cast<double>(g_clipSec[kGive]),
+            g_anims[kRun] ? "yes" : "NO -- the walk at a fast rate");
 }
 
 void* SkelComp(void* actor) {
@@ -393,6 +422,11 @@ void* SkelComp(void* actor) {
 
 bool PlayClip(uint8_t clip) {
     if (clip >= kClips || !g_c.comp || !ActorLive()) return false;
+    float rate = kClipDefs[clip].rate;
+    if (clip == kRun && (!g_anims[kRun] || !R::IsLiveByIndex(g_anims[kRun], g_animIdx[kRun]))) {
+        clip = kWalk;   // no run clip here: the walk, played fast
+        rate = kRunWalkRate;
+    }
     void* anim = g_anims[clip];
     if (!anim || !R::IsLiveByIndex(anim, g_animIdx[clip])) return false;
     static void* s_fn = nullptr;
@@ -410,14 +444,15 @@ bool PlayClip(uint8_t clip) {
     if (!ue_wrap::Call(g_c.comp, f)) return false;
     if (s_rateFn) {
         ue_wrap::ParamFrame r(s_rateFn);
-        if (r.valid() && r.Set<float>(L"Rate", kClipDefs[clip].rate)) ue_wrap::Call(g_c.comp, r);
+        if (r.valid() && r.Set<float>(L"Rate", rate)) ue_wrap::Call(g_c.comp, r);
     }
     return true;
 }
 
 void PlaceActor(const Pt& feet, float yaw) {
     if (!ActorLive()) return;
-    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + g_c.feetOffset});
+    // the feet offset was measured at full size; her run-off shrinks it with her
+    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + g_c.feetOffset * g_c.shownShare});
     E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
 }
 
@@ -490,6 +525,7 @@ void SpawnCopy(const Pt& feet) {
     if (E::GetActorBounds(actor, false, o, ext) && ext.Z > 5.f) g_c.feetOffset = at.z - (o.Z - ext.Z);
     LoadAnims();
     g_c.shownClip = 0xFF;
+    g_c.shownShare = 1.f;   // a new copy stands at full size: the run-off's shrink is applied again
     PlaceActor(feet, g_c.yaw);
     coop::visitor_light::Attach(actor, comp, kChestAboveFeet, g_c.feetOffset, kScale, kYawOffset);
     SpawnBread();
@@ -720,6 +756,33 @@ void TickSong() {
     UE_LOGI("teto_visit: Miku's song (%s) plays from %lld ms", use, static_cast<long long>(from));
 }
 
+// Every peer, her run-off: the copy shrinks from kRunShrinkFromMs to nothing at kRunGoneMs on the host's event clock
+// (her material has no opacity to fade), her night light dims with her, and at nothing she is hidden in a warp poof.
+void TickRunFade() {
+    if (g_c.phase != kPhWalkOut || g_c.runAt < 0) return;
+    const int64_t in = EventMs() - g_c.runAt;
+    float share = 1.f;
+    if (in >= kRunGoneMs) share = 0.f;
+    else if (in > kRunShrinkFromMs) {
+        const float t = static_cast<float>(in - kRunShrinkFromMs) / static_cast<float>(kRunGoneMs - kRunShrinkFromMs);
+        share = 1.f - t * t * (3.f - 2.f * t);   // smoothstep down
+    }
+    if (!ActorLive()) return;
+    if (std::fabs(share - g_c.shownShare) > 0.01f || (share <= 0.f && g_c.shownShare > 0.f)) {
+        const float s = kScale * std::max(share, 0.02f);
+        E::SetActorScale3D(g_c.actor, ue_wrap::FVector{s, s, s});
+        coop::visitor_light::SetShare(g_c.actor, share);
+        g_c.shownShare = share;
+    }
+    if (share <= 0.f && !g_c.poofed) {
+        g_c.poofed = true;
+        E::SetActorHiddenInGame(g_c.actor, true);
+        const bool fx = coop::jack_actors::Emit(kPoofFx, ue_wrap::FVector{g_c.pos.x, g_c.pos.y, g_c.pos.z + 90.f},
+                                                kPoofScale);
+        UE_LOGI("teto_visit: she is gone in her run (%lld ms), poof %d", static_cast<long long>(in), fx ? 1 : 0);
+    }
+}
+
 void TickCopy(int64_t dtMs, bool host) {
     if (!g_c.active) return;
     coop::visitor_light::Tick();
@@ -735,14 +798,20 @@ void TickCopy(int64_t dtMs, bool host) {
         g_c.nextSpawnAt = 0;
     }
     if (!host) {
-        const float d = Dist3D(g_c.pos, g_c.target);
-        const float k = d > 1500.f ? 1.f : std::min(1.f, static_cast<float>(dtMs) / 1000.f * 10.f);
-        g_c.pos.x += (g_c.target.x - g_c.pos.x) * k;
-        g_c.pos.y += (g_c.target.y - g_c.pos.y) * k;
-        g_c.pos.z += (g_c.target.z - g_c.pos.z) * k;
+        // On her run-off the target is led by her speed (up to 200 ms past the last pose) and eased harder, so the
+        // copy keeps up at 14 m/s instead of trailing a pose behind.
+        const bool run = g_c.phase == kPhWalkOut && g_c.cueAt != 0;
+        const float lead = run ? static_cast<float>(std::min<int64_t>(NowMs() - g_c.cueAt, 200)) / 1000.f : 0.f;
+        const Pt aim{g_c.target.x + g_c.vel.x * lead, g_c.target.y + g_c.vel.y * lead, g_c.target.z + g_c.vel.z * lead};
+        const float d = Dist3D(g_c.pos, aim);
+        const float k = d > 1500.f ? 1.f : std::min(1.f, static_cast<float>(dtMs) / 1000.f * (run ? 18.f : 10.f));
+        g_c.pos.x += (aim.x - g_c.pos.x) * k;
+        g_c.pos.y += (aim.y - g_c.pos.y) * k;
+        g_c.pos.z += (aim.z - g_c.pos.z) * k;
         const float dy = std::fmod(g_c.targetYaw - g_c.yaw + 540.f, 360.f) - 180.f;
         g_c.yaw += dy * k;
     }
+    TickRunFade();
     PlaceActor(g_c.pos, g_c.yaw);
     if (ActorLive() && !BreadLive() && BreadInHand(g_c.phase)) SpawnBread();
     if (BreadLive()) E::SetActorHiddenInGame(g_c.bread, !BreadInHand(g_c.phase));
@@ -941,7 +1010,7 @@ void FollowMiku(int64_t ms, int64_t dtMs, const Pt& miku) {
         ++g_r.pathIdx2;
     if (g_r.pathIdx2 < g_r.path.size()) next = {g_r.path[g_r.pathIdx2].X, g_r.path[g_r.pathIdx2].Y, g_r.path[g_r.pathIdx2].Z};
     const float speed = d <= kFollowRunCm ? kWalkSpeed
-                                          : std::min(kFollowFastSpeed, kWalkSpeed + (d - kFollowRunCm) * 0.8f);
+                                          : std::min(kFollowFastSpeed, kWalkSpeed + (d - kFollowRunCm) * 2.5f);
     const float step = speed * static_cast<float>(dtMs) / 1000.f;
     const float dn = Dist2D(g_c.pos, next);
     if (dn > 0.1f) {
@@ -958,10 +1027,67 @@ void FollowMiku(int64_t ms, int64_t dtMs, const Pt& miku) {
     else g_c.pos.z += (feet.z - g_c.pos.z) * 0.1f;
 }
 
+// HOST: the NavMesh path from her to `goal` (FollowMiku's query, with its ProjectToNav retry). False: none.
+bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
+    out.clear();
+    void* ctx = coop::players::Registry::Get().Local();
+    if (!ctx || !R::IsLive(ctx)) return false;
+    std::vector<ue_wrap::FVector> pts;
+    const ue_wrap::FVector a{g_c.pos.x, g_c.pos.y, g_c.pos.z}, b{goal.x, goal.y, goal.z};
+    bool ok = E::FindNavPath(ctx, a, b, pts);
+    if (!ok) {
+        const ue_wrap::FVector ext{150.f, 150.f, 300.f};
+        ue_wrap::FVector a2 = a, b2 = b;
+        const bool pa = E::ProjectToNav(ctx, a, ext, &a2), pb = E::ProjectToNav(ctx, b, ext, &b2);
+        if (pa || pb) ok = E::FindNavPath(ctx, a2, b2, pts);
+    }
+    if (!ok || pts.size() < 2) return false;
+    out = std::move(pts);
+    return true;
+}
+
+// Kam 12-12 ("Teto kinda just... dont GAF when her times up.. walked straight thru the whole base"): her time is up --
+// she bolts away from the nearest player at kRunSpeed, toward the yard or the front door (whichever lies away from
+// him), else straight away, on the NavMesh path where there is one, and shrinks to nothing (TickRunFade) in ~2 s.
 void StartWalkOut(const char* why) {
     SetPhase(kPhWalkOut);
-    SetClip(kWalk, true);
-    UE_LOGI("teto_visit: she walks off (%s)", why);
+    g_r.following = false;
+    g_c.runAt = g_r.phaseAt;
+    g_c.poofed = false;
+    SetClip(kRun, true);
+    // away from the nearest player (none: toward the yard)
+    const int nOut = static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0]));
+    const Pt yard = kPathOut[nOut - 1];
+    float best = 1e30f;
+    Pt from = g_c.pos;
+    bool anyone = false;
+    for (const Target& t : LivePlayers()) {
+        const float d = Dist2D(t.at, g_c.pos);
+        if (d < best) { best = d; from = t.at; anyone = true; }
+    }
+    Pt away{g_c.pos.x - from.x, g_c.pos.y - from.y, 0.f};
+    if (!anyone || std::sqrt(away.x * away.x + away.y * away.y) < 1.f) away = {yard.x - g_c.pos.x, yard.y - g_c.pos.y, 0.f};
+    float al = std::sqrt(away.x * away.x + away.y * away.y);
+    if (al < 1.f) { away = {1.f, 0.f, 0.f}; al = 1.f; }
+    away.x /= al;
+    away.y /= al;
+    // the yard or the door spot, whichever heads most away from him (and at all away); else straight away
+    const Pt cands[] = {yard, kDoorSpot};
+    Pt goal{g_c.pos.x + away.x * kRunAwayCm, g_c.pos.y + away.y * kRunAwayCm, g_c.pos.z};
+    float bestDot = 0.2f;
+    const char* to = "straight away";
+    for (int i = 0; i < 2; ++i) {
+        const float dx = cands[i].x - g_c.pos.x, dy = cands[i].y - g_c.pos.y, dl = std::sqrt(dx * dx + dy * dy);
+        if (dl < 400.f) continue;
+        const float dot = (dx * away.x + dy * away.y) / dl;
+        if (dot > bestDot) { bestDot = dot; goal = cands[i]; to = i == 0 ? "the yard" : "the front door"; }
+    }
+    const bool nav = NavPathTo(goal, g_r.runPath);
+    g_r.runIdx = 1;
+    const float gx = goal.x - g_c.pos.x, gy = goal.y - g_c.pos.y, gl = std::sqrt(gx * gx + gy * gy);
+    g_r.runDir = gl > 1.f ? Pt{gx / gl, gy / gl, 0.f} : away;
+    UE_LOGI("teto_visit: she runs off (%s) toward %s, %s", why, to,
+            nav ? "on the NavMesh path" : "straight (no NavMesh path)");
 }
 
 void StartNote(const char* why) {
@@ -1002,7 +1128,7 @@ void HostRun(int64_t dtMs) {
     const bool talking = TickLines(ms);
     if (g_r.clipBackAt != 0 && ms >= g_r.clipBackAt) {
         g_r.clipBackAt = 0;
-        SetClip(g_c.phase == kPhWalkOut ? kWalk : kIdle);
+        SetClip(g_c.phase == kPhWalkOut ? kRun : kIdle);
     }
     Pt miku{};
     const bool mikuHere = g_c.mikuSlot < coop::players::kMaxPeers && BodyAt(g_c.mikuSlot, miku);
@@ -1128,25 +1254,36 @@ void HostRun(int64_t dtMs) {
         if (!talking) StartWalkOut("she left the bread");
         break;
     case kPhWalkOut: {
-        const int n = static_cast<int>(sizeof(kPathOut) / sizeof(kPathOut[0]));
-        if (g_r.pathIdx >= n) { HostEnd("she walked off"); return; }
-        if (g_c.clip != kWalk && g_r.clipBackAt == 0) SetClip(kWalk);
-        if (g_c.clip != kWalk) break;   // a one-shot finishes first
-        const Pt& to = kPathOut[g_r.pathIdx];
-        const float step = kWalkSpeed * static_cast<float>(dtMs) / 1000.f;
-        const float d = Dist2D(g_c.pos, to);
-        if (d <= std::max(step, 5.f)) {
-            g_c.pos.x = to.x;
-            g_c.pos.y = to.y;
-            ++g_r.pathIdx;
-        } else {
-            g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, to), dtMs * 3);
-            g_c.pos.x += (to.x - g_c.pos.x) * step / d;
-            g_c.pos.y += (to.y - g_c.pos.y) * step / d;
+        // her run-off: along the NavMesh path, then straight on; gone (TickRunFade) by kRunGoneMs, ended at kRunEndMs
+        if (ms - g_r.phaseAt >= kRunEndMs) { HostEnd("she ran off and faded away"); return; }
+        if (g_c.clip != kRun) SetClip(kRun);
+        float left = kRunSpeed * static_cast<float>(dtMs) / 1000.f;
+        float toZ = g_c.pos.z;
+        for (int guard = 0; left > 0.01f && guard < 8; ++guard) {
+            Pt next{g_c.pos.x + g_r.runDir.x * 1000.f, g_c.pos.y + g_r.runDir.y * 1000.f, g_c.pos.z};
+            const bool onPath = g_r.runIdx < g_r.runPath.size();
+            if (onPath) next = {g_r.runPath[g_r.runIdx].X, g_r.runPath[g_r.runIdx].Y, g_r.runPath[g_r.runIdx].Z};
+            toZ = next.z;
+            const float d = Dist2D(g_c.pos, next);
+            if (d < 0.1f) {
+                if (onPath) ++g_r.runIdx;
+                else break;
+                continue;
+            }
+            const float m = std::min(d, left);
+            const float dx = (next.x - g_c.pos.x) / d, dy = (next.y - g_c.pos.y) / d;
+            g_c.pos.x += dx * m;
+            g_c.pos.y += dy * m;
+            g_c.yaw = YawTo(Pt{0.f, 0.f, 0.f}, Pt{dx, dy, 0.f});
+            left -= m;
+            if (onPath && m >= d) {
+                g_r.runDir = {dx, dy, 0.f};   // past the path's end she keeps this heading
+                ++g_r.runIdx;
+            }
         }
         float z = 0.f;
         if (GroundZ(g_c.pos, z)) g_c.pos.z = z;
-        else g_c.pos.z += (to.z - g_c.pos.z) * 0.1f;
+        else g_c.pos.z += (toZ - g_c.pos.z) * 0.2f;
         break;
     }
     default:
@@ -1379,6 +1516,17 @@ void OnCue(const coop::net::StoryEventPayload& p) {
         if (std::llabs(start - g_c.startAt) > 500) g_c.startAt = start;
     }
     if (!ActorLive() && !g_c.spawnTried) SpawnCopy(at);
+    // her run-off: its start on the host's event clock (the first cue of it), and her speed for the client's lead
+    if (p.phase == kPhWalkOut) {
+        if (g_c.runAt < 0) g_c.runAt = static_cast<int64_t>(p.eventMs);
+        const int64_t now = NowMs();
+        const float sec = static_cast<float>(now - g_c.cueAt) / 1000.f;
+        if (g_c.cueAt != 0 && g_c.phase == kPhWalkOut && sec > 0.02f && sec < 0.5f)
+            g_c.vel = {(at.x - g_c.target.x) / sec, (at.y - g_c.target.y) / sec, (at.z - g_c.target.z) / sec};
+        else
+            g_c.vel = {};
+        g_c.cueAt = now;
+    }
     g_c.target = at;
     g_c.targetYaw = p.yaw;
     g_c.phase = p.phase;
@@ -1411,5 +1559,6 @@ void OnDisconnect() {
 }
 
 bool Active() { return g_c.active; }
+bool Singing() { return g_c.active && (g_c.phase == kPhDuet || g_c.phase == kPhSong || g_c.songOn); }
 
 }  // namespace coop::teto_visit

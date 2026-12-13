@@ -565,6 +565,9 @@ void OnReliable(const N::JackShopPayload& p, int senderSlot) {
     case N::kJackOpEnd:
         if (!host) coop::hyperion_bots::OnWire(p);
         break;
+    case N::kJackOpSanity:   // the host's sanity change for this player (hyperion_bots: a BAD order, a Loader out)
+        if (!host) coop::hyperion_bots::OnSanity(p);
+        break;
     default:
         break;
     }

@@ -81,6 +81,9 @@ void OnAttackClick();
 // Every peer: a JackShop Drop / Pose / Line / End from the host.
 void OnWire(const coop::net::JackShopPayload& p);
 
+// CLIENT: the host's JackShop Sanity: this player's sanity moves by `amount` when `slot` is this peer's or all.
+void OnSanity(const coop::net::JackShopPayload& p);
+
 // HOST: a Command from peer `senderSlot` (or the host's own).
 void OnCommand(const coop::net::JackShopPayload& p, int senderSlot);
 

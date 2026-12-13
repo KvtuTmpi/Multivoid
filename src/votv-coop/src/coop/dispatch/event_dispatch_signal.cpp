@@ -37,6 +37,7 @@
 #include "coop/player/jack_echo_shop.h" // JackShop
 #include "coop/player/hero_passives.h"  // OnPeerHum: Miku's hum heard by the creatures
 #include "coop/player/goku_kit.h"    // HeroCue (the Goku kit's own kinds)
+#include "coop/player/miku_beam.h"   // HeroCue kMikuBeamCue
 #include "coop/player/hero_voice.h"  // HeroCue
 #include "coop/interactables/sat_console_sync.h"  // SatConsole
 #include "coop/interactables/drive_payload_sync.h"  // DrivePayload
@@ -194,6 +195,8 @@ bool HandleSignalEvent(const net::Session::ReliableMessage& msg) {
         std::memcpy(&hc, msg.payload, sizeof(hc));
         if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers && coop::goku_kit::IsKitCue(hc.kind)) {
             coop::goku_kit::OnCue(static_cast<uint8_t>(msg.senderPeerSlot), hc.kind, hc.pick);   // Goku's SSJ kit
+        } else if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers && coop::miku_beam::IsBeamCue(hc.kind)) {
+            coop::miku_beam::OnCue(static_cast<uint8_t>(msg.senderPeerSlot), hc.kind, hc.pick);   // the MIKU BEAM
         } else if (msg.senderPeerSlot >= 0 && msg.senderPeerSlot < net::kMaxPeers) {
             coop::hero_voice::OnCue(static_cast<uint8_t>(msg.senderPeerSlot), hc.kind, hc.pick);
             // Miku's hum is also a noise the creatures hear, made on the host (hero_passives ignores it elsewhere).

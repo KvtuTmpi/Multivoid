@@ -10,10 +10,11 @@
 //   - A player wearing Miku (hatsune_miku*) comes within ~4 m: TETO_ARRIVE, TETO_VISIT and TETO_ARGUE (Teto at her
 //     copy, Miku's lines at that Miku's body), the bread handed over (a real host prop at Miku's feet), TETO_DUET (King
 //     Kai's aside placed at her copy), then Miku's own song (the skin's <skin>.song1.wav, else hatsune_miku_diva01's)
-//     played once through at the pair, then TETO_BYE, and she walks off into the yard and is gone.
+//     played once through at the pair, then TETO_BYE, and she runs off (away from the nearest player, ~14 m/s) and
+//     shrinks to nothing in a warp poof within ~2 s.
 //   - Anyone else comes within ~4 m first: one TETO_HELLO_OTHER line (once per player per visit), and she waits on.
 //   - No Miku in the session for 90 s, or nobody Miku came in 8 min: TETO_NOTE 1, the bread set down at the door (a
-//     real host prop), TETO_NOTE 2-3, and she walks off.
+//     real host prop), TETO_NOTE 2-3, and she runs off the same way.
 // Her lines are hero_chatter's chatter.tsv rows (TETO_* scenes, roles TETO / MIKU / KAI; KindOf keeps them out of its
 // own picks), so the Fish exports flow through tools/chatter_clips.py unchanged. Story priority (hero_voice::SetStory)
 // while she is there.
@@ -42,5 +43,6 @@ void OnCue(const coop::net::StoryEventPayload& p);   // a client: the host's cue
 void QueueConnectBroadcastForSlot(int slot);  // HOST: a joiner is told of a visit in progress
 void OnDisconnect();                          // the copy and the visit go
 bool Active();
+bool Singing();                               // the duet or its song is on (both roles): Miku's PoPiPo run waits
 
 }  // namespace coop::teto_visit

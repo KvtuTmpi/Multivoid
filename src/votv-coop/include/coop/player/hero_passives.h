@@ -29,6 +29,16 @@ namespace coop::hero_passives {
 // The local player's hunger multiplier from their hero (2 for Goku with the rule on, else 1). Game thread.
 float FoodFactor();
 
+// The host's `net.hero_passives` rule (on by default): the heroes' debuffs (here, goku_kit's Kamehameha hunger,
+// miku_quirks' sleepy powers, hyperion_bots' sanity changes) follow it.
+bool RuleOn();
+
+// The local player's sanity moved by `delta` (Kam 12-12 "3 debuffs": a CL4P unit's BAD order costs its giver 0.10, a
+// Loader out on the map gives every player 0.01 per 10 s). VotV keeps it on mainGamemode_C.obj_tickerInsanity
+// (ticker_lightSanity_C.sanity, 0..1, 1 sane), each machine its own: the host decides and the owner applies it
+// (hyperion_bots' JackShop kJackOpSanity). Clamped 0..1. False when the ticker does not resolve. Game thread.
+bool AddSanity(float delta);
+
 // Every pump tick, each peer (throttled inside). Game thread.
 void Tick(coop::net::Session* session);
 

@@ -1846,6 +1846,9 @@ msgstr "[[UNTESTED GAME VERSION]]"
 msgid "Unknown settings (nothing reads these)"
 msgstr "[[Unknown settings (nothing reads these)]]"
 
+msgid "Unlimited"
+msgstr "[[Unlimited]]"
+
 msgid "Unstuck"
 msgstr "[[Unstuck]]"
 

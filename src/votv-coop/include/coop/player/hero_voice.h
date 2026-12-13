@@ -92,7 +92,7 @@ int  WorldClipCount(const char* name, Event e);
 // `rangeCm` is its silent distance (0: the voices' 30 m). It follows the body. Nothing is sent: each peer is cued by
 // goku_kit's own HeroCues. False when hero voices are off or the clip, the body's pose, the device or a free voice is
 // not ready. Game thread.
-inline constexpr int kKitLanes = 8;   // (at most 16: the lane rides 4 bits of the voice owner); 0-6 goku_kit, 7 jack_calls
+inline constexpr int kKitLanes = 9;   // (at most 16: the lane rides 4 bits of the voice owner); 0-6 goku_kit, 7 jack_calls, 8 miku_beam
 int  KitLoad(const char* name);
 bool KitPlay(int lane, int slot, bool local, const char* name, float gain, bool line, bool loop, float rangeCm = 0.0f);
 void KitStop(int lane, int slot, bool local);

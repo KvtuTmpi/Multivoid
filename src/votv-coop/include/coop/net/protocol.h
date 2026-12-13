@@ -4567,6 +4567,9 @@ inline constexpr uint8_t kGokuKitCueFx   = 0xA1;
 // receiver starts it only when its puppet does not already play that take (no restart). A build without the kind drops
 // it (hero_voice drops kinds it does not know), so it needs no version bump.
 inline constexpr uint8_t kGokuKitCueClipState = 0xA2;
+// kMikuBeamCue (Kam 12-12, coop/player/miku_beam): `pick` the MIKU BEAM's step on the sender's body (1 charge,
+// 2 cancel, 3 fire, 4 end). Handed to miku_beam before hero_voice like goku_kit's; an older build drops the kind.
+inline constexpr uint8_t kMikuBeamCue = 0xA3;
 
 // A grappling hook a client picked up (HookRetrieve): the hook's save key.
 struct HookRetrievePayload {
@@ -4778,6 +4781,11 @@ inline constexpr uint8_t kJackOpCallState  = 14;
 // BoxHeld (client to host; appended 12-12, an older host drops the op): the sender's pack holds folded CL4P unit `id`'s
 // cube, `seq` that cube's key hash (the folded Pose's `eventMs`). Sent every second while it does.
 inline constexpr uint8_t kJackOpBoxHeld    = 15;
+// Sanity (host to a slot, or to all with `slot` kJackSanityAll; appended 12-12, an older peer drops the op): the owner
+// moves its own player's sanity by `amount` (0..1 scale, hero_passives::AddSanity). Kam 12-12 "3 debuffs": a CL4P
+// unit's BAD order costs its giver, a Loader out on the map heals everyone slowly.
+inline constexpr uint8_t kJackOpSanity     = 16;
+inline constexpr uint8_t kJackSanityAll    = 0xFF;
 inline constexpr uint8_t kJackModeHunt     = 11;
 inline constexpr uint8_t kJackCallReplyAnswered = 1;
 inline constexpr uint8_t kJackCallReplyMissed   = 2;

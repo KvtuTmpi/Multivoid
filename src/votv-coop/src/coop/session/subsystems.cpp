@@ -113,6 +113,7 @@
 #include "coop/interactables/grime_sync.h"
 #include "coop/interactables/interactable_sync.h"
 #include "coop/player/goku_kit.h"
+#include "coop/player/miku_beam.h"
 #include "coop/player/hero_chatter.h"
 #include "coop/world/scare_fights.h"
 #include "coop/world/story_reactions.h"
@@ -281,6 +282,7 @@ void Install(coop::net::Session& session) {
     coop::atv_sync::Install(&session);  // ATV body pose (the syncer the host assigned streams a keyed pose)
     coop::hero_voice::SetSession(&session);  // where this player's own hero voice cues go
     coop::goku_kit::SetSession(&session);  // where the Goku kit's cues go (HeroCue, kinds of its own)
+    coop::miku_beam::SetSession(&session);  // where the MIKU BEAM's cues go (HeroCue kMikuBeamCue)
     coop::hero_chatter::SetSession(&session);  // HOST: where the hero chatter lines go
     coop::atv_part_intent::Install(&session);  // a client's wheel, spare and battery work: the four ATV_C watches
     coop::atv_trunk_sync::Install(&session);  // an ATV's trunk: the host's inventory component, mirrored on the clients

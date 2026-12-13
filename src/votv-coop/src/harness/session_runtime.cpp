@@ -30,6 +30,7 @@
 #include "coop/dev/rehost_rejoin.h"
 #include "coop/dev/restore_vitals.h"
 #include "coop/dispatch/event_feed.h"
+#include "coop/gamefix/fps_unlimit.h"
 #include "coop/items/hotbar_icon_edge.h"
 #include "coop/items/player_inventory_sync.h"
 #include "coop/moderation/ban_list.h"
@@ -679,6 +680,9 @@ void RunPlayLoop(bool bootedIntoGameplay) {
             if (running || inGameplayWorld) {
                 coop::roster::Refresh();
             }
+            // The settings menu's FPS row (a higher top, an Unlimited end), solo or in a session: the menu
+            // level's settings are the same widget as the pause menu's.
+            coop::gamefix::fps_unlimit::Tick();
             // Always: the tail every composite runs, the menu-mode join's included.
             harness::pump::TickFrameTail();
         });

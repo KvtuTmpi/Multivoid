@@ -175,6 +175,7 @@ set(VOTVCOOP_SOURCES
     src/coop/player/goku_quirks.cpp
     src/coop/player/goku_kit.cpp
     src/coop/player/miku_quirks.cpp
+    src/coop/player/miku_beam.cpp
     src/coop/player/link_ocarina.cpp
     src/coop/player/link_ocarina_host.cpp
     src/coop/player/link_bag.cpp
@@ -502,6 +503,7 @@ set(VOTVCOOP_SOURCES
     src/coop/gamefix/body_guard.cpp
     src/coop/gamefix/disc_eject_fix.cpp
     src/coop/gamefix/food_sleep_fix.cpp
+    src/coop/gamefix/fps_unlimit.cpp
     src/coop/interactables/physmods_sync.cpp
     src/coop/interactables/desk_panel_sync.cpp
     src/coop/interactables/oven_progress_sync.cpp

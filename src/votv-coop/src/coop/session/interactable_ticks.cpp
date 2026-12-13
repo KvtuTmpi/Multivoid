@@ -32,6 +32,7 @@
 #include "coop/player/jack_echo_shop.h"
 #include "coop/player/link_ocarina.h"
 #include "coop/player/link_sword.h"
+#include "coop/player/miku_beam.h"
 #include "coop/player/miku_quirks.h"
 #include "coop/voice/mod_volume.h"
 #include "coop/voice/voice_chat.h"
@@ -71,6 +72,7 @@ void Tick() {
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:goku_quirks"}; coop::goku_quirks::Tick(); }  // Goku skin: punch strength, daily Super Saiyan save
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:goku_kit"}; coop::goku_kit::Tick(); }  // Goku's Super Saiyan kit: transform, aura, flight, Kamehameha; the others' takes and FX
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:miku_quirks"}; coop::miku_quirks::Tick(); }  // Miku skin: music box, wake alarm, PoPiPo run
+    { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:miku_beam"}; coop::miku_beam::Tick(); }  // Miku skin: the MIKU BEAM (hold left click); the others' ball, beam and sound
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:link_ocarina"}; coop::link_ocarina::Tick(); }  // Link skin: the locked ocarina slot, the staff and songs, the bag; HOST the Song of Time history
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:link_sword"}; coop::link_sword::Tick(); }  // Link skin: the Master Sword (a crowbar with the sword's look and sounds)
     { PP::Scope _s{PP::Bucket::Interactable}; ue_wrap::ScopedWalkTimer _w{"sync:jack_echo_shop"}; coop::jack_echo_shop::Tick(); }  // Jack skin: the ECHO shop on Q; HOST the buys; every peer the Moonshot pods and the Hyperion bots

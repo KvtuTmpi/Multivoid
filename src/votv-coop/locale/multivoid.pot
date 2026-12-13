@@ -2333,6 +2333,10 @@ msgstr ""
 msgid "Unknown settings (nothing reads these)"
 msgstr ""
 
+#: src/coop/gamefix/fps_unlimit.cpp
+msgid "Unlimited"
+msgstr ""
+
 #: src/ui/player_tools_pane.cpp
 msgid "Unstuck"
 msgstr ""

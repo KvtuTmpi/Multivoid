@@ -16,6 +16,7 @@
 #include "coop/net/protocol.h"
 #include "coop/net/session.h"
 #include "coop/player/hero_chatter.h"
+#include "coop/player/hero_passives.h"
 #include "coop/player/jack_calls.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/players_registry.h"
@@ -467,6 +468,14 @@ bool g_serverBroken = true;   // every peer: a signal server is broken (HOST rea
 int64_t g_powerAt = 0;        // HOST: next read
 int64_t g_lastTick = 0;
 
+// ---- the sanity debuff and buff (Kam 12-12 "3 debuffs": "Jack loses sanity when claptrap disobeys and gains when
+// Loader is on the map (all players do)"). VotV's sanity is 0..1 (hero_passives::AddSanity). HOST decides; each owner
+// applies to its own player (JackShop Sanity). Both follow the host's net.hero_passives rule.
+constexpr float kBadOrderSanity = 0.10f;       // a CL4P unit's BAD roll: its order's giver loses this
+constexpr float kLoaderSanity = 0.01f;         // every player gains this ...
+constexpr int64_t kLoaderSanityEveryMs = 10000;   // ... this often while a shop Loader is out on the map
+int64_t g_loaderSanityAt = 0;                  // HOST: the next Loader gain
+
 const ClipDef& Clip(const Bot& b, uint8_t c) {
     if (b.item == N::kJackItemLoader) return kLoaderClips[c < kLClips ? c : 0];
     return kClapClips[c < kCClips ? c : 0];
@@ -513,6 +522,27 @@ void Send(const N::JackShopPayload& p, int onlySlot = -1) {
     if (!s || !s->connected() || s->role() != N::Role::Host) return;
     if (onlySlot >= 0) s->SendReliableToSlot(onlySlot, N::ReliableKind::JackShop, &p, sizeof(p));
     else s->SendReliable(N::ReliableKind::JackShop, &p, sizeof(p));
+}
+
+// HOST: `slot`'s player (kJackSanityAll: every player) moves its sanity by `amount`: the host's own here, a client's
+// through its JackShop Sanity.
+void HostSanity(int slot, float amount) {
+    auto& reg = coop::players::Registry::Get();
+    const bool all = slot == N::kJackSanityAll;
+    if (all || slot == reg.LocalPeerId()) coop::hero_passives::AddSanity(amount);
+    if (!all && slot == reg.LocalPeerId()) return;
+    N::JackShopPayload p{};
+    p.op = N::kJackOpSanity;
+    p.slot = static_cast<uint8_t>(slot);
+    p.amount = amount;
+    Send(p, all ? -1 : slot);
+}
+
+// HOST: a shop Loader (not Jack's hunter) stands on the map.
+bool LoaderOut() {
+    for (const Bot& b : g_bots)
+        if (b.item == N::kJackItemLoader && !b.hunter && b.revealed && b.dieAt == 0) return true;
+    return false;
 }
 
 N::JackShopPayload PoseOf(const Bot& b, uint8_t op) {
@@ -3291,6 +3321,7 @@ void OnCommand(const N::JackShopPayload& in, int senderSlot) {
         b->wanderGo = rant || off ? INT64_MAX : now;
         UE_LOGI("hyperion_bots: HOST %s %u got slot %d's %s wrong -- wandering off for 3 min", ItemName(b->item), b->id,
                 senderSlot, CmdName(p.cue));
+        if (coop::hero_passives::RuleOn()) HostSanity(senderSlot, -kBadOrderSanity);   // its giver's sanity
         return;
     }
     b->mode = p.cue == N::kJackCmdOn ? N::kJackCmdStay : p.cue;   // turned on, it stands idle (the Omega's)
@@ -3428,12 +3459,22 @@ void OnWire(const N::JackShopPayload& p) {
     }
 }
 
+void OnSanity(const N::JackShopPayload& p) {
+    if (IsHost() || !std::isfinite(p.amount) || std::fabs(p.amount) > 1.f) return;
+    if (p.slot != N::kJackSanityAll && p.slot != coop::players::Registry::Get().LocalPeerId()) return;
+    coop::hero_passives::AddSanity(p.amount);
+}
+
 void Tick() {
     const int64_t now = NowMs();
     const float dt = g_lastTick ? std::clamp(static_cast<float>(now - g_lastTick) / 1000.f, 0.f, 0.1f) : 0.f;
     g_lastTick = now;
     coop::moonshot::Tick();
     const bool host = IsHost();
+    if (host && now >= g_loaderSanityAt) {   // a Loader out: every player's sanity up a little (Kam 12-12)
+        g_loaderSanityAt = now + kLoaderSanityEveryMs;
+        if (LoaderOut() && coop::hero_passives::RuleOn()) HostSanity(N::kJackSanityAll, kLoaderSanity);
+    }
     if (host) TickSays(now);
     if (host) TickAdopt(now);
     if (host && now >= g_powerAt) {   // Fix Power / Fix Servers lit or greyed in every peer's radial (CL4P Poses carry it)

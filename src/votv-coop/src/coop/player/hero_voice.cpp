@@ -837,7 +837,7 @@ int Play(int idx, Kind kind, int forced = -1, Kind* playedOut = nullptr, uint32_
     SkinClips& sc = it->second;
     const Kind asked = kind;
     if (sc.k[kind].empty() && (kind == kRagdoll || kind == kRareHurt)) kind = kHurt;
-    if (sc.k[kind].empty() && kind == kHum) kind = kSleepLoop;   // no hum clip: the music box, once, as her hum
+    // No hum clip: silence. The music box is her SLEEP sound only (Kam 12-12: the lullaby played while she was awake).
     auto& list = sc.k[kind];
     if (list.empty() || !g_dev) return -1;
     if (playedOut) *playedOut = kind;

@@ -23,7 +23,9 @@
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/facts/function_row.h"
 #include "ue_wrap/world/game_rules.h"
+#include "ue_wrap/world/world_singleton.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
@@ -505,6 +507,44 @@ void DriveWatches() {
 }
 
 }  // namespace
+
+bool RuleOn() { return Enabled(); }
+
+bool AddSanity(float delta) {
+    if (!std::isfinite(delta) || delta == 0.f) return false;
+    void* gm = ue_wrap::world_singleton::Gamemode();
+    if (!gm || !R::IsLive(gm)) return false;
+    static void* s_gmCls = nullptr;
+    static int32_t s_tickerOff = -1;
+    static void* s_tickerCls = nullptr;
+    static int32_t s_valOff = -1;
+    if (void* c = R::ClassOf(gm); c != s_gmCls) {
+        s_gmCls = c;
+        s_tickerOff = c ? R::FindPropertyOffset(c, L"obj_tickerInsanity") : -1;
+        if (s_tickerOff < 0) UE_LOGW("hero_passives: mainGamemode_C.obj_tickerInsanity did not resolve -- no sanity changes");
+    }
+    if (s_tickerOff < 0) return false;
+    void* ticker = *reinterpret_cast<void**>(static_cast<uint8_t*>(gm) + s_tickerOff);
+    if (!ticker || !R::IsLive(ticker)) return false;
+    if (void* c = R::ClassOf(ticker); c != s_tickerCls) {
+        s_tickerCls = c;
+        s_valOff = c ? R::FindPropertyOffset(c, L"sanity") : -1;
+        if (s_valOff < 0) UE_LOGW("hero_passives: the sanity ticker has no 'sanity' float -- no sanity changes");
+    }
+    if (s_valOff < 0) return false;
+    float* v = SanityAt(ticker, s_valOff);
+    if (!std::isfinite(*v)) return false;
+    const float was = *v;
+    *v = std::clamp(was + delta, 0.f, 1.f);   // the ticker's own fclamp(sanity, 0, 1): 1 is sane
+    static uint64_t s_smallSaidAt = 0;   // the Loader's small steps: logged once a minute
+    const uint64_t now = coop::net::NowMs();
+    if (std::fabs(delta) >= 0.05f || s_smallSaidAt == 0 || now - s_smallSaidAt >= 60000) {
+        if (std::fabs(delta) < 0.05f) s_smallSaidAt = now;
+        UE_LOGI("hero_passives: sanity %+.3f: %.3f -> %.3f", static_cast<double>(delta), static_cast<double>(was),
+                static_cast<double>(*v));
+    }
+    return true;
+}
 
 float FoodFactor() {
     if (!Enabled()) return 1.0f;

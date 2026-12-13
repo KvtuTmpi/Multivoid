@@ -52,6 +52,7 @@
 #include "ue_wrap/core/walk_timer.h"  // walk_stats: [perf-top] (perf_top=1)
 #include "coop/player/death_revive.h"
 #include "coop/player/goku_kit.h"         // the Goku kit let go at a session's end (it ticks only inside one)
+#include "coop/player/miku_beam.h"        // the MIKU BEAM let go at a session's end
 #include "coop/player/revive_protection.h"
 #include "coop/player/run_end_travel.h"
 #include "coop/items/broom_stroke.h"
@@ -264,6 +265,7 @@ void TearDownSession(coop::net::Session& session, const char* why) {
     }
     coop::subsystems::DisconnectAll();
     coop::dimension_away::OnSessionEnd();  // a leave from inside a dimension is a normal leave
+    coop::miku_beam::OnSessionEnd();  // the MIKU BEAM's ball, beam and sound gone, here and on every puppet
     coop::goku_kit::OnSessionEnd();  // a flight landed or dropped, Q given back, the kit's meshes gone (not in DisconnectAll: a host whose last client left keeps flying)
     // The next session's `rig: READY hosting` is owed; the world's settle latch stays. Here and not in
     // DisconnectAll, which also runs when a host's last client leaves and the session lives on.

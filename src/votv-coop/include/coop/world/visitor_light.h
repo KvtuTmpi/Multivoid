@@ -24,4 +24,8 @@ void Attach(void* actor, void* rootComp, float chestAboveFeetCm, float feetUnder
 // the lights whose actor is gone. Game thread.
 void Tick();
 
+// Dims `actor`'s light to `share` (0..1) of its brightness: Teto's run-off fade (Kam 12-12). Nothing when the actor has
+// no light. Game thread.
+void SetShare(void* actor, float share);
+
 }  // namespace coop::visitor_light

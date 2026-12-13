@@ -1,7 +1,10 @@
 // coop/player/miku_quirks.cpp -- Miku's music box, wake alarm and PoPiPo run. See the header.
 
+#include "coop/world/teto_visit.h"
 #include "coop/player/miku_quirks.h"
 
+#include "coop/comms/chat_feed.h"
+#include "coop/player/hero_passives.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/local_body.h"
 #include "coop/player/players_registry.h"
@@ -61,8 +64,22 @@ constexpr int64_t kWakeConfirmMs = 1500;
 constexpr float kSleepDilation = 20.f;
 constexpr float kMinSleepHours = 1.f;
 
+// Her powers cost sleep (Kam 12-12 "3 debuffs": "Miku loses Sleep when she uses her powers (Down to 10% and cant use her
+// powers til its back up)"). The sleep meter (vitals Field::Sleep) is 0..100, 100 rested. A power's start costs its
+// points (the PoPiPo run kRunStartSleep), the boost drains kBoostSleepPerS while it is on; neither takes her under
+// kSleepFloor. At or under it she is too sleepy: every power refuses until the meter is over kSleepReady again.
+constexpr float   kSleepFloor = 10.f;
+constexpr float   kSleepReady = 30.f;
+constexpr float   kRunStartSleep = 5.f;
+constexpr float   kBoostSleepPerS = 2.f;
+constexpr int64_t kBoostDrainStepMs = 250;   // the boost's drain is written this often
+constexpr int64_t kSleepySayMs = 8000;       // the "Too sleepy" line, at most this often
+
 bool g_installed = false;
 bool g_watchSpeed = false;
+bool g_tired = false;            // at the floor: her powers wait for kSleepReady
+int64_t g_sleepySaidAt = 0;
+int64_t g_drainAt = 0;           // the boost's drain was last written here (0: not boosting)
 
 int64_t NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -103,6 +120,49 @@ bool Resolve(void* player) {
 
 bool GetBit(void* p, int32_t byte, uint8_t mask) { return p && byte >= 0 && (static_cast<uint8_t*>(p)[byte] & mask) != 0; }
 float* FloatAt(void* p, int32_t off) { return p && off >= 0 ? reinterpret_cast<float*>(static_cast<uint8_t*>(p) + off) : nullptr; }
+
+// --- her powers' sleep cost ----------------------------------------------------------------------------------------
+float SleepNow() {
+    float v = 0.f;
+    return V::Read(V::Field::Sleep, &v) && std::isfinite(v) ? v : -1.f;
+}
+
+void SaySleepy(int64_t now) {
+    if (g_sleepySaidAt != 0 && now - g_sleepySaidAt < kSleepySayMs) return;
+    g_sleepySaidAt = now;
+    coop::chat_feed::Push("Miku: Too sleepy... (her powers are back once her sleep is over 30%)",
+                          coop::chat_feed::Keep::Transient);
+}
+
+// Ready: not too sleepy. The meter at or under the floor (her powers or the day did it) makes her tired; over
+// kSleepReady rests her again. An unread meter keeps what was known.
+bool Ready() {
+    if (!coop::hero_passives::RuleOn()) { g_tired = false; return true; }
+    const float sl = SleepNow();
+    if (sl < 0.f) return !g_tired;
+    const bool was = g_tired;
+    if (sl <= kSleepFloor + 0.01f) g_tired = true;
+    else if (sl > kSleepReady) g_tired = false;
+    if (g_tired != was)
+        UE_LOGI("miku_quirks: sleep %.1f -- %s", static_cast<double>(sl),
+                g_tired ? "too sleepy, her powers wait for 30" : "rested, her powers are back");
+    return !g_tired;
+}
+
+// `pts` of sleep off, never under the floor. False (nothing taken) when she is too sleepy.
+bool TakeSleep(float pts) {
+    if (!Ready()) return false;
+    if (!coop::hero_passives::RuleOn() || !(pts > 0.f)) return true;
+    const float sl = SleepNow();
+    if (sl < 0.f) return true;   // an unread meter costs nothing
+    const float to = (std::max)(kSleepFloor, sl - pts);
+    if (to < sl) V::Write(V::Field::Sleep, to);
+    if (to <= kSleepFloor + 0.01f && !g_tired) {
+        g_tired = true;
+        UE_LOGI("miku_quirks: her powers took her sleep to %.1f -- too sleepy, they wait for 30", static_cast<double>(to));
+    }
+    return true;
+}
 
 // --- the test's levers (VOTVCOOP_MIKU_TEST only) ------------------------------------------------------------------
 bool  g_testForceRun = false;    // counts as running whatever the input and the speed say
@@ -191,11 +251,17 @@ void BoostOff(void* me) {
 }
 
 void StartRun(int64_t now) {
+    if (coop::teto_visit::Singing()) {   // Kam 12-12: no PoPiPo over Teto's duet
+        static int64_t s_said = 0;
+        if (now - s_said > 10000) { s_said = now; UE_LOGI("miku_quirks: run -- Teto's song is on, no PoPiPo"); }
+        return;
+    }
     const int day = GameDay();
     if (day >= 0 && day == g_usedDay) {   // today's song is spent (a day that did not read never refuses)
         if (!g_spentSaid) { g_spentSaid = true; UE_LOGI("miku_quirks: run -- today's song (day %d) is spent", day); }
         return;
     }
+    if (!TakeSleep(kRunStartSleep)) { SaySleepy(now); return; }   // Kam 12-12: too sleepy for PoPiPo
     g_running = true;
     g_runAt = now;
     coop::hero_voice::PlayEvent(HV::Song);
@@ -228,11 +294,24 @@ void TickRun(void* me, bool miku, int64_t now) {
     const bool dead = GetBit(me, g_o.deadByte, g_o.deadMask);
     const bool running = !dead && !asleep && (raw || (g_running && now - g_lastRunSeen < kStopGraceMs));
     if (!g_running && running && raw) StartRun(now);
+    else if (g_running && coop::teto_visit::Singing()) EndRun(me, "Teto's song", false);
     else if (g_running && !running) EndRun(me, dead ? "died" : asleep ? "asleep" : "stopped", false);
     if (!g_running) { PublishHud(false, 0.f, false); return; }
     const int64_t t = now - g_runAt;
     if (t >= kSongMs) { EndRun(me, "song done", true); PublishHud(false, 0.f, false); return; }
     if (!g_boosted && t >= kChargeMs) BoostOn(me);
+    if (!g_boosted) g_drainAt = 0;
+    else if (g_drainAt == 0) g_drainAt = now;
+    else if (now - g_drainAt >= kBoostDrainStepMs) {   // the boost drains her sleep while it is on
+        const float pts = kBoostSleepPerS * static_cast<float>(now - g_drainAt) / 1000.f;
+        g_drainAt = now;
+        if (!TakeSleep(pts) || g_tired) {
+            SaySleepy(now);
+            EndRun(me, "too sleepy", false);
+            PublishHud(false, 0.f, false);
+            return;
+        }
+    }
     if (g_boosted) {
         // A new pawn mid-boost (respawn, level change): it has neither the glow nor the faster speed yet.
         // The old pawn, if it is still live, loses its glow first.
@@ -384,6 +463,14 @@ void Install() {
     g_installed = g_watchSpeed;
     static int s_logged = 0;
     if (!g_installed && s_logged++ == 0) UE_LOGW("miku_quirks: the script gate refused the updateSpeed watch -- retried");
+}
+
+bool PowerReady() { return Ready(); }
+
+bool PowerCost(float points) {
+    if (TakeSleep(points)) return true;
+    SaySleepy(NowMs());
+    return false;
 }
 
 Hud GetHud() {

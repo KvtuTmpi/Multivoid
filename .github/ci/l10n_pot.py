@@ -55,6 +55,7 @@ ALLOWLIST = [
     "src/coop/creatures/kerfur_command_answer.cpp",
     "src/coop/dev/event_trigger.cpp",
     "src/coop/dispatch/event_feed.cpp",
+    "src/coop/gamefix/fps_unlimit.cpp",
     "src/coop/interactables/radio_link_sync.cpp",
     "src/coop/interactables/tv_link_sync.cpp",
     "src/coop/net/end_reason.cpp",

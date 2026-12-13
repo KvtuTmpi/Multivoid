@@ -8,6 +8,10 @@
 //    If she runs the whole song (178.8 s), it can't start again until the next in-game day; stopping before that
 //    does not spend the day.
 //
+//  - Her powers cost sleep (Kam 12-12, with the host's net.hero_passives rule on): the run's start 5 points of the
+//    0..100 meter, the boost 2 a second while it is on, never under 10. At or under 10 she is too sleepy ("Too
+//    sleepy" in chat): every power refuses, and a boost ends, until the meter is over 30 again.
+//
 // Only the local player's own body; the others get the sounds and the glow as hero cues. Game thread.
 #pragma once
 
@@ -24,5 +28,11 @@ struct Hud {
     bool  boosted = false;
 };
 Hud GetHud();
+
+// Her powers' sleep gate, for each power of hers (the PoPiPo run here; the Miku Beam to come). PowerReady: she is not
+// too sleepy. PowerCost: takes `points` of sleep (never under 10) and says yes, or refuses (nothing taken, the "Too
+// sleepy" line shown) while she is too sleepy. Game thread.
+bool PowerReady();
+bool PowerCost(float points);
 
 }  // namespace coop::miku_quirks

@@ -12,6 +12,7 @@
 #include "ue_wrap/engine/scs_rig.h"
 #include "ue_wrap/world/daynightcycle.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -115,6 +116,14 @@ void Tick() {
         Switch(l, night);
         ++i;
     }
+}
+
+void SetShare(void* actor, float share) {
+    if (!actor) return;
+    const float k = std::clamp(share, 0.f, 1.f);
+    for (const Light& l : g_lights)
+        if (l.actor == actor && R::IsLiveByIndex(l.actor, l.actorIdx) && R::IsLiveByIndex(l.comp, l.compIdx))
+            E::SetLightIntensity(l.comp, kIntensity * k);
 }
 
 }  // namespace coop::visitor_light

@@ -18,6 +18,7 @@
 #include "coop/net/session.h"
 #include "coop/player/goku_quirks.h"
 #include "coop/player/hero_chatter.h"
+#include "coop/player/hero_passives.h"
 #include "coop/player/jack_calls.h"
 #include "coop/player/hero_voice.h"
 #include "coop/player/ki_fx.h"
@@ -31,6 +32,7 @@
 
 #include "ue_wrap/actors/int_objects.h"
 #include "ue_wrap/actors/sleep.h"
+#include "ue_wrap/actors/vitals.h"
 #include "ue_wrap/actors/puppet.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
@@ -159,6 +161,29 @@ float KamePower(uint8_t level) {             // the damage and width factor: 0.5
 }
 int64_t KameHoldMs(uint8_t level) {          // kame_fire is held this long: 1 s .. 3 s
     return 1000 + 2000 * static_cast<int64_t>(level) / kLevelMax;
+}
+// The Kamehameha's hunger (Kam 12-12 "3 debuffs": "when Goku uses Kame his Hunger gets CHUGGED (When in SS Min to have
+// is 10% and wont go down any more)"): each one fired takes food (the 0..100 meter) by its level, a short one
+// kKameFoodShort, the full chant kKameFoodFull, between them by the level. While Super Saiyan this never takes him under
+// kKameFoodSsFloor (it leaves him where he is if he is already under it); out of SS it may reach 0, and the game's own
+// starving follows. His own machine, his own pawn (vitals Field::Food), with the host's net.hero_passives rule on.
+constexpr float kKameFoodShort = 8.f, kKameFoodFull = 25.f, kKameFoodSsFloor = 10.f;
+float KameFood(uint8_t level) {
+    if (level >= kLevelMax) return kKameFoodFull;
+    if (level <= kLevelShortMax) return kKameFoodShort;
+    return kKameFoodShort + (kKameFoodFull - kKameFoodShort) * static_cast<float>(level) / static_cast<float>(kLevelMax);
+}
+void KameHunger(uint8_t level, bool ssj) {
+    namespace V = ue_wrap::vitals;
+    if (!coop::hero_passives::RuleOn()) return;
+    float food = 0.f;
+    if (!V::Read(V::Field::Food, &food) || !std::isfinite(food)) return;
+    const float bottom = ssj ? (std::min)(kKameFoodSsFloor, food) : 0.f;
+    const float want = (std::max)(bottom, food - KameFood(level));
+    if (want < food && V::Write(V::Field::Food, want))
+        UE_LOGI("goku_kit: the Kamehameha (level %d) ate %.1f food: %.1f -> %.1f%s", level,
+                static_cast<double>(food - want), static_cast<double>(food), static_cast<double>(want),
+                ssj ? " (SS floor 10)" : "");
 }
 constexpr float kShakeMinCm = 1500.f, kShakeFullCm = 4000.f;   // the camera shake's reach (Kam: full = ~40 m)
 constexpr float kRingMinCm = 300.f, kRingFullCm = 2000.f;      // the shockwave ring's and the push's radius
@@ -1630,6 +1655,7 @@ void TickKame(bool input) {
             SendCue(N::kGokuKitCueFx, kFxBallOff);
             SendCue(N::kGokuKitCueFx, static_cast<uint8_t>(kFxFireLevel | g_kx.level));   // the beam on, at its level
             KameFireSounds(-1, g_kx.level);
+            KameHunger(g_kx.level, g_l.ssj);   // Kam 12-12: the Kamehameha chugs his hunger
             KameBlast(-1, me, g_kx.level, g_l.kameAir);   // the shot armed: its blasts below, while the beam is on
             KameHit();
             // SS_KAME_FULL 1.5 s on (after the shout, if it still sounds), half the time (Kam 12-12: "rarer ... 50/50")
