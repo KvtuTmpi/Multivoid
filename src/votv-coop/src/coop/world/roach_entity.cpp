@@ -228,6 +228,12 @@ struct Copy {
     Pt pos{}, target{};
     float yaw = 0.f, targetYaw = 0.f;
     float rate = kRateIdle, shownRate = -1.f;
+    // his look on every peer (Kam 12-13 "a not-moving animation" / "a hurt animation"): the clip rate eased toward
+    // `rate`, a flinch on each hurt shot, and idle life (a breath bob, a sway, a slow look round)
+    float easedRate = kRateIdle;
+    int64_t flinchAt = 0;
+    float idleYaw = 0.f, idleYawWant = 0.f;
+    int64_t idleYawNext = 0;
     uint8_t loop = kLoopNone, shownLoop = 0xFF;
     int64_t loopAt = 0;
     uint8_t wantLoop = 0xFF;
@@ -289,9 +295,11 @@ struct Run {
         bool thinX = false;           // the way through runs along X (the opening lies along Y)
     };
     std::vector<DoorAt> doors;
-    std::vector<int> entrances;       // indices into doors, in patrol order
+    std::vector<int> entrances;       // indices into doors: the real outside doors (an outside point he can reach)
+    struct PatrolPt { Pt at; int door = -1; float angle = 0.f; };   // an entrance's outside point, or a ring point
+    std::vector<PatrolPt> patrolPts;  // round the base in order
     bool doorsListed = false;
-    int patrol = -1;                  // index into entrances
+    int patrol = -1;                  // index into patrolPts
     int64_t probeAt = 0, probeEnd = 0;
     int64_t seekCapMs = 0;
     int64_t nextDoorWatch = 0;
@@ -304,6 +312,7 @@ struct Run {
     // a player he could not reach is let be for a while
     int ignoreSlot = -1;
     int64_t ignoreUntil = 0;
+    float recoilX = 0.f, recoilY = 0.f, recoilLeft = 0.f;   // a hit's recoil still to cover (cm)
     // in the base only once he has passed an OPEN door's opening (Kam 12-13 "he somehow weaseled himself inside")
     bool inside = false;
     int64_t nearOpenEntranceAt = -100000;
@@ -578,10 +587,39 @@ void PlaceBlock(const Pt& feet, float yaw) {
     E::SetActorRotation(g_c.block, ue_wrap::FRotator{0.f, yaw, 0.f});
 }
 
+constexpr int64_t kFlinchMs = 550, kScrabbleMs = 300;
+constexpr float kScrabbleRate = 3.f;
+bool Idle() { return g_c.rate <= kRateIdle + 0.05f && g_c.phase != kPhDead && g_c.phase != kPhEnded; }
+
 void PlaceActor(const Pt& feet, float yaw) {
     if (!ActorLive()) return;
-    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z});
-    E::SetActorRotation(g_c.actor, ue_wrap::FRotator{0.f, yaw + kYawOffset, 0.f});
+    const int64_t now = NowMs();
+    const float t = static_cast<float>(now % 600000) / 1000.f;
+    float pitch = 0.f, roll = 0.f, dz = 0.f, dyaw = 0.f;
+    // a flinch: a jolt (pitch up, a roll) that springs back over ~0.4 s
+    if (g_c.flinchAt != 0 && now - g_c.flinchAt < kFlinchMs) {
+        const float ft = static_cast<float>(now - g_c.flinchAt) / 1000.f;
+        const float env = std::exp(-ft / 0.13f) * std::cos(ft * 24.f);
+        pitch += 7.f * env;
+        roll += 4.f * env;
+        dz += 6.f * g_c.scale * std::max(env, 0.f);
+    }
+    // idle life: a slow breath bob, a little sway, and every 1-2 s a new few-degree look
+    if (Idle()) {
+        dz += 1.2f * g_c.scale * (0.5f + 0.5f * std::sin(t * 2.1f));
+        roll += 0.8f * std::sin(t * 1.3f);
+        pitch += 0.5f * std::sin(t * 0.9f + 1.f);
+        if (now >= g_c.idleYawNext) {
+            g_c.idleYawNext = now + static_cast<int64_t>(Rand(1000.f, 2000.f));
+            g_c.idleYawWant = Rand(-5.f, 5.f);
+        }
+    } else {
+        g_c.idleYawWant = 0.f;
+    }
+    g_c.idleYaw += (g_c.idleYawWant - g_c.idleYaw) * 0.08f;
+    dyaw += g_c.idleYaw;
+    E::SetActorLocation(g_c.actor, ue_wrap::FVector{feet.x, feet.y, feet.z + dz});
+    E::SetActorRotation(g_c.actor, ue_wrap::FRotator{pitch, yaw + dyaw + kYawOffset, roll});
     PlaceBlock(feet, yaw);
 }
 
@@ -710,6 +748,7 @@ void PlayShot(uint8_t shot) {
         take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::Attack, -1, false, at.x, at.y, at.z, kShotGain, 0);
         break;
     case kShotHurt:
+        g_c.flinchAt = NowMs();
         take = HV::WorldPlay(kShotChannel, kClipName, HV::Event::WHurt, -1, false, at.x, at.y, at.z, kShotGain, 0);
         break;
     case kShotDeath:
@@ -798,9 +837,14 @@ void TickCopy(int64_t dtMs, bool host) {
     PlaceActor(g_c.pos, g_c.yaw);
     if (!g_c.played && ActorLive()) g_c.played = PlayWalk();
     const int64_t now = NowMs();
-    if (ActorLive() && now - g_c.lastRateAt >= 150) {
+    {   // the clip rate eased toward his gait (no snap from walk to idle); a hurt is a fast leg-scrabble
+        const float want = g_c.flinchAt != 0 && now - g_c.flinchAt < kScrabbleMs ? kScrabbleRate : g_c.rate;
+        const float k = std::min(1.f, static_cast<float>(dtMs) / 1000.f / 0.25f);
+        g_c.easedRate += (want - g_c.easedRate) * (want == kScrabbleRate ? 1.f : k);
+    }
+    if (ActorLive() && now - g_c.lastRateAt >= 100) {
         g_c.lastRateAt = now;
-        if (std::fabs(g_c.rate - g_c.shownRate) > 0.04f) SetRate(g_c.rate);
+        if (std::fabs(g_c.easedRate - g_c.shownRate) > 0.04f) SetRate(g_c.easedRate);
     }
     TickLoop();
 }
@@ -925,12 +969,12 @@ bool CrossesClosedDoor(const Pt& a, const Pt& b) {
     return false;
 }
 
-bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
+bool NavPathFrom(const Pt& start, const Pt& goal, std::vector<ue_wrap::FVector>& out, bool quiet = false) {
     out.clear();
     void* ctx = coop::players::Registry::Get().Local();
     if (!ctx || !R::IsLive(ctx)) return false;
     std::vector<ue_wrap::FVector> pts;
-    const ue_wrap::FVector a{g_c.pos.x, g_c.pos.y, g_c.pos.z}, b{goal.x, goal.y, goal.z};
+    const ue_wrap::FVector a{start.x, start.y, start.z}, b{goal.x, goal.y, goal.z};
     bool ok = E::FindNavPath(ctx, a, b, pts);
     if (!ok) {
         const ue_wrap::FVector ext{150.f, 150.f, 300.f};
@@ -940,12 +984,12 @@ bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
     }
     if (!ok || pts.size() < 2) return false;
     // never a path through a shut door (the NavMesh runs through doors)
-    Pt from = g_c.pos;
+    Pt from = start;
     for (size_t i = 1; i < pts.size(); ++i) {
         const Pt to{pts[i].X, pts[i].Y, pts[i].Z};
         if (CrossesClosedDoor(from, to)) {
             static int s_said = 0;
-            if (s_said < 10) { ++s_said; UE_LOGI("roach_entity: the path to (%.0f, %.0f) runs through a shut door -- refused", goal.x, goal.y); }
+            if (!quiet && s_said < 10) { ++s_said; UE_LOGI("roach_entity: the path to (%.0f, %.0f) runs through a shut door -- refused", goal.x, goal.y); }
             return false;
         }
         from = to;
@@ -953,6 +997,7 @@ bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) {
     out = std::move(pts);
     return true;
 }
+bool NavPathTo(const Pt& goal, std::vector<ue_wrap::FVector>& out) { return NavPathFrom(g_c.pos, goal, out); }
 
 bool OnNav(const Pt& p, Pt& out, float ext = 600.f) {
     void* ctx = coop::players::Registry::Get().Local();
@@ -1390,6 +1435,19 @@ void HostDamage(int slot, float dmg, const char* why) {
             static_cast<double>(std::max(g_r.hp, 0.f)), static_cast<double>(kHp));
     if (g_r.hp <= 0.f) { Die(slot); return; }
     HostShot(kShotHurt);
+    // the recoil: ~45 cm away from the one who hit him over 0.15 s (HostRun steps it; poses carry it)
+    {
+        Pt from = g_c.pos;
+        ue_wrap::FVector hl{};
+        if (void* b = BodyOf(slot); b && E::TryGetActorLocation(b, hl)) from = {hl.X, hl.Y, hl.Z};
+        float dx = g_c.pos.x - from.x, dy = g_c.pos.y - from.y;
+        const float len = std::sqrt(dx * dx + dy * dy);
+        if (len > 1.f) { dx /= len; dy /= len; }
+        else { const float a = g_c.yaw * 3.14159265f / 180.f; dx = -std::cos(a); dy = -std::sin(a); }
+        g_r.recoilX = dx;
+        g_r.recoilY = dy;
+        g_r.recoilLeft = Rand(35.f, 55.f);
+    }
     // struck while he flees: he scuttles to another hiding place
     if (g_r.retreat && g_c.phase == kPhInside) { g_r.haveHide = false; return; }
     // struck: he turns on the one who hit him
@@ -1455,12 +1513,11 @@ void ListDoors() {
                 nearBase = true;
         if (!nearBase) continue;
         const bool thinX = ext.X < ext.Y;   // the thin axis is the way through
-        const float off = kDoorSideCm + HalfLength();
+        const float off = std::clamp(kDoorSideCm + HalfLength(), 250.f, 350.f);   // 2.5-3.5 m out along its normal
         a.sideA = {a.mid.x + (thinX ? off : 0.f), a.mid.y + (thinX ? 0.f : off), a.mid.z + 20.f};
         a.sideB = {a.mid.x - (thinX ? off : 0.f), a.mid.y - (thinX ? 0.f : off), a.mid.z + 20.f};
-        OnNav(a.sideA, a.sideA, 250.f);
-        OnNav(a.sideB, a.sideB, 250.f);
-        a.exterior = InBase(a.sideA) != InBase(a.sideB);
+        const bool navA = OnNav(a.sideA, a.sideA, 120.f), navB = OnNav(a.sideB, a.sideB, 120.f);
+        a.exterior = InBase(a.sideA) != InBase(a.sideB) && (InBase(a.sideA) ? navB : navA);
         if (a.exterior && InBase(a.sideA)) std::swap(a.sideA, a.sideB);   // sideA outside, sideB in
         ue_wrap::door::TryReadOpenIntent(d, a.open);
         a.angle = std::atan2(a.mid.y - kBaseCentre.y, a.mid.x - kBaseCentre.x);
@@ -1468,22 +1525,65 @@ void ListDoors() {
         a.thinX = thinX;
         g_r.doors.push_back(a);
     }
+    // the real entrances: an outside point he can reach from where he stands, hop by hop over reachable outside
+    // points, never through a shut door (Kam 12-13 "Still camping": interior and upper doors passed the box test)
+    std::vector<Run::PatrolPt> cand;
     for (int i = 0; i < static_cast<int>(g_r.doors.size()); ++i)
-        if (g_r.doors[i].exterior) g_r.entrances.push_back(i);
-    std::sort(g_r.entrances.begin(), g_r.entrances.end(),
-              [](int a, int b) { return g_r.doors[a].angle < g_r.doors[b].angle; });
-    // his leave timer: at least two full loops of the entrances (walk + probe), never under kSeekMs
+        if (g_r.doors[i].exterior) {
+            const Pt& a = g_r.doors[i].sideA;
+            cand.push_back({a, i, std::atan2(a.y - kBaseCentre.y, a.x - kBaseCentre.x)});
+        }
+    for (int k = 0; k < kWanderPoints; ++k) {
+        const float a = 6.2831853f * static_cast<float>(k) / kWanderPoints;
+        Pt p{kBaseCentre.x + std::cos(a) * kWanderRingCm, kBaseCentre.y + std::sin(a) * kWanderRingCm, kBaseCentre.z};
+        if (!OnNav(p, p) || InBase(p)) continue;
+        cand.push_back({p, -1, std::atan2(p.y - kBaseCentre.y, p.x - kBaseCentre.x)});
+    }
+    std::vector<Pt> reached{g_c.pos};
+    std::vector<bool> ok(cand.size(), false);
+    for (bool grew = true; grew;) {
+        grew = false;
+        for (size_t c = 0; c < cand.size(); ++c) {
+            if (ok[c]) continue;
+            std::vector<const Pt*> from;
+            for (const Pt& r : reached) from.push_back(&r);
+            std::sort(from.begin(), from.end(), [&](const Pt* x, const Pt* y) {
+                return Dist2D(*x, cand[c].at) < Dist2D(*y, cand[c].at);
+            });
+            if (from.size() > 3) from.resize(3);
+            for (const Pt* f : from) {
+                std::vector<ue_wrap::FVector> path;
+                if (NavPathFrom(*f, cand[c].at, path, true)) { ok[c] = true; break; }
+            }
+            if (ok[c]) { reached.push_back(cand[c].at); grew = true; }
+        }
+    }
+    int ring = 0;
+    for (size_t c = 0; c < cand.size(); ++c) {
+        if (cand[c].door >= 0) {
+            Run::DoorAt& d = g_r.doors[cand[c].door];
+            UE_LOGI("roach_entity:   door at (%.0f, %.0f, %.0f): outside point (%.0f, %.0f) %s", d.mid.x, d.mid.y, d.mid.z,
+                    d.sideA.x, d.sideA.y, ok[c] ? "REACHABLE -- an entrance" : "not reachable -- dropped");
+            if (!ok[c]) { d.exterior = false; continue; }
+            g_r.entrances.push_back(cand[c].door);
+        } else {
+            if (!ok[c]) continue;
+            ++ring;
+        }
+        g_r.patrolPts.push_back(cand[c]);
+    }
+    std::sort(g_r.patrolPts.begin(), g_r.patrolPts.end(),
+              [](const Run::PatrolPt& a, const Run::PatrolPt& b) { return a.angle < b.angle; });
+    // his leave timer: at least two full loops (walk + probes), never under kSeekMs
     float loopCm = 0.f;
-    for (size_t i = 0; i < g_r.entrances.size(); ++i)
-        loopCm += Dist2D(g_r.doors[g_r.entrances[i]].sideA, g_r.doors[g_r.entrances[(i + 1) % g_r.entrances.size()]].sideA);
+    const size_t np = g_r.patrolPts.size();
+    for (size_t i = 0; i < np; ++i) loopCm += Dist2D(g_r.patrolPts[i].at, g_r.patrolPts[(i + 1) % np].at);
     const int64_t loopMs = static_cast<int64_t>(loopCm / kSpeedSeek * 1000.f) +
-                           static_cast<int64_t>(g_r.entrances.size()) * kProbeMaxMs;
+                           static_cast<int64_t>(g_r.entrances.size()) * kProbeMaxMs + static_cast<int64_t>(ring) * 1500;
     g_r.seekCapMs = std::max<int64_t>(kSeekMs, 2 * loopMs + 20000);
-    UE_LOGI("roach_entity: %zu base doors, %zu entrances; a patrol loop is ~%lld s, he gives up after %lld s", g_r.doors.size(),
-            g_r.entrances.size(), static_cast<long long>(loopMs / 1000), static_cast<long long>(g_r.seekCapMs / 1000));
-    for (int i : g_r.entrances)
-        UE_LOGI("roach_entity:   entrance %ls at (%.0f, %.0f, %.0f)%s", R::ClassNameOf(g_r.doors[i].door).c_str(),
-                g_r.doors[i].mid.x, g_r.doors[i].mid.y, g_r.doors[i].mid.z, g_r.doors[i].open ? " open" : "");
+    UE_LOGI("roach_entity: %zu base doors, %zu reachable entrances, %d ring points; a patrol loop is ~%lld s, he gives "
+            "up after %lld s", g_r.doors.size(), g_r.entrances.size(), ring, static_cast<long long>(loopMs / 1000),
+            static_cast<long long>(g_r.seekCapMs / 1000));
 }
 
 // HOST: every kDoorWatchMs, each door's open state; an opening (or an open entrance while he is outside) starts a
@@ -1541,47 +1641,44 @@ bool TickRush(int64_t ms, int64_t dtMs) {
 // HOST: the patrol outside -- entrance to entrance round the base, a few seconds' probe at each (a sniff, a bump at
 // the door, a sniff), never longer than kProbeMaxMs at one. No entrance known: the old ring of NavMesh points.
 void TickPatrol(int64_t ms, int64_t dtMs) {
-    if (g_r.entrances.empty()) {
-        if (ms < g_r.wanderPauseUntil) { g_c.loop = kLoopIdle; return; }
-        if (g_r.wander < 0) g_r.wander = static_cast<int>(g_rng() % kWanderPoints);
-        const float a = 6.2831853f * static_cast<float>(g_r.wander) / kWanderPoints;
-        Pt p{kBaseCentre.x + std::cos(a) * kWanderRingCm, kBaseCentre.y + std::sin(a) * kWanderRingCm, g_c.pos.z};
-        OnNav(p, p);
-        if (WalkTo(p, kSpeedSeek, dtMs, 150.f, false) != Walk::kMoving) {
-            g_r.wander = (g_r.wander + 1) % kWanderPoints;
-            g_r.wanderPauseUntil = ms + 1500;
-            ResetPath();
-        }
-        return;
-    }
-    const int n = static_cast<int>(g_r.entrances.size());
+    const int n = static_cast<int>(g_r.patrolPts.size());
+    if (n == 0) { g_c.loop = kLoopIdle; return; }   // nowhere reachable: he waits out his timer, then leaves
     auto next = [&](const char* why) {
         g_r.patrol = (g_r.patrol + 1) % n;
         g_r.probeAt = 0;
         ResetPath();
-        const Run::DoorAt& d = g_r.doors[g_r.entrances[g_r.patrol]];
-        UE_LOGI("roach_entity: patrol -> entrance %d/%d at (%.0f, %.0f) (%s)", g_r.patrol + 1, n, d.mid.x, d.mid.y, why);
+        const Run::PatrolPt& p = g_r.patrolPts[g_r.patrol];
+        UE_LOGI("roach_entity: patrol -> %s %d/%d at (%.0f, %.0f) (%s)", p.door >= 0 ? "entrance" : "ring point",
+                g_r.patrol + 1, n, p.at.x, p.at.y, why);
     };
-    if (g_r.patrol < 0) {   // the nearest entrance first
+    if (g_r.patrol < 0) {   // the nearest point first
         float best = 1e30f;
         for (int i = 0; i < n; ++i) {
-            const float dd = Dist2D(g_r.doors[g_r.entrances[i]].sideA, g_c.pos);
+            const float dd = Dist2D(g_r.patrolPts[i].at, g_c.pos);
             if (dd < best) { best = dd; g_r.patrol = i - 1; }
         }
         g_r.patrol = (g_r.patrol + n) % n;
         next("the nearest");
     }
-    const Run::DoorAt& d = g_r.doors[g_r.entrances[g_r.patrol]];
+    const Run::PatrolPt& pp = g_r.patrolPts[g_r.patrol];
     if (g_r.probeAt == 0) {
-        const Walk w = WalkTo(d.sideA, kSpeedSeek, dtMs, 110.f, false);
+        const Walk w = WalkTo(pp.at, kSpeedSeek, dtMs, 110.f, false);
         if (w == Walk::kArrived) {
             g_r.probeAt = ms;
-            g_r.probeEnd = ms + static_cast<int64_t>(Rand(static_cast<float>(kProbeMinMs), static_cast<float>(kProbeMaxMs)));
+            g_r.probeEnd = ms + (pp.door >= 0 ? static_cast<int64_t>(Rand(static_cast<float>(kProbeMinMs),
+                                                                          static_cast<float>(kProbeMaxMs)))
+                                              : static_cast<int64_t>(Rand(600.f, 1500.f)));
         } else if (w != Walk::kMoving) {
             next(w == Walk::kNoPath ? "no path to the last one" : "the last one was out of reach");
         }
         return;
     }
+    if (pp.door < 0) {   // a ring point: a look round, then on
+        g_c.loop = kLoopIdle;
+        if (ms >= g_r.probeEnd) next("looked round");
+        return;
+    }
+    const Run::DoorAt& d = g_r.doors[pp.door];
     // the probe: sniff (face the door), bump (a lunge at it), sniff, then on
     const int64_t t = ms - g_r.probeAt;
     if (t < 1200 || (t >= 2600 && ms < g_r.probeEnd)) {
@@ -1677,6 +1774,18 @@ void HostRun(int64_t dtMs) {
     if (g_c.phase == kPhLeave && g_c.endAt >= 0) {
         if (ms - g_c.endAt >= kLeaveEndMs) HostEnd("he crawled off");
         return;
+    }
+    if (g_r.recoilLeft > 0.f && dtMs > 0) {
+        const float step = std::min(g_r.recoilLeft, 300.f * static_cast<float>(dtMs) / 1000.f);   // ~0.15 s
+        const Pt to{g_c.pos.x + g_r.recoilX * step, g_c.pos.y + g_r.recoilY * step, g_c.pos.z};
+        if (BodyBlocked(g_c.pos, Pt{to.x + g_r.recoilX * HalfLength(), to.y + g_r.recoilY * HalfLength(), to.z}, nullptr)) {
+            g_r.recoilLeft = 0.f;
+        } else {
+            g_c.pos = to;
+            g_r.recoilLeft -= step;
+            float z = 0.f;
+            if (GroundZ(g_c.pos, z)) g_c.pos.z = z;
+        }
     }
     if (!std::isfinite(g_c.pos.z) || g_c.pos.z < kVoidZ) { StartEnd(kPhLeave, "he fell out of the world"); return; }
     if (coop::perfect_cell::Active() || coop::majin_buu::Active()) { StartLeave("a bigger story came"); }
