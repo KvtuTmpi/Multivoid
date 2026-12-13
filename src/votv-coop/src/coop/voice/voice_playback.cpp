@@ -533,7 +533,7 @@ void Playback::MixOutput(float* out, uint32_t frameCount) {
                 // puts the static bed at 0.4 x the voice (both take the same gain below).
                 const float sq = d * d;
                 ch.fVoiceMs += (sq > ch.fVoiceMs ? 0.0042f : 0.000052f) * (sq - ch.fVoiceMs);
-                constexpr float kBedOfVoice = 0.4f * 1.7320508f;
+                constexpr float kBedOfVoice = 0.0f;  // Kam 12-13: "a HISSING sound ... get rid of it": no hiss bed; a dying battery still adds static
                 const float bed = kBedOfVoice * std::sqrt(ch.fVoiceMs);
                 radioNoise_ ^= radioNoise_ << 13; radioNoise_ ^= radioNoise_ >> 17; radioNoise_ ^= radioNoise_ << 5;
                 s = d + (bed + noiseAmp) * (static_cast<float>(radioNoise_ & 0xFFFF) / 32768.0f - 1.0f);
