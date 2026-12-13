@@ -748,14 +748,30 @@ bool ScreenOf(void* laptop, ue_wrap::FVector& at, ue_wrap::FRotator& rot, float&
     return true;
 }
 // kFxPc on this machine: the scare starts for a player looking at the screen within 4 m.
+struct ScreenCache { bool ok = false; ue_wrap::FVector at{}; ue_wrap::FRotator rot{}; float w = 0.f, h = 0.f; };
+ScreenCache g_screenCache;
+int64_t g_screenCacheAt = 0;
+void RefreshScreenCache(int64_t now) {
+    if (now - g_screenCacheAt < 1000) return;
+    g_screenCacheAt = now;
+    void* lap = ue_wrap::laptop::Instance();
+    if (!lap || !R::IsLive(lap)) return;
+    ScreenCache c;
+    if (ScreenOf(lap, c.at, c.rot, c.w, c.h)) { c.ok = true; g_screenCache = c; }
+}
 void PcScareStart() {
     if (!coop::players::Registry::Get().Local()) return;
     void* lap = ue_wrap::laptop::Instance();
-    if (!lap || !R::IsLive(lap)) return;
+    if (!lap || !R::IsLive(lap)) { UE_LOGI("ls_entity: the PC went off -- no laptop here, no jumpscare"); return; }
     ue_wrap::FVector at{};
     ue_wrap::FRotator rot{};
     float w = 0.f, h = 0.f;
-    if (!ScreenOf(lap, at, rot, w, h)) return;
+    // Kam 12-13 "not seeing the jumpscare": once the laptop is off its screen widget no longer resolves, so use the
+    // place it had while it was on (kept fresh by TickPcScare).
+    if (!ScreenOf(lap, at, rot, w, h)) {
+        if (!g_screenCache.ok) { UE_LOGI("ls_entity: the PC went off -- its screen never resolved, no jumpscare"); return; }
+        at = g_screenCache.at; rot = g_screenCache.rot; w = g_screenCache.w; h = g_screenCache.h;
+    }
     const ue_wrap::FVector cam = E::GetCameraLocation();
     const ue_wrap::FRotator cr = E::GetCameraRotation();
     const float dx = at.X - cam.X, dy = at.Y - cam.Y, dz = at.Z - cam.Z;
@@ -777,7 +793,7 @@ void PcScareStart() {
             static_cast<double>(w), static_cast<double>(h));
 }
 void TickPcScare(int64_t now) {
-    if (g_scare.startAt == 0) return;
+    if (g_scare.startAt == 0) { RefreshScreenCache(now); return; }
     if (!ScareQuadLive()) { ScareHide(); return; }
     const int64_t t = now - g_scare.startAt;
     const int frame = static_cast<int>(t / kScareFrameMs);
