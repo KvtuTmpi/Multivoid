@@ -176,6 +176,10 @@ void Apply(const coop::net::PlayerHitPayload& p) {
         float maxHp = 0.f;
         if (ue_wrap::vitals::Read(ue_wrap::vitals::Field::MaxHealth, &maxHp) && std::isfinite(maxHp) && maxHp > 0.f)
             damage = 0.5f * maxHp;
+        // Kam 12-13: "Never let the dancing man kill you, just 50% of ur health" -- leave at least 1 HP
+        float hp = 0.f;
+        if (ue_wrap::vitals::Read(ue_wrap::vitals::Field::Health, &hp) && std::isfinite(hp))
+            damage = std::max(0.f, std::min(damage, hp - 1.f));
     }
     bool ok = false;
     {

@@ -655,7 +655,7 @@ void HitPlayer(const Target& t) {
     float dmg = 0.5f * kAssumedMaxHp;
     if (t.local) {
         float hp = 0.f, mx = 0.f;
-        if (LocalHealth(t.body, hp, mx)) dmg = 0.5f * mx;
+        if (LocalHealth(t.body, hp, mx)) dmg = std::max(0.f, std::min(0.5f * mx, hp - 1.f));   // never kills (Kam 12-13)
         ok = E::InvokePunch(t.body, body, bone, L"chest", dmg, at);
     } else {
         N::PlayerHitPayload p{};
