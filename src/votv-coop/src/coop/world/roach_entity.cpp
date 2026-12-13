@@ -39,6 +39,7 @@
 
 #include "ue_wrap/actors/food.h"
 #include "ue_wrap/actors/grime_spill.h"
+#include "ue_wrap/devices/door.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/call.h"
 #include "ue_wrap/core/fname_utils.h"
@@ -127,6 +128,14 @@ constexpr float kFoodZMin = 6100.f, kFoodZMax = 7100.f;
 
 // ---- the visit (defaults to confirm with Kam) ----
 constexpr float kSpeedSeek = 220.f, kSpeedChase = 400.f, kSpeedInside = 200.f, kSpeedLeave = 260.f;
+// Kam 12-13 "should be walking around more outside to probe ways in and when a door opens he runs to get in"
+constexpr float kSpeedSprint = 650.f;          // an open door: he sprints for it (his walk clip runs faster with it)
+constexpr int64_t kProbeMinMs = 3000, kProbeMaxMs = 4800;   // at each entrance: a sniff, a bump, then on (never 5 s+)
+constexpr int64_t kStuckMs = 5000;             // walking but not 80 cm further in this long: that way is given up
+constexpr int64_t kDoorWatchMs = 150;
+constexpr int64_t kRushMaxMs = 9000;
+constexpr float kRushInsideCm = 1500.f;        // inside: a door opening this near is rushed through
+constexpr float kDoorSideCm = 170.f;           // his stand-off points either side of a door
 constexpr float kSpawnMinCm = 2500.f, kSpawnMaxCm = 4000.f;   // from the base's middle, outside it
 constexpr int kSpawnTries = 24;
 constexpr int64_t kSeekMs = 150000;          // no way in this long: he goes
@@ -268,6 +277,31 @@ struct Run {
     bool haveHide = false;
     int64_t shutUntil = 0;           // the way in was shut until then
     int wander = -1;
+    // the base's doors (listed once a visit): the entrances he patrols, and the doors he watches open
+    struct DoorAt {
+        void* door = nullptr;
+        int32_t idx = -1;
+        Pt mid{}, sideA{}, sideB{};   // its middle on the floor, and a stand-off point either side
+        bool exterior = false;        // one side in the base, one out: an entrance
+        bool open = false;
+        float angle = 0.f;            // round the base's middle, for the patrol order
+    };
+    std::vector<DoorAt> doors;
+    std::vector<int> entrances;       // indices into doors, in patrol order
+    bool doorsListed = false;
+    int patrol = -1;                  // index into entrances
+    int64_t probeAt = 0, probeEnd = 0;
+    int64_t seekCapMs = 0;
+    int64_t nextDoorWatch = 0;
+    int rush = -1;                    // the door he rushes through, or -1
+    Pt rushTo{};
+    int64_t rushUntil = 0;
+    // the stuck watchdog (any walk): progress since progAt
+    Pt progPos{};
+    int64_t progAt = 0, lastWalkAt = 0;
+    // a player he could not reach is let be for a while
+    int ignoreSlot = -1;
+    int64_t ignoreUntil = 0;
     int64_t wanderPauseUntil = 0;
     int64_t nextSee = 0;
     int preySlot = -1;
@@ -913,6 +947,23 @@ constexpr int kBlockedTries = 4;
 Walk WalkTo(const Pt& goal, float speed, int64_t dtMs, float arriveCm, bool straight) {
     const int64_t ms = EventMs();
     if (Dist2D(g_c.pos, goal) <= arriveCm && std::fabs(g_c.pos.z - goal.z) < 250.f) return Walk::kArrived;
+    // the stuck watchdog (Kam 12-13 "kinda just waits in front of the door"): a walk that has not taken him 80 cm
+    // further in kStuckMs is blocked, whatever the traces say -- the caller picks another way
+    if (g_r.progAt == 0 || ms - g_r.lastWalkAt > 600 || Dist2D(g_c.pos, g_r.progPos) > 80.f) {
+        g_r.progAt = ms;
+        g_r.progPos = g_c.pos;
+    }
+    g_r.lastWalkAt = ms;
+    if (ms - g_r.progAt > kStuckMs) {
+        g_r.progAt = ms;
+        g_r.progPos = g_c.pos;
+        static int s_said = 0;
+        if (s_said < 12) { ++s_said; UE_LOGI("roach_entity: stuck %lld s short of (%.0f, %.0f) -- he gives that way up",
+                                             static_cast<long long>(kStuckMs / 1000), goal.x, goal.y); }
+        g_r.sideUntil = 0;
+        g_r.pathAt = 0;
+        return Walk::kBlocked;
+    }
     const float step = speed * static_cast<float>(dtMs) / 1000.f;
     auto settle = [&](float nextZ) {   // his feet on the floor under him, from his knees down (never on a prop)
         float z = 0.f;
@@ -1001,6 +1052,7 @@ void SetPhase(uint8_t ph, const char* why) {
             why, static_cast<long long>(EventMs()));
     g_c.phase = ph;
     g_c.lastPoseAt = 0;
+    g_r.rush = -1;
     ResetPath();
 }
 
@@ -1341,6 +1393,164 @@ void HostEnd(const char* why) {
     g_r = Run{};
 }
 
+// HOST: the base's person-sized doors (FitScale's filter), each with a stand-off point either side across its thin
+// axis; the ones with one side in the base and one out are the entrances, put in order round the base.
+void ListDoors() {
+    if (g_r.doorsListed) return;
+    g_r.doorsListed = true;
+    ue_wrap::door::EnsureResolved();
+    for (void* d : R::FindObjectsByClass(L"door_C")) {
+        if (!d || !R::IsLive(d) || R::NameStartsWith(R::NameOf(d), L"Default__")) continue;
+        ue_wrap::FVector o{}, ext{};
+        if (!E::GetActorBounds(d, false, o, ext)) continue;
+        const float w = 2.f * std::max(ext.X, ext.Y), h = 2.f * ext.Z;
+        if (w < 60.f || w > 260.f || h < 150.f || h > 360.f) continue;
+        Run::DoorAt a;
+        a.door = d;
+        a.idx = R::InternalIndexOf(d);
+        a.mid = {o.X, o.Y, o.Z - ext.Z};
+        bool nearBase = false;
+        for (const Box& b : kBaseBoxes)
+            if (a.mid.x >= b.x0 - 300.f && a.mid.x <= b.x1 + 300.f && a.mid.y >= b.y0 - 300.f && a.mid.y <= b.y1 + 300.f &&
+                a.mid.z >= b.z0 - 200.f && a.mid.z <= b.z1)
+                nearBase = true;
+        if (!nearBase) continue;
+        const bool thinX = ext.X < ext.Y;   // the thin axis is the way through
+        const float off = kDoorSideCm + HalfLength();
+        a.sideA = {a.mid.x + (thinX ? off : 0.f), a.mid.y + (thinX ? 0.f : off), a.mid.z + 20.f};
+        a.sideB = {a.mid.x - (thinX ? off : 0.f), a.mid.y - (thinX ? 0.f : off), a.mid.z + 20.f};
+        OnNav(a.sideA, a.sideA, 250.f);
+        OnNav(a.sideB, a.sideB, 250.f);
+        a.exterior = InBase(a.sideA) != InBase(a.sideB);
+        if (a.exterior && InBase(a.sideA)) std::swap(a.sideA, a.sideB);   // sideA outside, sideB in
+        ue_wrap::door::TryReadOpenIntent(d, a.open);
+        a.angle = std::atan2(a.mid.y - kBaseCentre.y, a.mid.x - kBaseCentre.x);
+        g_r.doors.push_back(a);
+    }
+    for (int i = 0; i < static_cast<int>(g_r.doors.size()); ++i)
+        if (g_r.doors[i].exterior) g_r.entrances.push_back(i);
+    std::sort(g_r.entrances.begin(), g_r.entrances.end(),
+              [](int a, int b) { return g_r.doors[a].angle < g_r.doors[b].angle; });
+    // his leave timer: at least two full loops of the entrances (walk + probe), never under kSeekMs
+    float loopCm = 0.f;
+    for (size_t i = 0; i < g_r.entrances.size(); ++i)
+        loopCm += Dist2D(g_r.doors[g_r.entrances[i]].sideA, g_r.doors[g_r.entrances[(i + 1) % g_r.entrances.size()]].sideA);
+    const int64_t loopMs = static_cast<int64_t>(loopCm / kSpeedSeek * 1000.f) +
+                           static_cast<int64_t>(g_r.entrances.size()) * kProbeMaxMs;
+    g_r.seekCapMs = std::max<int64_t>(kSeekMs, 2 * loopMs + 20000);
+    UE_LOGI("roach_entity: %zu base doors, %zu entrances; a patrol loop is ~%lld s, he gives up after %lld s", g_r.doors.size(),
+            g_r.entrances.size(), static_cast<long long>(loopMs / 1000), static_cast<long long>(g_r.seekCapMs / 1000));
+    for (int i : g_r.entrances)
+        UE_LOGI("roach_entity:   entrance %ls at (%.0f, %.0f, %.0f)%s", R::ClassNameOf(g_r.doors[i].door).c_str(),
+                g_r.doors[i].mid.x, g_r.doors[i].mid.y, g_r.doors[i].mid.z, g_r.doors[i].open ? " open" : "");
+}
+
+// HOST: every kDoorWatchMs, each door's open state; an opening (or an open entrance while he is outside) starts a
+// sprint through it -- outside to its inside, inside (a door near him) to its far side when that is in the base.
+void WatchDoors(int64_t ms) {
+    if (ms < g_r.nextDoorWatch) return;
+    g_r.nextDoorWatch = ms + kDoorWatchMs;
+    const bool outside = g_c.phase == kPhSeek;
+    const bool inside = g_c.phase == kPhInside && g_r.eatUntil == 0 && !(g_r.retreat && g_r.hideSince != 0);
+    for (int i = 0; i < static_cast<int>(g_r.doors.size()); ++i) {
+        Run::DoorAt& d = g_r.doors[i];
+        if (!R::IsLiveByIndex(d.door, d.idx)) continue;
+        bool open = d.open;
+        if (!ue_wrap::door::TryReadOpenIntent(d.door, open)) continue;
+        const bool opened = open && !d.open;
+        if (open != d.open) {
+            d.open = open;
+            static int s_said = 0;
+            if (s_said < 40) { ++s_said; UE_LOGI("roach_entity: door at (%.0f, %.0f)%s %s", d.mid.x, d.mid.y,
+                                                 d.exterior ? " (entrance)" : "", open ? "OPENS" : "closes"); }
+        }
+        if (g_r.rush >= 0 || !open) continue;
+        if (outside && d.exterior) {
+            g_r.rush = i;
+            g_r.rushTo = d.sideB;
+        } else if (inside && opened && Dist2D(d.mid, g_c.pos) < kRushInsideCm) {
+            const Pt far = Dist2D(d.sideA, g_c.pos) > Dist2D(d.sideB, g_c.pos) ? d.sideA : d.sideB;
+            if (!InBase(far)) continue;
+            g_r.rush = i;
+            g_r.rushTo = far;
+        } else {
+            continue;
+        }
+        g_r.rushUntil = ms + kRushMaxMs;
+        g_r.sideUntil = 0;
+        ResetPath();
+        UE_LOGI("roach_entity: an open door at (%.0f, %.0f) -- he SPRINTS for it (%.0f m off)", d.mid.x, d.mid.y,
+                static_cast<double>(Dist2D(d.mid, g_c.pos) / 100.f));
+    }
+}
+
+// HOST: one step of a door rush; true while it goes on.
+bool TickRush(int64_t ms, int64_t dtMs) {
+    if (g_r.rush < 0) return false;
+    const Walk w = WalkTo(g_r.rushTo, kSpeedSprint, dtMs, 90.f, true);
+    if (w == Walk::kMoving && ms < g_r.rushUntil) return true;
+    UE_LOGI("roach_entity: his door rush ends (%s)", w == Walk::kArrived ? "through" : ms >= g_r.rushUntil ? "too long" : "shut");
+    g_r.rush = -1;
+    ResetPath();
+    return false;
+}
+
+// HOST: the patrol outside -- entrance to entrance round the base, a few seconds' probe at each (a sniff, a bump at
+// the door, a sniff), never longer than kProbeMaxMs at one. No entrance known: the old ring of NavMesh points.
+void TickPatrol(int64_t ms, int64_t dtMs) {
+    if (g_r.entrances.empty()) {
+        if (ms < g_r.wanderPauseUntil) { g_c.loop = kLoopIdle; return; }
+        if (g_r.wander < 0) g_r.wander = static_cast<int>(g_rng() % kWanderPoints);
+        const float a = 6.2831853f * static_cast<float>(g_r.wander) / kWanderPoints;
+        Pt p{kBaseCentre.x + std::cos(a) * kWanderRingCm, kBaseCentre.y + std::sin(a) * kWanderRingCm, g_c.pos.z};
+        OnNav(p, p);
+        if (WalkTo(p, kSpeedSeek, dtMs, 150.f, false) != Walk::kMoving) {
+            g_r.wander = (g_r.wander + 1) % kWanderPoints;
+            g_r.wanderPauseUntil = ms + 1500;
+            ResetPath();
+        }
+        return;
+    }
+    const int n = static_cast<int>(g_r.entrances.size());
+    auto next = [&](const char* why) {
+        g_r.patrol = (g_r.patrol + 1) % n;
+        g_r.probeAt = 0;
+        ResetPath();
+        const Run::DoorAt& d = g_r.doors[g_r.entrances[g_r.patrol]];
+        UE_LOGI("roach_entity: patrol -> entrance %d/%d at (%.0f, %.0f) (%s)", g_r.patrol + 1, n, d.mid.x, d.mid.y, why);
+    };
+    if (g_r.patrol < 0) {   // the nearest entrance first
+        float best = 1e30f;
+        for (int i = 0; i < n; ++i) {
+            const float dd = Dist2D(g_r.doors[g_r.entrances[i]].sideA, g_c.pos);
+            if (dd < best) { best = dd; g_r.patrol = i - 1; }
+        }
+        g_r.patrol = (g_r.patrol + n) % n;
+        next("the nearest");
+    }
+    const Run::DoorAt& d = g_r.doors[g_r.entrances[g_r.patrol]];
+    if (g_r.probeAt == 0) {
+        const Walk w = WalkTo(d.sideA, kSpeedSeek, dtMs, 110.f, false);
+        if (w == Walk::kArrived) {
+            g_r.probeAt = ms;
+            g_r.probeEnd = ms + static_cast<int64_t>(Rand(static_cast<float>(kProbeMinMs), static_cast<float>(kProbeMaxMs)));
+        } else if (w != Walk::kMoving) {
+            next(w == Walk::kNoPath ? "no path to the last one" : "the last one was out of reach");
+        }
+        return;
+    }
+    // the probe: sniff (face the door), bump (a lunge at it), sniff, then on
+    const int64_t t = ms - g_r.probeAt;
+    if (t < 1200 || (t >= 2600 && ms < g_r.probeEnd)) {
+        g_c.loop = kLoopIdle;
+        g_c.yaw = TurnToward(g_c.yaw, YawTo(g_c.pos, d.mid), dtMs);
+    } else if (t < 2600) {
+        WalkTo(d.mid, kSpeedSeek * 0.6f, dtMs, HalfLength() + 20.f, true);
+    } else {
+        next("probed");
+    }
+}
+
 // HOST: a hiding place inside the base -- a NavMesh point as far from every player as he can find, out of their
 // sight when it can be (a far room or a corner).
 bool PickHide(Pt& out) {
@@ -1382,6 +1592,7 @@ bool StartHunt(const char* why) {
     int slot = -1;
     for (const Target& t : LivePlayers()) {
         if (!InBase(t.at)) continue;
+        if (t.slot == g_r.ignoreSlot && EventMs() < g_r.ignoreUntil) continue;
         const float d = Dist2D(t.at, g_c.pos);
         if (d < best) { best = d; slot = t.slot; }
     }
@@ -1430,7 +1641,9 @@ void HostRun(int64_t dtMs) {
         g_r.nextSee = ms + kSeeEveryMs;
         Target t;
         const int seen = SeenPlayer(t);
-        if (seen >= 0) {
+        if (seen >= 0 && seen == g_r.ignoreSlot && ms < g_r.ignoreUntil) {
+            // he could not reach this one a moment ago: let be
+        } else if (seen >= 0) {
             if (g_c.phase != kPhChase) {
                 g_r.backPhase = g_c.phase;
                 g_r.preySlot = seen;
@@ -1442,6 +1655,8 @@ void HostRun(int64_t dtMs) {
         }
     }
 
+    ListDoors();
+    WatchDoors(ms);
     g_c.loop = kLoopWalk;
     switch (g_c.phase) {
     case kPhSeek: {
@@ -1451,26 +1666,10 @@ void HostRun(int64_t dtMs) {
             SetPhase(kPhInside, "he got in");
             break;
         }
-        if (ms >= kSeekMs) { StartLeave("no way in"); break; }
-        if (ms >= g_r.shutUntil) {   // the way in: a NavMesh path to the lobby, nothing solid straight ahead
-            const Walk w = WalkTo(kLobby, kSpeedSeek, dtMs, 80.f, false);
-            if (w == Walk::kMoving || w == Walk::kArrived) break;
-            g_r.shutUntil = ms + kDoorShutMs;
-            UE_LOGI("roach_entity: no way in (%s) -- he crawls round the base", w == Walk::kNoPath ? "no path" : "shut");
-            ResetPath();
-        }
-        // round the base, a ring of NavMesh points, a pause at each
-        if (ms < g_r.wanderPauseUntil) { g_c.loop = kLoopIdle; break; }
-        if (g_r.wander < 0) g_r.wander = static_cast<int>(g_rng() % kWanderPoints);
-        const float a = 6.2831853f * static_cast<float>(g_r.wander) / kWanderPoints;
-        Pt p{kBaseCentre.x + std::cos(a) * kWanderRingCm, kBaseCentre.y + std::sin(a) * kWanderRingCm, g_c.pos.z};
-        OnNav(p, p);
-        const Walk w = WalkTo(p, kSpeedSeek, dtMs, 150.f, false);
-        if (w != Walk::kMoving) {
-            g_r.wander = (g_r.wander + 1) % kWanderPoints;
-            g_r.wanderPauseUntil = ms + 2000;
-            ResetPath();
-        }
+        ListDoors();
+        if (ms >= g_r.seekCapMs) { StartLeave("no way in after his patrols"); break; }
+        if (TickRush(ms, dtMs)) break;
+        TickPatrol(ms, dtMs);
         break;
     }
     case kPhChase: {
@@ -1502,11 +1701,19 @@ void HostRun(int64_t dtMs) {
             }
             break;
         }
-        WalkTo(feet, kSpeedChase, dtMs, reach * 0.8f, true);
+        if (WalkTo(feet, kSpeedChase, dtMs, reach * 0.8f, true) == Walk::kBlocked) {
+            // he cannot reach them (a shut door, a wall): let them be a while and go about his business
+            g_r.ignoreSlot = g_r.preySlot;
+            g_r.ignoreUntil = ms + 12000;
+            const bool inside = InBase(g_c.pos) || g_r.backPhase == kPhInside;
+            SetPhase(inside ? static_cast<uint8_t>(kPhInside) : static_cast<uint8_t>(kPhSeek), "his prey is out of reach");
+            g_r.insideBusyAt = ms;
+        }
         break;
     }
     case kPhInside: {
         TickGrime();
+        if (TickRush(ms, dtMs)) break;   // a door that opened near him: through it
         const float insideSpeed = g_r.retreat ? kSpeedChase : kSpeedInside;
         if (g_r.retreat) g_r.insideBusyAt = ms;
         // fleeing: food first (once), then his hiding place until kHideMs from the second bite
