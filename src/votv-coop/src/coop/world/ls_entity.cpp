@@ -1089,6 +1089,7 @@ bool g_boxSeenLive = false, g_boxGoneLogged = false;   // her box stood in this 
 uint8_t g_seq = 0;            // Seq: her waking's lament, then the cut
 int64_t g_seqAt = 0;
 int64_t g_worldInAt = 0;
+extern bool g_allOnDone;
 bool g_worldIn = false;
 int64_t g_noLocalSince = 0;
 uint32_t g_worldSerial = 0;
@@ -1108,6 +1109,7 @@ void TrackWorld(int64_t now) {
     g_worldInAt = now;
     g_saveRead = false;
     g_nightEnvApplied = false;
+    g_allOnDone = false;
     g_box = nullptr;          // the last world's crate is gone with it
     g_boxIdx = -1;
     g_relicsSeen = -1;
@@ -1713,6 +1715,35 @@ void ActLight(int night) {
     HoldSound(700);   // the switch's own click
     if (was && !now && Rand(0.f, 1.f) < 0.2f + 0.08f * static_cast<float>(night)) Apparition(c.sw, c.root, night);
 }
+// Test aid (Kam 12-13 "launch with all lights on the base"): VOTVCOOP_LS_LIGHTS_ON=1 turns every base light on once,
+// a few seconds after a world loads, on the host (every peer lands it through kFxSwitch).
+bool g_allOnDone = false;
+void TestAllLightsOn(int64_t now) {
+    if (g_allOnDone || now - g_worldInAt < 8000) return;
+    char* v = nullptr;
+    size_t n = 0;
+    const bool want = _dupenv_s(&v, &n, "VOTVCOOP_LS_LIGHTS_ON") == 0 && v && v[0] == '1';
+    std::free(v);
+    if (!want) { g_allOnDone = true; return; }
+    if (!LS::EnsureSwitchResolved() || !LS::EnsureResolved()) return;
+    g_switchesAt = 0;
+    ListSwitches(now);
+    if (g_switches.empty()) return;
+    g_allOnDone = true;
+    int turned = 0;
+    for (auto& [sw, idx] : g_switches) {
+        if (!R::IsLiveByIndex(sw, idx)) continue;
+        void* root = LS::SwitchRoot(sw);
+        bool on = true;
+        if (!root || !LS::TryReadActive(root, on) || on) continue;
+        LS::CallUse(sw);
+        if (LS::TryReadActive(root, on) && !on) LS::ApplyGroupState(root, true);
+        HostFx(kFxSwitch, PlaceOf(sw), 1);
+        ++turned;
+    }
+    UE_LOGI("ls_entity: VOTVCOOP_LS_LIGHTS_ON -- %d base lights turned on (of %d switches)", turned,
+            static_cast<int>(g_switches.size()));
+}
 bool PickPrey(Target& t) {
     if (SomeoneInBase(t)) return true;
     const auto all = LivePlayers();
@@ -2105,6 +2136,7 @@ void HostClock(int64_t now) {
             UE_LOGI("ls_entity: VOTVCOOP_LS_NIGHT -- her night %d starts now (day %d)", g_nightEnv, day);
         }
     }
+    TestAllLightsOn(now);
     if (!g_s.box && !g_s.cured && day >= 0 &&
         (day >= kBoxDay || (g_testEnv == 1 && now - g_worldInAt >= kTestAfterMs))) {
         if (now >= g_nextState) {
