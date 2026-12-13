@@ -105,8 +105,13 @@ constexpr const wchar_t* kClipPaths[] = {
     L"/Game/Mods/VOTVCoop/ls/A_LS_Idle.A_LS_Idle",   L"/Game/Mods/VOTVCoop/ls/A_LS_Stare.A_LS_Stare",
     L"/Game/Mods/VOTVCoop/ls/A_LS_Walk.A_LS_Walk",   L"/Game/Mods/VOTVCoop/ls/A_LS_Run.A_LS_Run",
     L"/Game/Mods/VOTVCoop/ls/A_LS_Scream.A_LS_Scream",
-    L"/Game/Mods/VOTVCoop/ls/A_LS_Crawl.A_LS_Crawl"};   // optional (Kam's Grudge crawl, to come): the day-7 chase
-enum Clip : uint8_t { kClipIdle = 0, kClipStare, kClipWalk, kClipRun, kClipScream, kClipCrawl, kClipCount };
+    L"/Game/Mods/VOTVCoop/ls/A_LS_Crawl.A_LS_Crawl",          // the crawler's (SK_LS_Crawl's skeleton): the chase
+    L"/Game/Mods/VOTVCoop/ls/A_LS_CrawlIdle.A_LS_CrawlIdle"}; // the crawler still: twitching at a door
+enum Clip : uint8_t { kClipIdle = 0, kClipStare, kClipWalk, kClipRun, kClipScream, kClipCrawl, kClipCrawlIdle, kClipCount };
+// Kam 12-13: on her night-7 attack she is the crawling Slendrina (his model, scripts\build_crawl.py), every other
+// appearance the stand-up one. Each copy plays only its own skeleton's clips (PlayClip maps one set onto the other).
+constexpr const wchar_t* kCrawlMeshPath = L"/Game/Mods/VOTVCoop/ls/SK_LS_Crawl.SK_LS_Crawl";
+constexpr int kCrawlMatSlots = 5;             // body, limbs, face, hair, eyes
 constexpr float kYawOffset = -90.f;           // the Blender pipeline's mesh faces +Y in UE
 constexpr float kChestCm = 140.f;             // her chest over her feet (she is 190 cm)
 constexpr int kMatSlots = 2;                  // body, hair
@@ -283,7 +288,8 @@ struct Copy {
     void* actor = nullptr;
     int32_t actorIdx = -1;
     void* comp = nullptr;
-    void* mids[kMatSlots] = {};
+    void* mids[kCrawlMatSlots] = {};
+    bool crawler = false;       // this copy wears SK_LS_Crawl
     uint8_t phase = 0;                // the manifestation kind (kMf*)
     uint8_t clip = kClipIdle, shownClip = 0xFF;
     float opacity = 0.f, shownOpacity = -1.f, wantOpacity = 0.f;
@@ -298,7 +304,7 @@ struct Copy {
 Copy g_c;
 ue_wrap::GcPin g_meshPin, g_clipPins[kClipCount];
 void* g_clips[kClipCount] = {};
-int32_t g_clipIdx[kClipCount] = {-1, -1, -1, -1, -1, -1};
+int32_t g_clipIdx[kClipCount] = {-1, -1, -1, -1, -1, -1, -1};
 bool g_clipsLoaded = false;
 enum Manifest : uint8_t { kMfNone = 0, kMfReveal = 1, kMfApparition = 2, kMfAttack = 3 };
 
@@ -315,7 +321,7 @@ void LoadClips() {
     for (int i = 0; i < kClipCount; ++i) {
         void* a = ue_wrap::asset_load::LoadObjectByPath(kClipPaths[i]);
         if (!a || !R::IsLive(a)) {
-            if (i == kClipCrawl) UE_LOGI("ls_entity: no crawl clip in ls.pak yet -- her day-7 chase runs");
+            if (i >= kClipCrawl) UE_LOGI("ls_entity: no crawler clip %ls in ls.pak -- her day-7 chase runs", kClipPaths[i]);
             else UE_LOGW("ls_entity: her clip %ls did not load", kClipPaths[i]);
             continue;
         }
@@ -325,7 +331,8 @@ void LoadClips() {
     }
 }
 bool PlayClip(uint8_t clip) {
-    if (clip == kClipCrawl && !g_clips[kClipCrawl]) clip = kClipRun;   // no crawl here (yet): she runs
+    if (g_c.crawler) clip = (clip == kClipRun || clip == kClipWalk || clip == kClipCrawl) ? kClipCrawl : kClipCrawlIdle;
+    else if (clip == kClipCrawl || clip == kClipCrawlIdle) clip = kClipRun;   // the stand-up copy: she runs
     if (clip >= kClipCount || !g_c.comp || !ActorLive() || !g_clips[clip] || !R::IsLiveByIndex(g_clips[clip], g_clipIdx[clip]))
         return false;
     static void* s_fn = nullptr;
@@ -355,7 +362,16 @@ void SpawnCopy() {
     const int64_t now = NowMs();
     if (now < g_c.nextSpawnAt) return;
     g_c.nextSpawnAt = now + 2000;
-    void* mesh = ue_wrap::asset_load::LoadObjectByPath(kMeshPath);
+    void* mesh = nullptr;
+    g_c.crawler = false;
+    LoadClips();
+    if (g_c.phase == kMfAttack && g_clips[kClipCrawl] && g_clips[kClipCrawlIdle]) {   // night 7: the crawler
+        static ue_wrap::GcPin s_crawlPin;
+        mesh = ue_wrap::asset_load::LoadObjectByPath(kCrawlMeshPath);
+        if (mesh && R::ClassNameOf(mesh) == L"SkeletalMesh") { s_crawlPin.Pin(mesh); g_c.crawler = true; }
+        else mesh = nullptr;
+    }
+    if (!mesh) mesh = ue_wrap::asset_load::LoadObjectByPath(kMeshPath);
     if (!mesh || R::ClassNameOf(mesh) != L"SkeletalMesh") {
         g_c.spawnTried = true;
         UE_LOGW("ls_entity: her mesh %ls did not load -- ls.pak is missing; she acts unseen", kMeshPath);
@@ -374,7 +390,7 @@ void SpawnCopy() {
     g_c.actorIdx = R::InternalIndexOf(actor);
     g_c.comp = comp;
     E::SetActorEnableCollision(actor, false);   // a ghost: nothing bumps her
-    for (int i = 0; i < kMatSlots; ++i) {
+    for (int i = 0; i < (g_c.crawler ? kCrawlMatSlots : kMatSlots); ++i) {
         g_c.mids[i] = E::CreateDynamicMaterialInstance(comp, i);
         if (g_c.mids[i]) E::SetScalarParameterValue(g_c.mids[i], L"glow", 0.f);   // Kam 12-13: she must NOT glow
     }
@@ -386,8 +402,8 @@ void SpawnCopy() {
     // The game's event state while she stands (Kam: "so the stuck-scare recovery is never needed"): her own sounds,
     // so the game's event music stays off (trackOff true).
     g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, true, actor);
-    UE_LOGI("ls_entity: her copy stands (%p, mids %p %p), event state set %d", actor, g_c.mids[0], g_c.mids[1],
-            g_c.eventSet ? 1 : 0);
+    UE_LOGI("ls_entity: her copy stands (%p, %ls, mids %p %p), event state set %d", actor,
+            g_c.crawler ? L"the crawler" : L"stand-up", g_c.mids[0], g_c.mids[1], g_c.eventSet ? 1 : 0);
 }
 void BeginLocal(const Pt& feet, float yaw, uint32_t eventMs, uint8_t phase) {
     if (g_c.active) return;
