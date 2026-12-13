@@ -1409,6 +1409,7 @@ struct Run {
     int64_t litMs = 0, litLocalAt = 0;
     int64_t litAt[coop::players::kMaxPeers] = {};
     int64_t nextScream = 0;
+    bool stalk = false;   // Kam 12-13: with her scream she shows up near a player and creeps after them
     // the attack
     int prey = -1;
     int64_t chaseAt = 0, nextTake = 0;
@@ -1777,12 +1778,39 @@ Pt BehindPlayer(const Target& t) {
     const float a = yaw * 3.14159265f / 180.f, d = Rand(80.f, 160.f);
     return {t.at.x + d * std::cos(a), t.at.y + d * std::sin(a), t.at.z + 60.f};
 }
+// Kam 12-13: "Every time a scream is played she should appear nearby and stalk, behind, or around", her opacity by
+// the night (OpacityFor). She stands 5-9 m off (behind them most often), screams from there and creeps after them.
+bool StalkSpot(const Target& t, Pt& out) {
+    ue_wrap::FRotator r{};
+    float base = Rand(0.f, 360.f);
+    const bool behind = Rand(0.f, 1.f) < 0.65f && E::TryGetActorRotation(t.body, r);
+    if (behind) base = r.Yaw + 180.f;
+    for (int i = 0; i < 12; ++i) {
+        const float a = (base + (behind ? Rand(-50.f, 50.f) : Rand(0.f, 360.f))) * 3.14159265f / 180.f;
+        const float d = Rand(500.f, 900.f);
+        Pt nav{};
+        if (!OnNav({t.at.x + d * std::cos(a), t.at.y + d * std::sin(a), t.at.z}, nav, 200.f)) continue;
+        if (!Clear({nav.x, nav.y, nav.z + 120.f}, {t.at.x, t.at.y, t.at.z + 60.f})) continue;   // in their line of sight
+        out = nav;
+        return true;
+    }
+    return false;
+}
 void ActScream(int night) {
     Target t{};
     if (!PickPrey(t)) return;
-    const Pt at = AroundPlayer(t, 600.f, 1400.f);
+    Pt at = AroundPlayer(t, 600.f, 1400.f);
+    Pt spot{};
+    const bool shows = !g_c.active && !OtherStoryOn() && StalkSpot(t, spot);
+    if (shows) {
+        StartManifest(kMfApparition, spot, OpacityFor(night), kClipScream, "with her scream");
+        g_m.endAt = NowMs() + static_cast<int64_t>(Rand(7000.f, 13000.f));
+        g_m.nextScream = NowMs() + 60000;   // one scream: this one
+        g_m.stalk = true;
+        at = {spot.x, spot.y, spot.z + kChestCm - 150.f};
+    }
     HostFx(kFxScream, {at.x, at.y, at.z + 150.f}, static_cast<uint8_t>(RandInt(16)), static_cast<uint8_t>(55 + 8 * night));
-    UE_LOGI("ls_entity: night %d -- a scream", night);
+    UE_LOGI("ls_entity: night %d -- a scream%s", night, shows ? ", and she shows herself near them" : "");
 }
 // Her whispers and breath (Kam: "random sounds she will play to harass you"): close to a player, most often just
 // behind them.
@@ -2113,7 +2141,18 @@ void HostManifest(int64_t now, int64_t dtMs) {
         else if (now - g_m.startAt > kRevealCapMs) StartFade("nobody came to her crate");
         break;
     case kMfApparition:
-        if (now >= g_m.endAt) StartFade("her time in the room is up");
+        if (g_m.stalk && near < 1e29f && near > kVanishNearCm + 150.f && now - g_m.startAt > 1500 &&
+            Clear({g_c.pos.x, g_c.pos.y, g_c.pos.z + 120.f}, {t.at.x, t.at.y, t.at.z + 60.f})) {
+            const float dx = t.at.x - g_c.pos.x, dy = t.at.y - g_c.pos.y;
+            const float d = std::max(1.f, std::sqrt(dx * dx + dy * dy));
+            const float step = std::min(d, 70.f * static_cast<float>(dtMs) / 1000.f);   // a slow creep
+            g_c.pos.x += dx / d * step;
+            g_c.pos.y += dy / d * step;
+            g_c.clip = kClipWalk;
+        } else if (g_m.stalk && now - g_m.startAt > 1500) {
+            g_c.clip = kClipStare;
+        }
+        if (now >= g_m.endAt) StartFade(g_m.stalk ? "her stalk is over" : "her time in the room is up");
         else if (now >= g_m.nextScream) {
             g_m.nextScream = now + static_cast<int64_t>(Rand(9000.f, 20000.f));
             if (Rand(0.f, 1.f) < 0.5f) {
