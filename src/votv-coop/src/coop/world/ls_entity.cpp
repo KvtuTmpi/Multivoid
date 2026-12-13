@@ -1178,6 +1178,18 @@ bool OtherStoryOn() {
 // A victim is kept for a few bursts, then she may turn on someone else.
 int g_thief = -1;
 int g_victim = -1, g_victimBursts = 0;
+// Her "relationship chart": a hate score per player slot. Everyone starts at 1; taking from her box +3, chasing her
+// off (walking up to her, a light on her) +1. Her victim is picked by these weights.
+float g_hate[coop::players::kMaxPeers + 1] = {};
+float HateOf(int slot) {
+    if (slot < 0 || slot > coop::players::kMaxPeers) return 1.f;
+    return 1.f + g_hate[slot];
+}
+void AddHate(int slot, float v, const char* why) {
+    if (slot < 0 || slot > coop::players::kMaxPeers) return;
+    g_hate[slot] = std::min(g_hate[slot] + v, 12.f);
+    UE_LOGI("ls_entity: her hate for slot %d is now %.0f (%s)", slot, static_cast<double>(1.f + g_hate[slot]), why);
+}
 void* BoxPtr();
 void NoteThief() {
     void* box = BoxPtr();
@@ -1190,24 +1202,25 @@ void NoteThief() {
         if (d < best) { best = d; slot = t.slot; }
     }
     if (slot < 0) return;
-    if (g_thief != slot) UE_LOGI("ls_entity: slot %d took from her box -- she will not forget it", slot);
     g_thief = slot;
+    AddHate(slot, 3.f, "took from her box");
 }
 void PickVictim() {
     if (g_victim >= 0 && --g_victimBursts > 0) return;
     const auto all = LivePlayers();
     if (all.empty()) { g_victim = -1; return; }
     float sum = 0.f;
-    for (const Target& t : all) sum += t.slot == g_thief ? 4.f : 1.f;
+    for (const Target& t : all) sum += HateOf(t.slot);
     float r = Rand(0.f, sum);
     int pick = all.back().slot;
     for (const Target& t : all) {
-        const float w = t.slot == g_thief ? 4.f : 1.f;
+        const float w = HateOf(t.slot);
         if (r < w) { pick = t.slot; break; }
         r -= w;
     }
     if (pick != g_victim)
-        UE_LOGI("ls_entity: she turns on slot %d%s", pick, pick == g_thief ? " (her thief)" : "");
+        UE_LOGI("ls_entity: she turns on slot %d (hate %.0f)%s", pick, static_cast<double>(HateOf(pick)),
+                pick == g_thief ? " -- her thief" : "");
     g_victim = pick;
     g_victimBursts = 2 + RandInt(4);
 }
@@ -2173,6 +2186,8 @@ void TickLight(int64_t now, int64_t dtMs) {
     g_m.litMs = lit ? g_m.litMs + dtMs : 0;
     if (g_m.litMs >= kLightVanishMs) {
         HostFx(kFxScream, {g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestCm}, static_cast<uint8_t>(RandInt(16)), 70);
+        Target lt{};
+        if (Nearest(g_c.pos, lt)) AddHate(lt.slot, 1.f, "put a light on her");
         StartFade("light on her for 5 s");
     }
 }
@@ -2204,7 +2219,7 @@ void HostManifest(int64_t now, int64_t dtMs) {
             const float dy = std::fmod(want - g_c.yaw + 540.f, 360.f) - 180.f;
             g_c.yaw += dy * std::min(1.f, static_cast<float>(dtMs) / 400.f);
         }
-        if (near < kVanishNearCm) { StartFade("a player came near"); return; }
+        if (near < kVanishNearCm) { AddHate(t.slot, 1.f, "walked up to her"); StartFade("a player came near"); return; }
     }
     switch (g_m.kind) {
     case kMfReveal:
