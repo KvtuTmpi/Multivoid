@@ -38,6 +38,8 @@ bool RuleOn();
 // (ticker_lightSanity_C.sanity, 0..1, 1 sane), each machine its own: the host decides and the owner applies it
 // (hyperion_bots' JackShop kJackOpSanity). Clamped 0..1. False when the ticker does not resolve. Game thread.
 bool AddSanity(float delta);
+// The local player's sanity now (0..1, 1 sane); false when the ticker does not resolve. Game thread.
+bool ReadSanity(float& out);
 
 // Every pump tick, each peer (throttled inside). Game thread.
 void Tick(coop::net::Session* session);

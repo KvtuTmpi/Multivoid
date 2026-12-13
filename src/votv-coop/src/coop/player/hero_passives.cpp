@@ -510,10 +510,10 @@ void DriveWatches() {
 
 bool RuleOn() { return Enabled(); }
 
-bool AddSanity(float delta) {
-    if (!std::isfinite(delta) || delta == 0.f) return false;
+// The local sanity ticker's live value (mainGamemode_C.obj_tickerInsanity -> sanity), or null.
+float* LiveSanity() {
     void* gm = ue_wrap::world_singleton::Gamemode();
-    if (!gm || !R::IsLive(gm)) return false;
+    if (!gm || !R::IsLive(gm)) return nullptr;
     static void* s_gmCls = nullptr;
     static int32_t s_tickerOff = -1;
     static void* s_tickerCls = nullptr;
@@ -523,17 +523,30 @@ bool AddSanity(float delta) {
         s_tickerOff = c ? R::FindPropertyOffset(c, L"obj_tickerInsanity") : -1;
         if (s_tickerOff < 0) UE_LOGW("hero_passives: mainGamemode_C.obj_tickerInsanity did not resolve -- no sanity changes");
     }
-    if (s_tickerOff < 0) return false;
+    if (s_tickerOff < 0) return nullptr;
     void* ticker = *reinterpret_cast<void**>(static_cast<uint8_t*>(gm) + s_tickerOff);
-    if (!ticker || !R::IsLive(ticker)) return false;
+    if (!ticker || !R::IsLive(ticker)) return nullptr;
     if (void* c = R::ClassOf(ticker); c != s_tickerCls) {
         s_tickerCls = c;
         s_valOff = c ? R::FindPropertyOffset(c, L"sanity") : -1;
         if (s_valOff < 0) UE_LOGW("hero_passives: the sanity ticker has no 'sanity' float -- no sanity changes");
     }
-    if (s_valOff < 0) return false;
+    if (s_valOff < 0) return nullptr;
     float* v = SanityAt(ticker, s_valOff);
-    if (!std::isfinite(*v)) return false;
+    return std::isfinite(*v) ? v : nullptr;
+}
+
+bool ReadSanity(float& out) {
+    float* v = LiveSanity();
+    if (!v) return false;
+    out = *v;
+    return true;
+}
+
+bool AddSanity(float delta) {
+    if (!std::isfinite(delta) || delta == 0.f) return false;
+    float* v = LiveSanity();
+    if (!v) return false;
     const float was = *v;
     *v = std::clamp(was + delta, 0.f, 1.f);   // the ticker's own fclamp(sanity, 0, 1): 1 is sane
     static uint64_t s_smallSaidAt = 0;   // the Loader's small steps: logged once a minute

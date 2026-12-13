@@ -249,6 +249,17 @@ int ReadDay(int* hourOut) {
 
 // ===================================================================================================================
 // ---- this peer's copy of her (both roles) ----
+struct San {
+    bool cut = false;            // her blackout holds it at 0
+    bool held = false;           // her appearance dropped it
+    bool dropped = false;        // this manifestation's drop was given
+    float before = -1.f;         // what it was before she touched it
+    bool recovering = false;
+    float rate = 0.f;            // per second
+    int64_t recoverUntil = 0, nextCheck = 0, nextBeat = 0;
+    int beats = 0;
+};
+San g_san;
 struct Copy {
     bool active = false;
     int64_t startAt = 0;
@@ -367,6 +378,7 @@ void BeginLocal(const Pt& feet, float yaw, uint32_t eventMs, uint8_t phase) {
     g_c.pos = g_c.target = feet;
     g_c.yaw = g_c.targetYaw = yaw;
     g_c.phase = phase;
+    g_san.dropped = false;
     SpawnCopy();
     HV::WorldWarm(kClipName);
 }
@@ -531,6 +543,88 @@ void TickWideWish() {
     if (NowMs() > g_wideWish.until) { g_wideWish.until = 0; return; }
     if (WidePlay(g_wideWish.e, g_wideWish.pick) >= 0) g_wideWish.until = 0;
 }
+// ---- this player's sanity under her (Kam 12-13): to 0 while the power she cut is off, back when the breakers come
+// on; a sharp drop when she appears near or in sight, and a slow return over ~45 s once she leaves. Each peer its own
+// player's, the value it had before kept and gone back to: never lowered for good.
+void PlayHeartbeat();
+bool PowerIsOn() {
+    void* panel = PC::EnsureResolved() ? PC::Panel() : nullptr;
+    uint8_t mask = 0;
+    return panel && PC::ReadPress(panel, mask) && mask != 0;
+}
+void SanRemember() {
+    if (g_san.before >= 0.f) return;   // the first value she found is the one gone back to
+    float v = 1.f;
+    if (coop::hero_passives::ReadSanity(v)) g_san.before = v;
+}
+void SanCut() {
+    SanRemember();
+    g_san.cut = true;
+    g_san.recovering = false;
+    float v = 0.f;
+    if (coop::hero_passives::ReadSanity(v) && v > 0.f) coop::hero_passives::AddSanity(-v);
+    PlayHeartbeat();
+    g_san.beats = 1;
+    g_san.nextBeat = NowMs() + 9000;
+    UE_LOGI("ls_entity: the power is cut -- this player's sanity to 0 (was %.2f), back when the breakers come on",
+            static_cast<double>(g_san.before));
+}
+void SanRecover(float seconds, const char* why) {
+    float v = 0.f;
+    if (g_san.before < 0.f || !coop::hero_passives::ReadSanity(v)) { g_san = San{}; return; }
+    g_san.recovering = true;
+    g_san.rate = std::max(0.01f, (g_san.before - v) / seconds);
+    g_san.recoverUntil = NowMs() + static_cast<int64_t>(seconds * 1000.f) + 15000;
+    UE_LOGI("ls_entity: sanity recovers (%s) %.2f -> %.2f over %.0f s", why, static_cast<double>(v),
+            static_cast<double>(g_san.before), static_cast<double>(seconds));
+}
+// Her appearance on this machine: a sharp drop for a player near her or with her in sight.
+void SanSeeHer(const Pt& her) {
+    if (g_san.dropped) return;
+    void* me = Ctx();
+    if (!me) return;
+    const Pt at = PlaceOf(me);
+    const Pt head{at.x, at.y, at.z + 60.f}, chest{her.x, her.y, her.z + kChestCm};
+    const float d = Dist3D(head, chest);
+    if (!(d < 1500.f || (d < 4000.f && Clear(head, chest)))) return;
+    g_san.dropped = true;
+    SanRemember();
+    g_san.held = true;
+    g_san.recovering = false;
+    coop::hero_passives::AddSanity(-0.6f);
+    UE_LOGI("ls_entity: this player saw her (%.0f cm) -- sanity drops", static_cast<double>(d));
+}
+void TickSanity(int64_t now, int64_t dtMs) {
+    if (g_c.active) SanSeeHer(g_c.pos);
+    if (g_san.cut) {
+        if (now >= g_san.nextCheck) {
+            g_san.nextCheck = now + 1000;
+            if (PowerIsOn()) {
+                g_san.cut = false;
+                if (g_c.active) g_san.held = true;   // she still stands: back when she goes
+                else SanRecover(15.f, "the breakers are back on");
+            } else {
+                float v = 0.f;
+                if (coop::hero_passives::ReadSanity(v) && v > 0.02f) coop::hero_passives::AddSanity(-v);
+                if (g_san.beats < 4 && now >= g_san.nextBeat) { PlayHeartbeat(); ++g_san.beats; g_san.nextBeat = now + 9000; }
+            }
+        }
+        return;
+    }
+    if (g_san.held && !g_c.active) {
+        g_san.held = false;
+        SanRecover(45.f, "she left");
+    }
+    if (!g_san.recovering) return;
+    float v = 0.f;
+    if (!coop::hero_passives::ReadSanity(v) || now > g_san.recoverUntil || v >= g_san.before - 0.005f) {
+        g_san = San{};   // back where it was (or the game's own sanity took over)
+        return;
+    }
+    const float step = std::min(g_san.rate * static_cast<float>(dtMs) / 1000.f, g_san.before - v);
+    if (step > 0.f) coop::hero_passives::AddSanity(step);
+}
+
 // A one-shot whose clips were not warm yet is tried again for a few seconds (the Roach's first sound was lost so).
 struct ShotWish { uint8_t fx = 0, order = 0, speaker = 0; Pt at{}; int64_t until = 0, nextAt = 0; };
 ShotWish g_shotWish;
@@ -557,10 +651,7 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         else
             Wide(HV::Event::Scream, -1);   // no ls.day7_start.wav: a scream stands in
         break;
-    case kFxCut:
-        coop::hero_passives::AddSanity(-1.f);   // 0..1, clamped: to 0
-        PlayHeartbeat();
-        break;
+    case kFxCut: SanCut(); break;
     case kFxScream: {
         const int n = HV::WorldClipCount(kClipName, HV::Event::Scream);
         const int pick = n > 0 ? order % n : -1;
@@ -829,8 +920,8 @@ void ReadEnv() {
     g_nightEnv = 0;
     if (_dupenv_s(&v, &n, "VOTVCOOP_LS_NIGHT") == 0 && v) g_nightEnv = std::clamp(std::atoi(v), 0, kNights);
     std::free(v);
-    if (g_testEnv) UE_LOGI("ls_entity: VOTVCOOP_LS_TEST=1 -- her crate comes %lld s after a world loads, a taken valuable "
-                           "triggers her", static_cast<long long>(kTestAfterMs / 1000));
+    if (g_testEnv) UE_LOGI("ls_entity: VOTVCOOP_LS_TEST=1 -- her box comes %lld s after a world loads, selling one of "
+                           "its valuables wakes her even unrobbed", static_cast<long long>(kTestAfterMs / 1000));
     if (g_nightEnv) UE_LOGI("ls_entity: VOTVCOOP_LS_NIGHT=%d -- her cycle starts at night %d, any hour", g_nightEnv, g_nightEnv);
 }
 // The night index of a time (the night of day d runs 20:00 d .. 06:00 d+1), or -1000 in the daytime. With
@@ -1223,7 +1314,6 @@ void PollBox(int64_t now) {
         StoreState();
         UE_LOGI("ls_entity: a valuable was taken from her crate (%d -> %d) -- she is ARMED", g_relicsSeen, relics);
     }
-    if (relics < g_relicsSeen && g_testEnv == 1) Trigger("VOTVCOOP_LS_TEST: a valuable taken");
     g_relicsSeen = relics;
 }
 
@@ -1242,6 +1332,8 @@ SG::Verdict OnSellPre(const SG::Call& call) {
     for (const std::wstring& r : g_s.relics) {
         if (Lower(r) != n) continue;
         UE_LOGI("ls_entity: one of her valuables ('%ls') is being SOLD (armed %d)", r.c_str(), g_s.armed ? 1 : 0);
+        // Only a SALE wakes her (Kam 12-13): taking one out of her box arms her, nothing more. Gold ingots are found
+        // elsewhere too (dirthole digs, undergroundGarbageSpawner), so a sale counts only once her box was robbed.
         if (g_s.armed || g_testEnv == 1) Trigger("her valuable was sold");
         break;
     }
@@ -1840,6 +1932,8 @@ void Tick() {
             Send(PoseNow(N::kStoryOpPose));
         }
     }
+    if (coop::players::Registry::Get().Local()) TickSanity(now, dt);   // her mark on this player's sanity, also after she goes
+    else g_san = San{};                                                  // a world unloaded: nothing to give back
     if (!g_c.active) return;
     static int64_t s_noLocalSince = 0;
     if (!coop::players::Registry::Get().Local()) {
@@ -1914,6 +2008,7 @@ void QueueConnectBroadcastForSlot(int slot) {
 void OnDisconnect() {
     if (auto* s = Sess(); s && s->running() && s->role() == N::Role::Host) return;
     EndLocal("the session ended");
+    g_san = San{};
     g_m = Run{};
     g_seq = kSeqNone;
     g_session.store(nullptr, std::memory_order_release);

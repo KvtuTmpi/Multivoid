@@ -10,8 +10,9 @@
 // The trigger: ls.lament1 plays for everyone; when it ends the base power is cut by the game's own blackout
 // (powerControl_C::solar, the panel lane carries it), ls.lullaby1 plays and the cycle starts (tonight is night 1).
 // She stands beside her crate, staring, until a player comes near or the power is back on.
-// Every power cut she makes: each player's sanity drops to 0 (hero_passives::AddSanity) and the game's heartbeat
-// (/Game/audio/effects/heartbeat1) plays for them.
+// Sanity (each peer its own player's, the value before kept and gone back to): her power cut holds it at 0 with the
+// game's heartbeat (/Game/audio/effects/heartbeat1) until the breakers are on again, then it returns over ~15 s; each
+// appearance drops it sharply for a player near her or with her in sight, and it returns over ~45 s once she leaves.
 // Nights (20:00-06:00 only), escalating night 1 -> 7: she flips the base's light switches (lightswitch use(), the switch
 // lane), screams (ls.scream1-4), whispers and breathes close by, most often just behind a player (ls.whisper1-9, ls.breath1-2),
 // plays the game's own sounds with nothing behind them (doors, a switch's click, knocks, the fridge, things dropped,
@@ -31,8 +32,8 @@
 // Host-authoritative; every peer shows its own copy (ls.pak SK_LS) from StoryEvent cues (kStoryEventLs), plays the sounds
 // (hero_voice world clips ls.*.wav beside the paks) and its own player's effects. Per save (<mod data dir>\ls_state.txt):
 // the crate, its valuables, armed, the cycle's first night, the last attack, cured.
-// Testing (host): VOTVCOOP_LS_TEST=1 places the crate 20 s after a world loads whatever the day, and a valuable TAKEN
-// already triggers her. VOTVCOOP_LS_NIGHT=<1..7> starts her cycle at that night and lets her act at any hour.
+// Testing (host): VOTVCOOP_LS_TEST=1 places the box 20 s after a world loads whatever the day, and selling one of its
+// valuables wakes her even before the box was robbed (taking never wakes her, only a sale). VOTVCOOP_LS_NIGHT=<1..7> starts her cycle at that night and lets her act at any hour.
 // Game thread.
 
 #pragma once
