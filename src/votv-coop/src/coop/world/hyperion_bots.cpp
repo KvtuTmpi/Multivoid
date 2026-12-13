@@ -51,6 +51,7 @@
 #include "ue_wrap/engine/scs_rig.h"
 #include "ue_wrap/world/daynightcycle.h"
 #include "ue_wrap/world/explosion.h"
+#include "ue_wrap/world/votv_lib.h"
 #include "ue_wrap/engine/engine_pawn.h"
 
 #include <algorithm>
@@ -424,6 +425,9 @@ struct Bot {
     void* fuseLamp = nullptr;
     int32_t fuseLampIdx = -1;
     bool fuseLampTried = false;
+    // every peer: the game's event state during the hunt (Kam 12-12), set on its copy
+    void* eventCtx = nullptr;
+    int32_t eventCtxIdx = -1;
     // the CL4P unit's box (every peer: its own cube; HOST: the cube it spawned)
     void* box = nullptr;
     int32_t boxIdx = -1;
@@ -1589,6 +1593,31 @@ void TickFuse(Bot& b, int64_t now) {
     E::SetLightIntensity(b.fuseLamp, kFuseLamp * (b.clip == kLShake ? 1.f : pulse));
 }
 
+// Every peer (Kam 12-12, "basically all new events"): the hunter's hunt is a game event, as Perfect Cell's visit is --
+// lib_C::setEvent on its copy from the hunt's start (it stands unboxed) to its end (Remove: the blast, a kill's blast,
+// its digistruct). It brings no music of its own, so the game's event track is left on. A copy gone under us (a level
+// change) took the state with its world; the new copy sets it again.
+constexpr bool kHuntEventTrackOff = false;
+void HuntEventOff(Bot& b) {
+    if (!b.eventCtx) return;
+    const bool live = R::IsLiveByIndex(b.eventCtx, b.eventCtxIdx);
+    const bool ok = live && ue_wrap::votv_lib::SetEvent(false, kHuntEventTrackOff, b.eventCtx);
+    UE_LOGI("hyperion_bots: the hunter %u's event state %s", b.id, ok ? "cleared" : "gone with its copy");
+    b.eventCtx = nullptr;
+    b.eventCtxIdx = -1;
+}
+void TickHuntEvent(Bot& b) {
+    if (b.eventCtx && !R::IsLiveByIndex(b.eventCtx, b.eventCtxIdx)) {
+        b.eventCtx = nullptr;
+        b.eventCtxIdx = -1;
+    }
+    if (b.eventCtx || !b.hunter || !b.revealed || !b.copy.Live()) return;
+    if (!ue_wrap::votv_lib::SetEvent(true, kHuntEventTrackOff, b.copy.actor)) return;
+    b.eventCtx = b.copy.actor;
+    b.eventCtxIdx = R::InternalIndexOf(b.copy.actor);
+    UE_LOGI("hyperion_bots: the hunter %u's hunt -- event state set", b.id);
+}
+
 // ---- HOST: the tasks ----
 
 struct Skip { void* obj; int64_t until; };
@@ -2578,6 +2607,7 @@ void Remove(uint32_t id, bool destroyed) {
             HV::WorldStop(kWheelChannel);
             g_wheelBot = 0;
         }
+        HuntEventOff(*it);
         DropBox(*it);
         if (PackHit h; it->boxHash && PackFind(it->boxHash, h) && PackRemove(h))   // he left: his cube is not a spare
             UE_LOGI("hyperion_bots: the CL4P unit %u's cube leaves this peer's pack with him", id);
@@ -2591,6 +2621,7 @@ void Remove(uint32_t id, bool destroyed) {
 void ClearAll(const char* why) {
     if (!g_bots.empty()) UE_LOGI("hyperion_bots: %zu bots gone (%s)", g_bots.size(), why);
     for (Bot& b : g_bots) {
+        HuntEventOff(b);
         DropBox(b);
         JA::Kill(b.copy);
     }
@@ -3281,9 +3312,11 @@ void OnCommand(const N::JackShopPayload& in, int senderSlot) {
     if (loader) {   // the Loader's command lines: 40%
         QueueCmdLine(*b, p.cue == N::kJackCmdPatrol ? kSLPatrol : p.cue == N::kJackCmdFollow ? kSLFollow : kSLStay, false, now);
     } else {
-        // GOOD (Kam 12-12): its "on it" line, then the action's own: a job's START (and ON) always, queued behind it; a
-        // Follow / Stay / Patrol exchange (Jack, then the CL4P unit) 40% of the time
-        const bool good = QueueScene(*b, kSCOrderGood, false, now);
+        // GOOD (Kam 12-12): its "on it ... be right back" line belongs to an ERRAND only (Fix Power, Fix Servers), then
+        // the job's START. Follow / Stay / Patrol play their own exchange (Jack, then the CL4P unit), Turn On its ON line
+        // -- never the errand line first (Kam 12-12: "Some clap lines are playing instead of the right ones").
+        const bool errand = p.cue == N::kJackCmdRepair || p.cue == N::kJackCmdServers;
+        const bool good = errand && QueueScene(*b, kSCOrderGood, false, now);
         uint8_t start = kSceneCount;
         uint8_t cmdLine = kSceneCount;
         switch (p.cue) {
@@ -3296,8 +3329,8 @@ void OnCommand(const N::JackShopPayload& in, int senderSlot) {
         default: break;
         }
         if (start < kSceneCount) QueueScene(*b, start, false, now);
-        else if (cmdLine < kSceneCount && good && Roll(1, 100) <= kCmdLinePct) QueueScene(*b, cmdLine, true, now, kCmdWaitMs * 4);
-        else if (cmdLine < kSceneCount && !good) QueueCmdLine(*b, cmdLine, true, now);
+        else if (cmdLine < kSceneCount) QueueScene(*b, cmdLine, true, now, kCmdWaitMs * 4);
+        (void)good;
     }
     UE_LOGI("hyperion_bots: HOST %s %u: %s -> %s by slot %d", ItemName(b->item), b->id, CmdName(was), CmdName(p.cue),
             senderSlot);
@@ -3490,6 +3523,7 @@ void Tick() {
         ShowCopy(b);
         TickLamp(b, dark && b.mode != N::kJackCmdOff, dt);
         TickFuse(b, now);
+        TickHuntEvent(b);
         TickSteps(b, now);
     }
     for (const auto& [id, blast] : hunterEnds)

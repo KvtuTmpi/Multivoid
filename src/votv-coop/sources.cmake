@@ -169,6 +169,7 @@ set(VOTVCOOP_SOURCES
     src/coop/items/order_sync.cpp
     src/coop/items/radio_item.cpp
     src/coop/items/clapfold_item.cpp
+    src/coop/items/item_icon.cpp
     src/coop/items/radio_walkie.cpp
     src/coop/items/atv_fuel_test.cpp
     src/coop/player/goku_quirks.cpp

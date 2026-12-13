@@ -43,9 +43,13 @@
 #include "ue_wrap/core/trace.h"
 #include "ue_wrap/core/types.h"
 #include "ue_wrap/engine/engine.h"
+#include "ue_wrap/engine/data_table.h"
 #include "ue_wrap/engine/engine_attach.h"
+#include "ue_wrap/engine/engine_bones.h"
 #include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_physics.h"
 #include "ue_wrap/world/daynightcycle.h"
+#include "ue_wrap/world/votv_lib.h"
 
 #include <algorithm>
 #include <atomic>
@@ -91,6 +95,15 @@ constexpr const wchar_t* kHandBone = L"AttachPoint_r";
 constexpr float kBottleScale = 0.6f;
 const ue_wrap::FVector kBottleLoc{6.89f, -2.57f, -6.06f};
 const ue_wrap::FRotator kBottleRot{-24.76f, -5.92f, -168.47f};
+// His empties (Kam 12-12: "drop a ton of beer bottles around like a slob"): the game's own beer, as its empty (the
+// `trash` row an emptied prop_snack_beer_C turns into), tossed from his hand. Real props: the host's birth goes out to
+// every peer, they can be picked up, and they stay after he leaves.
+constexpr const wchar_t* kBeerPath = L"/Game/objects/prop_snack_beer.prop_snack_beer_C";
+constexpr int kEmptiesMax = 10;                         // a long visit cannot flood the base
+constexpr int kEmptiesAtLeave = 3;                      // kept back for his going
+constexpr int64_t kEmptyFirstMs = 8000;                 // after he lands
+constexpr int64_t kEmptyMinMs = 20000, kEmptyMaxMs = 40000;
+constexpr float kEmptyOverGroundCm = 40.f;              // remover_drill: a beer bottle born at floor height falls through
 
 // ---- his body ----
 constexpr float kChestAboveFeet = 140.f;     // ~1.89 m tall
@@ -167,6 +180,10 @@ float Smooth(float t) {
 std::atomic<N::Session*> g_session{nullptr};
 std::minstd_rand g_rng{std::random_device{}()};
 
+// The game's event state while he is here. He brings no music of his own, so the game's event track is left on
+// (Perfect Cell and Buu, with their own, pass true).
+constexpr bool kEventTrackOff = false;
+
 // ---- this peer's copy of him (both roles) ----
 struct Copy {
     bool active = false;
@@ -186,6 +203,7 @@ struct Copy {
     bool spawnTried = false;
     int64_t nextSpawnAt = 0;
     bool placedVoice = false;
+    bool eventSet = false;        // setEvent(true) ran on his actor (Perfect Cell's way)
     uint8_t gokuSlot = 0xFF;
     int64_t lastWakeAt = 0;
 };
@@ -210,6 +228,8 @@ struct Run {
     float awayX = 1.f, awayY = 0.f;
     int talk = 0;                 // 0..3: YAM_TALK_(talk+1)
     bool persist = true;
+    int empties = 0;              // beer empties he dropped this visit (kEmptiesMax at most)
+    int64_t nextEmpty = 0;        // 0 until he lands
 };
 Run g_r;
 
@@ -454,8 +474,11 @@ void SpawnCopy(const Pt& feet) {
     PlaceActor(feet, g_c.yaw);
     coop::visitor_light::Attach(actor, comp, kChestAboveFeet, g_c.feetOffset, 1.f, kYawOffset);
     SpawnBottle();
-    UE_LOGI("yamcha_visit: his copy is made (%p), %.0f cm tall, feet %.0f cm under its origin", actor, 2.f * ext.Z,
-            g_c.feetOffset);
+    // Kam 12-12: the game's event state (its event music and behaviour), on his actor as Perfect Cell's is: a fresh
+    // copy after a level change sets it again.
+    g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, kEventTrackOff, actor);
+    UE_LOGI("yamcha_visit: his copy is made (%p), %.0f cm tall, feet %.0f cm under its origin, event state set %d",
+            actor, 2.f * ext.Z, g_c.feetOffset, g_c.eventSet ? 1 : 0);
 }
 
 void BeginLocal(const Pt& at, uint32_t eventMs) {
@@ -473,8 +496,10 @@ void EndLocal(const char* why) {
     if (!g_c.active) return;
     if (g_c.placedVoice) HV::ChatStopAt();
     if (BottleLive()) E::DestroyActor(g_c.bottle);
+    const bool eventCleared =
+        ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, kEventTrackOff, g_c.actor);
     if (ActorLive()) E::DestroyActor(g_c.actor);
-    UE_LOGI("yamcha_visit: the visit ended here (%s)", why);
+    UE_LOGI("yamcha_visit: the visit ended here (%s), event state cleared %d", why, eventCleared ? 1 : 0);
     g_c = Copy{};
 }
 
@@ -529,6 +554,7 @@ void TickCopy(int64_t dtMs, bool host) {
         UE_LOGW("yamcha_visit: his copy is gone from the world -- made again");
         g_c.actor = nullptr;
         g_c.comp = nullptr;
+        g_c.eventSet = false;   // the event state went with the world; the new copy sets it again
         g_c.bottle = nullptr;
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;
@@ -666,6 +692,101 @@ bool GroundZ(const Pt& p, float& z) {
     return false;
 }
 
+// ---- his empties (HOST) ----
+// What an emptied beer becomes, read from the game: prop_snack_beer_C's `trash` row and the class its list_props row
+// names (a plain prop_C when none), as prop_snack_c's own empty-out spawns it. When that does not read, the beer
+// itself, opened with no uses left. Resolved once.
+struct EmptyKind {
+    bool tried = false;
+    void* cls = nullptr;
+    int32_t nameOff = -1, usesOff = -1, openOff = -1;
+    R::FName name{0, 0};
+};
+EmptyKind g_empty;
+ue_wrap::GcPin g_beerPin;
+
+bool ResolveEmpty() {
+    if (g_empty.tried) return g_empty.cls != nullptr;
+    g_empty.tried = true;
+    void* beer = ue_wrap::asset_load::LoadObjectByPath(kBeerPath);
+    void* cdo = beer ? R::FindClassDefaultObject(L"prop_snack_beer_C") : nullptr;
+    if (!beer || !cdo) {
+        UE_LOGW("yamcha_visit: prop_snack_beer_C did not load -- he drops no empties");
+        return false;
+    }
+    g_beerPin.Pin(beer);
+    const int32_t trashOff = R::FindPropertyOffset(beer, L"trash");
+    R::FName trash{0, 0};
+    if (trashOff >= 0) std::memcpy(&trash, static_cast<const uint8_t*>(cdo) + trashOff, sizeof(trash));
+    void* table = trash.ComparisonIndex != 0 ? R::FindObject(L"list_props", L"DataTable") : nullptr;
+    void* rs = table ? ue_wrap::data_table::RowStruct(table) : nullptr;
+    const int32_t oObject = rs ? R::FindPropertyOffsetByPrefix(rs, L"object_") : -1;
+    std::vector<ue_wrap::data_table::RowRef> rows;
+    const uint8_t* row = nullptr;
+    if (table && ue_wrap::data_table::Rows(table, rows, "yamcha_visit"))
+        for (const auto& r : rows)
+            if (r.key.ComparisonIndex == trash.ComparisonIndex && r.key.Number == trash.Number) { row = r.row; break; }
+    if (row) {
+        void* objCls = nullptr;
+        if (oObject >= 0) std::memcpy(&objCls, row + oObject, sizeof(objCls));
+        g_empty.cls = objCls && R::IsLive(objCls) ? objCls : R::FindClass(L"prop_C");
+        g_empty.name = trash;
+        g_empty.nameOff = g_empty.cls ? R::FindPropertyOffset(g_empty.cls, L"name") : -1;
+        if (g_empty.cls && g_empty.nameOff >= 0) {
+            UE_LOGI("yamcha_visit: his empties are list_props row '%ls' (%ls)", R::ToString(trash).c_str(),
+                    R::ToString(R::NameOf(g_empty.cls)).c_str());
+            return true;
+        }
+    }
+    // The fallback: the beer itself, open with no uses left (prop_snack_c `uses`, 8 when full).
+    g_empty = EmptyKind{true, beer, -1, R::FindPropertyOffset(beer, L"uses"), R::FindPropertyOffset(beer, L"open")};
+    const int32_t openedOff = R::FindPropertyOffset(beer, L"opened");
+    g_empty.nameOff = openedOff >= 0 ? R::FindPropertyOffset(beer, L"name") : -1;
+    if (openedOff >= 0) std::memcpy(&g_empty.name, static_cast<const uint8_t*>(cdo) + openedOff, sizeof(g_empty.name));
+    UE_LOGW("yamcha_visit: the beer's empty row did not read (trash '%ls', row %d) -- his empties are opened beers "
+            "with no uses left (uses@%d open@%d)", R::ToString(trash).c_str(), row ? 1 : 0, g_empty.usesOff,
+            g_empty.openOff);
+    return g_empty.usesOff >= 0;
+}
+
+void WriteEmpty(void* ctx, void* actor) {
+    const auto* k = static_cast<const EmptyKind*>(ctx);
+    auto* p = static_cast<uint8_t*>(actor);
+    if (k->nameOff >= 0 && k->name.ComparisonIndex != 0) std::memcpy(p + k->nameOff, &k->name, sizeof(k->name));
+    if (k->usesOff >= 0) *reinterpret_cast<int32_t*>(p + k->usesOff) = 0;
+    if (k->openOff >= 0) p[k->openOff] = 1;
+}
+
+float Rand(float lo, float hi) { return lo + (hi - lo) * static_cast<float>(g_rng() % 10001u) / 10000.f; }
+
+// HOST: one empty out of his hand, tossed ahead of him to a random side. A host birth goes out to every peer through
+// host_spawn_watcher (its fall on the coast stream), so it is the same prop everywhere.
+void DropEmpty(const char* why) {
+    if (g_r.empties >= kEmptiesMax || !ResolveEmpty()) return;
+    ue_wrap::FVector from{g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestAboveFeet - 30.f};
+    ue_wrap::FVector hand{};
+    if (ActorLive() && g_c.comp && E::GetBoneWorldLocationByName(g_c.comp, kHandBone, hand) && std::isfinite(hand.X) &&
+        std::isfinite(hand.Y) && std::isfinite(hand.Z) && hand.Z > g_c.pos.z + 50.f && Dist2D({hand.X, hand.Y, 0.f}, g_c.pos) < 150.f)
+        from = hand;
+    float gz = 0.f;
+    if (GroundZ(g_c.pos, gz) && from.Z < gz + kEmptyOverGroundCm) from.Z = gz + kEmptyOverGroundCm;
+    void* b = E::SpawnActor(g_empty.cls, from, false, &WriteEmpty, &g_empty);
+    if (!b) {
+        UE_LOGW("yamcha_visit: an empty did not spawn (%s)", why);
+        return;
+    }
+    ++g_r.empties;
+    const float a = (g_c.yaw + Rand(-80.f, 80.f)) * 3.14159265f / 180.f;
+    const float v = Rand(150.f, 320.f);
+    bool tossed = false;
+    if (void* root = E::RootComponentOf(b); root && E::IsComponentSimulatingPhysics(root)) {
+        tossed = E::SetComponentLinearVelocity(root, std::cos(a) * v, std::sin(a) * v, Rand(80.f, 200.f));
+        E::SetComponentAngularVelocity(root, Rand(-400.f, 400.f), Rand(-400.f, 400.f), Rand(-200.f, 200.f));
+    }
+    UE_LOGI("yamcha_visit: he drops an empty (%s) at (%.0f, %.0f, %.0f)%s -- %d of %d", why, from.X, from.Y, from.Z,
+            tossed ? ", tossed" : "", g_r.empties, kEmptiesMax);
+}
+
 void HostEnd(const char* why) {
     SetPhase(kPhEnded);
     Send(PoseNow(N::kStoryOpEnd));
@@ -674,6 +795,8 @@ void HostEnd(const char* why) {
 }
 
 void StartLeave(const char* why) {
+    if (g_c.phase >= kPhWait && !Flying(g_c.phase))   // a few more as he goes, by the door
+        for (int i = 0; i < kEmptiesAtLeave; ++i) DropEmpty("he leaves");
     g_r.queue.clear();
     g_r.upFrom = g_c.pos;
     SetPhase(kPhFloatUp);
@@ -798,6 +921,12 @@ void HostRun(int64_t dtMs) {
                                static_cast<int64_t>(g_rng() % static_cast<unsigned>(kWaitLineMaxMs - kWaitLineMinMs + 1));
         }
     }
+    // Kam 12-12: the slob -- an empty every 20-40 s while he stands at the door, some kept back for his going.
+    if (g_r.nextEmpty != 0 && ms >= g_r.nextEmpty && g_c.phase >= kPhWait && !Flying(g_c.phase)) {
+        g_r.nextEmpty = ms + kEmptyMinMs +
+                        static_cast<int64_t>(g_rng() % static_cast<unsigned>(kEmptyMaxMs - kEmptyMinMs + 1));
+        if (g_r.empties < kEmptiesMax - kEmptiesAtLeave) DropEmpty("he waits");
+    }
     switch (g_c.phase) {
     case kPhFlyIn: {
         const float d = Dist3D(g_c.pos, g_r.hover);
@@ -826,6 +955,7 @@ void HostRun(int64_t dtMs) {
             g_r.nextCall = ms + kFirstCallMs;
             g_r.nextWaitLine = ms + kWaitLineMinMs / 2;
             g_r.waitUntil = ms + waitLen;
+            g_r.nextEmpty = ms + kEmptyFirstMs;
         }
         break;
     }

@@ -53,6 +53,7 @@
 #include "ue_wrap/engine/engine_player_verbs.h"
 #include "ue_wrap/engine/world_identity.h"
 #include "ue_wrap/world/daynightcycle.h"
+#include "ue_wrap/world/votv_lib.h"
 
 #include <algorithm>
 #include <atomic>
@@ -388,6 +389,7 @@ struct Copy {
     int64_t chewFrom = 0;         // this peer's clock when the chew clip started on the copy; 0: not chewing
     int64_t chompsDone = 0;       // bobs of this chew so far
     coop::visitor_body::Body body;   // Kam 12-11: his capsule, on while he stands on the ground
+    bool eventSet = false;        // setEvent(true) ran on his actor (Perfect Cell's way)
 };
 Copy g_c;
 ue_wrap::GcPin g_meshPin;
@@ -1405,8 +1407,12 @@ void SpawnCopy(const Pt& feet) {
     coop::visitor_light::Attach(actor, comp, kChestAboveFeet, g_c.feetOffset, 1.f, kYawOffset);   // Kam 12-11: seen at night
     // Kam 12-11: his capsule (pushes props on the host, players on every peer), on while he is on his feet
     g_c.body = coop::visitor_body::Add(actor, comp, g_bodyRadiusCm, kHeightCm * 0.5f, g_c.feetOffset, 1.f, IsHost());
+    // Kam 12-12: the game's event state, on his actor as Perfect Cell's is; his own music plays, so the game's event
+    // track is kept quiet (true), as Cell's is.
+    g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, true, actor);
     UE_LOGI("majin_buu: his copy stands (%p), bounds %.0f cm (a bounds-forced scale would be %.2f; kept 1.0), feet %.0f "
-            "cm under its origin", actor, 2.f * ext.Z, boundsScale, g_c.feetOffset);
+            "cm under its origin, event state set %d", actor, 2.f * ext.Z, boundsScale, g_c.feetOffset,
+            g_c.eventSet ? 1 : 0);
 }
 
 void BeginLocal(const Pt& feet, uint32_t eventMs) {
@@ -1423,8 +1429,9 @@ void BeginLocal(const Pt& feet, uint32_t eventMs) {
 void EndLocal(const char* why) {
     if (!g_c.active) return;
     if (g_c.placedVoice) HV::ChatStopAt();
+    const bool eventCleared = ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, true, g_c.actor);
     if (ActorLive()) E::DestroyActor(g_c.actor);
-    UE_LOGI("majin_buu: the visit ended here (%s)", why);
+    UE_LOGI("majin_buu: the visit ended here (%s), event state cleared %d", why, eventCleared ? 1 : 0);
     g_c = Copy{};
 }
 
@@ -1618,6 +1625,7 @@ void TickCopy(int64_t dtMs, bool host) {
         UE_LOGW("majin_buu: his copy is gone from the world -- made again once a player stands in one");
         g_c.actor = nullptr;
         g_c.comp = nullptr;
+        g_c.eventSet = false;   // the event state went with the world; the new copy sets it again
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;
     }

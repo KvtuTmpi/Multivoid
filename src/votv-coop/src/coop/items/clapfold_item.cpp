@@ -2,13 +2,13 @@
 // row and icon (the walkie, Kam 12-10), with the cube's row as the source and a volume of its own.
 
 #include "coop/items/clapfold_item.h"
+#include "coop/items/item_icon.h"
 
 #include "ue_wrap/actors/prop.h"
 #include "ue_wrap/actors/prop_gather.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/fname_utils.h"
 #include "ue_wrap/core/ftext_utils.h"
-#include "ue_wrap/core/gc_pin.h"
 #include "ue_wrap/core/log.h"
 #include "ue_wrap/core/reflection.h"
 #include "ue_wrap/core/reflection_props.h"
@@ -109,8 +109,13 @@ bool AddPropsRow(const R::FName& key) {
     return DT::AddRow(table, key, row.data(), size, "clapfold_item");
 }
 
-// ---- the renderer's parallel lists (radio_item's walk: the hotbar, the inventory and the shop read the icon, the
-// shown name and the description there, by the name's index) ----
+// The icon: the shared walk (coop/items/item_icon) -- the renderer's lists, the bounds, the pin, every world.
+void PatchIcon() {
+    static const coop::item_icon::Spec kSpec{kKey, kIconPath, kSource, kDisplayName, kDescription, "clapfold_item"};
+    coop::item_icon::PatchRendererIcon(kSpec);
+}
+
+// The volume lists' walk (the game instance's prop_names / prop_volumes / prop_meshes).
 struct Arr { uint8_t* data; int32_t num, max; };
 
 Arr* ArrAt(void* obj, int32_t off) {
@@ -147,109 +152,6 @@ int32_t IndexOfPtr(const Arr* a, const void* p) {
     for (int32_t i = 0; a && p && i < a->num; ++i)
         if (*reinterpret_cast<void* const*>(a->data + static_cast<size_t>(i) * sizeof(void*)) == p) return i;
     return -1;
-}
-
-void* g_iconDoneFor = nullptr;   // the renderer the icon was last put into (one per world)
-
-// The cube's FAnchors in itemiconbounds, else the whole slot.
-void SourceAnchors(const Arr* propsNames, const Arr* bounds, float out[4]) {
-    out[0] = out[1] = 0.f;
-    out[2] = out[3] = 1.f;
-    const int32_t r = IndexOfName(propsNames, kSource);
-    if (bounds && r >= 0 && r < bounds->num) std::memcpy(out, bounds->data + static_cast<size_t>(r) * 16, 16);
-    if (out[2] <= out[0] || out[3] <= out[1]) {
-        out[0] = out[1] = 0.f;
-        out[2] = out[3] = 1.f;
-    }
-}
-
-void PatchIcon() {
-    static int s_wait = 0;
-    if (++s_wait < 120) return;   // ~1 s between looks
-    s_wait = 0;
-    void* gm = ue_wrap::world_singleton::Gamemode();
-    const int32_t oRen = gm ? R::FindPropertyOffset(R::ClassOf(gm), L"propRenderer") : -1;
-    void* ren = oRen >= 0 ? *reinterpret_cast<void**>(static_cast<uint8_t*>(gm) + oRen) : nullptr;
-    if (!ren || ren == g_iconDoneFor || !R::IsLive(ren)) return;
-    void* rc = R::ClassOf(ren);
-    Arr* propsNames = ArrAt(ren, R::FindPropertyOffset(rc, L"propsnames"));
-    Arr* names = ArrAt(ren, R::FindPropertyOffset(rc, L"names"));
-    Arr* totex = ArrAt(ren, R::FindPropertyOffset(rc, L"totex"));
-    if (!propsNames || !names || !totex) return;
-    const int32_t n = propsNames->num;
-    const int32_t have = IndexOfName(propsNames, kKey);
-    // A later world in the same run: the row is in the table from the start, and the textures copied from texs_GAMEINST
-    // are one short only if that list could not take the icon last time (the walkie may sit after it, so by index).
-    const bool shortByMe = have >= 0 && have == totex->num && totex->num < n;
-    if (n <= 0 || names->num != n || (totex->num != n && !shortByMe)) return;   // the renderer is not done yet
-    void* icon = ue_wrap::asset_load::LoadObjectByPath(kIconPath);
-    // Rooted once: the renderer's and the game instance's lists are the icon's only holders, and a pack texture loaded
-    // by path is otherwise collected at the next level change.
-    static ue_wrap::GcPin s_iconPin;
-    static void* s_pinned = nullptr;
-    if (icon && icon != s_pinned && s_iconPin.Pin(icon)) s_pinned = icon;
-    if (!icon) {
-        const int32_t r = IndexOfName(propsNames, kSource);
-        if (r >= 0 && r < totex->num) icon = *reinterpret_cast<void**>(totex->data + static_cast<size_t>(r) * sizeof(void*));
-    }
-    if (!icon) {
-        static int s_misses = 0;
-        if (s_misses == 0) UE_LOGW("clapfold_item: no CL4P icon and no cube icon -- the CL4P keeps the placeholder");
-        if (++s_misses >= 10) g_iconDoneFor = ren;
-        return;
-    }
-    g_iconDoneFor = ren;
-    Arr* bounds = ArrAt(ren, R::FindPropertyOffset(rc, L"itemiconbounds"));
-    float anchors[4];
-    SourceAnchors(propsNames, bounds, anchors);
-    if (shortByMe) {
-        const bool ok = Append(totex, &icon, sizeof icon);
-        UE_LOGI("clapfold_item: CL4P icon appended to a texture list one short (index %d, ok=%d)", have, ok ? 1 : 0);
-        return;
-    }
-    if (have >= 0) {   // the row was in before the renderer read the table: it drew (or was handed) one of its own
-        void** slot = reinterpret_cast<void**>(totex->data + static_cast<size_t>(have) * sizeof(void*));
-        void* const was = *slot;
-        // The renderer's own capture of the mesh is replaced by the drawn icon (the game's capture of a folded robot
-        // in its prop booth is what the walkie's showed: fine, but the drawn one is the agreed look).
-        if (IndexOfName(names, kKey) == have) *slot = icon;
-        const char* boundsSaid = "absent";
-        if (bounds) {
-            if (bounds->num == have) {
-                boundsSaid = Append(bounds, anchors, 16) ? "one short -> appended" : "one short, append failed";
-            } else if (have < bounds->num) {
-                float* a = reinterpret_cast<float*>(bounds->data + static_cast<size_t>(have) * 16);
-                if (a[2] <= a[0] || a[3] <= a[1]) {
-                    std::memcpy(a, anchors, 16);
-                    boundsSaid = "empty -> the cube's";
-                } else {
-                    boundsSaid = "kept";
-                }
-            } else {
-                boundsSaid = "short by more than one -- left";
-            }
-        }
-        UE_LOGI("clapfold_item: the renderer already lists the CL4P (index %d; texture was %ls -> the CL4P icon; bounds %s)",
-                have, was && R::IsLive(was) ? R::ToString(R::NameOf(was)).c_str() : L"none", boundsSaid);
-        return;
-    }
-    const R::FName key = ue_wrap::fname_utils::StringToFName(kKey);
-    Arr* dispNames = ArrAt(ren, R::FindPropertyOffset(rc, L"objectDispNames"));
-    Arr* dispNamesD = ArrAt(ren, R::FindPropertyOffset(rc, L"objectDispNames_d"));
-    Arr* dispDesc = ArrAt(ren, R::FindPropertyOffset(rc, L"objectDispDesc"));
-    void* gi = ue_wrap::world_singleton::GameInstance();
-    Arr* texsGi = gi ? ArrAt(gi, R::FindPropertyOffset(R::ClassOf(gi), L"texs_GAMEINST")) : nullptr;
-    uint8_t nameText[24] = {}, descText[24] = {};
-    const bool texts = TX::MintFText(kDisplayName, nameText) && TX::MintFText(kDescription, descText);
-    const bool disp = texts && dispNames && dispNamesD && dispDesc && dispNames->num == n && dispNamesD->num == n &&
-                      dispDesc->num == n;
-    bool ok = Append(propsNames, &key, sizeof key) & Append(names, &key, sizeof key) &
-              Append(totex, &icon, sizeof icon);
-    if (bounds && bounds->num == n) ok &= Append(bounds, anchors, 16);
-    if (disp) ok &= Append(dispNames, &key, sizeof key) & Append(dispNamesD, nameText, 24) & Append(dispDesc, descText, 24);
-    const bool gameInst = texsGi && texsGi->num == n && Append(texsGi, &icon, sizeof icon);
-    UE_LOGI("clapfold_item: CL4P icon '%ls' put into the renderer at index %d (ok=%d display=%d gameinst=%d)",
-            R::ToString(R::NameOf(icon)).c_str(), n, ok ? 1 : 0, disp ? 1 : 0, gameInst ? 1 : 0);
 }
 
 // ---- the volume (lib_C::Get Volume answers from the game instance's prop_names / prop_volumes / prop_meshes, filled

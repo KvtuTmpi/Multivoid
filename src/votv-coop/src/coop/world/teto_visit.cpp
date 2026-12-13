@@ -51,6 +51,7 @@
 #include "ue_wrap/engine/engine_component.h"
 #include "ue_wrap/engine/engine_pawn.h"
 #include "ue_wrap/world/daynightcycle.h"
+#include "ue_wrap/world/votv_lib.h"
 #include "ue_wrap/world/world_singleton.h"
 
 #include <algorithm>
@@ -188,6 +189,7 @@ struct Copy {
     uint8_t mikuSlot = 0xFF;
     int64_t songStartAt = 0;     // this peer's clock at the song's 0 (0: not started here)
     bool songOn = false;
+    bool eventSet = false;       // setEvent(true) ran on her actor (Perfect Cell's way)
 };
 Copy g_c;
 ue_wrap::GcPin g_meshPin, g_texPin, g_breadPin;
@@ -440,8 +442,12 @@ void SpawnCopy(const Pt& feet) {
     PlaceActor(feet, g_c.yaw);
     coop::visitor_light::Attach(actor, comp, kChestAboveFeet, g_c.feetOffset, kScale, kYawOffset);
     SpawnBread();
-    UE_LOGI("teto_visit: her copy stands (%p), %.0f cm tall, feet %.0f cm under its origin, atlas %s", actor,
-            2.f * ext.Z, g_c.feetOffset, painted ? "painted" : "MISSING (the kel material shows)");
+    // Kam 12-12: the game's event state, on her actor as Perfect Cell's is; her own song plays, so the game's event
+    // track is kept quiet (true), as Cell's and Buu's are.
+    g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, true, actor);
+    UE_LOGI("teto_visit: her copy stands (%p), %.0f cm tall, feet %.0f cm under its origin, atlas %s, event state set %d",
+            actor, 2.f * ext.Z, g_c.feetOffset, painted ? "painted" : "MISSING (the kel material shows)",
+            g_c.eventSet ? 1 : 0);
 }
 
 void StopSong() {
@@ -467,8 +473,9 @@ void EndLocal(const char* why) {
     if (g_c.placedVoice) HV::ChatStopAt();
     StopSong();
     if (BreadLive()) E::DestroyActor(g_c.bread);
+    const bool eventCleared = ActorLive() && g_c.eventSet && ue_wrap::votv_lib::SetEvent(false, true, g_c.actor);
     if (ActorLive()) E::DestroyActor(g_c.actor);
-    UE_LOGI("teto_visit: the visit ended here (%s)", why);
+    UE_LOGI("teto_visit: the visit ended here (%s), event state cleared %d", why, eventCleared ? 1 : 0);
     g_c = Copy{};
 }
 
@@ -550,6 +557,7 @@ void TickCopy(int64_t dtMs, bool host) {
         UE_LOGW("teto_visit: her copy is gone from the world -- made again once a player stands in one");
         g_c.actor = nullptr;
         g_c.comp = nullptr;
+        g_c.eventSet = false;   // the event state went with the world; the new copy sets it again
         g_c.bread = nullptr;
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;

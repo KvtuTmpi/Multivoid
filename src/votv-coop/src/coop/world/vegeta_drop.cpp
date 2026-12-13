@@ -745,6 +745,10 @@ float Smooth(float t) {
     return t * t * (3.f - 2.f * t);
 }
 
+// The game's event state while he is here (Kam 12-12). Vegeta, Piccolo and Krillin bring no music of their own, so
+// the game's event track is left on (Perfect Cell and Buu, with their own, pass true).
+constexpr bool kEventTrackOff = false;
+
 // ---- this peer's copy of him (both roles) ----
 struct Copy {
     bool active = false;
@@ -763,6 +767,7 @@ struct Copy {
     int64_t nextSpawnAt = 0;
     bool placedVoice = false;     // a VEGETA clip plays at him here (moved with him)
     bool auraOn = false;          // ki_fx's aura on his copy (VEG_WAIT 20, until the ball lands)
+    bool eventSet = false;        // setEvent(true) ran on his main copy (Perfect Cell's way)
     uint8_t sndPhase = 0;         // the phase his sounds last saw (kPhNone: none yet)
     bool flyOn = false;           // his flight loop plays here
     float flyGain = 0.f;          // its eased level
@@ -1277,6 +1282,9 @@ void SpawnCopy(const Pt& feet) {
     }
     PlaceActor(feet, g_c.yaw);
     AddRadarBlip(actor, false);   // Kam 12-11: no base alarm for him, just the blip and an anomaly notice
+    // Kam 12-12: the game's event state (its event music and behaviour), on his main copy as Perfect Cell's is.
+    g_c.eventSet = ue_wrap::votv_lib::SetEvent(true, kEventTrackOff, actor);
+    UE_LOGI("vegeta_drop: his copy stands, event state set %d", g_c.eventSet ? 1 : 0);
     if (void* local = coop::players::Registry::Get().Local())
         ue_wrap::votv_lib::AddHint(L"Anomaly detected: unknown flying object on radar", 2, local);
 }
@@ -1295,13 +1303,15 @@ void BeginLocal(const Pt& feet, uint32_t eventMs, bool pk = false) {
 
 void EndLocal(const char* why) {
     if (!g_c.active) return;
+    bool eventCleared = false;
     if (ActorLive()) {
         if (g_c.auraOn) coop::ki_fx::KiAura(g_c.actor, 0.f, false);
         RemoveRadarBlip(g_c.actor);   // the component's own OnDestroyed handler removes it too
+        if (g_c.eventSet) eventCleared = ue_wrap::votv_lib::SetEvent(false, kEventTrackOff, g_c.actor);
         E::DestroyActor(g_c.actor);
     }
     if (Actor2Live()) E::DestroyActor(g_c.actor2);
-    UE_LOGI("vegeta_drop: the visit ended here (%s)", why);
+    UE_LOGI("vegeta_drop: the visit ended here (%s), event state cleared %d", why, eventCleared ? 1 : 0);
     if (g_c.placedVoice) HV::ChatStopAt();   // his line must not go on at his last spot with no him there
     if (g_c.flyOn) HV::WorldStop(kFlyChannel);
     g_c = Copy{};
@@ -1400,6 +1410,7 @@ void TickCopy(int64_t dtMs, bool host) {
         UE_LOGW("vegeta_drop: his copy is gone from the world -- made again once a player stands in one");
         g_c.actor = nullptr;
         g_c.comp = nullptr;
+        g_c.eventSet = false;   // the event state went with the world; the new copy sets it again
         g_c.spawnTried = false;
         g_c.nextSpawnAt = 0;
     }
