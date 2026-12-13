@@ -1671,6 +1671,7 @@ bool Apparition(void* sw, void* root, int night) {
         g_m.rootIdx = root ? R::InternalIndexOf(root) : -1;
         g_m.endAt = NowMs() + static_cast<int64_t>(Rand(static_cast<float>(kApparitionMinMs), static_cast<float>(kApparitionMaxMs)));
         g_m.nextScream = NowMs() + static_cast<int64_t>(Rand(4000.f, 12000.f));
+        g_m.stalk = true;   // Kam 12-13: when she appears she walks closer and closer
         return true;
     }
     return false;
@@ -2176,7 +2177,8 @@ void HostManifest(int64_t now, int64_t dtMs) {
             Clear({g_c.pos.x, g_c.pos.y, g_c.pos.z + 120.f}, {t.at.x, t.at.y, t.at.z + 60.f})) {
             const float dx = t.at.x - g_c.pos.x, dy = t.at.y - g_c.pos.y;
             const float d = std::max(1.f, std::sqrt(dx * dx + dy * dy));
-            const float step = std::min(d, 70.f * static_cast<float>(dtMs) / 1000.f);   // a slow creep
+            const float creep = 40.f + 15.f * static_cast<float>(std::clamp(g_curNight, 1, 7) - 1);   // 40 .. 130 cm/s
+            const float step = std::min(d, creep * static_cast<float>(dtMs) / 1000.f);
             g_c.pos.x += dx / d * step;
             g_c.pos.y += dy / d * step;
             g_c.clip = kClipWalk;
