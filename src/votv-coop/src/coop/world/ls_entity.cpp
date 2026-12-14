@@ -471,6 +471,11 @@ void TickCopy(int64_t dtMs, bool host) {
     if (ActorLive() && g_c.clip != g_c.shownClip && PlayClip(g_c.clip)) g_c.shownClip = g_c.clip;
     if (ActorLive() && std::fabs(g_c.opacity - g_c.shownOpacity) > 0.01f) ApplyOpacity(g_c.opacity);
     if (HV::WorldPlaying(kChLoop)) HV::WorldMove(kChLoop, g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestCm);
+    // Kam 12-13: the crawl sound (ls.crawl1) is a constant bed the whole time she attacks in her crawl form
+    if (g_c.active && g_c.crawler && g_c.phase == kMfAttack && g_c.wantOpacity > 0.95f && !HV::WorldPlaying(kChCrawl) &&
+        HV::WorldClipCount(kClipName, HV::Event::Crawl) > 0 &&
+        HV::WorldPlay(kChCrawl, kClipName, HV::Event::Crawl, 0, false, g_c.pos.x, g_c.pos.y, g_c.pos.z + 30.f, 0.9f, 0) >= 0)
+        HV::WorldRange(kChCrawl, kChaseRangeCm);
     if (HV::WorldPlaying(kChCrawl)) HV::WorldMove(kChCrawl, g_c.pos.x, g_c.pos.y, g_c.pos.z + 30.f);
 }
 
