@@ -883,12 +883,13 @@ void TickFlicker(int64_t now) {
     void* me = Ctx();
     if (!me) return;
     ListLamps(now);
-    const Pt at = PlaceOf(me);
+    // Kam 12-13: "whatever room she is in flickers randomly" -- the lamps around HER, not the player
+    const Pt at = g_c.active ? g_c.pos : PlaceOf(me);
     std::vector<std::pair<void*, int32_t>> near;
     for (auto& l : g_lamps) {
         if (!R::IsLiveByIndex(l.first, l.second)) continue;
         ue_wrap::FVector p{};
-        if (E::TryGetComponentLocation(l.first, p) && Dist3D({p.X, p.Y, p.Z}, at) < 1500.f) near.push_back(l);
+        if (E::TryGetComponentLocation(l.first, p) && Dist3D({p.X, p.Y, p.Z}, at) < 900.f) near.push_back(l);
     }
     if (near.empty()) return;
     const auto& pick = near[RandInt(static_cast<int>(near.size()))];
@@ -2217,10 +2218,29 @@ int HostAct(int night, uint32_t used) {
 }
 
 // ---- HOST: the night-7 attack ----
+void AllLightsOff(const char* why) {
+    if (!LS::EnsureSwitchResolved() || !LS::EnsureResolved()) return;
+    g_switchesAt = 0;
+    ListSwitches(NowMs());
+    int off = 0;
+    for (auto& [sw, idx] : g_switches) {
+        if (!R::IsLiveByIndex(sw, idx)) continue;
+        void* root = LS::SwitchRoot(sw);
+        bool on = false;
+        if (!root || !LS::TryReadActive(root, on) || !on) continue;
+        LS::CallUse(sw);
+        if (LS::TryReadActive(root, on) && on) LS::ApplyGroupState(root, false);
+        HostFx(kFxSwitch, PlaceOf(sw), 0);
+        ++off;
+    }
+    UE_LOGI("ls_entity: every base light off (%s) -- %d switches", why, off);
+}
 bool StartAttack(int nightIdx) {
     Target t{};
     if (!SomeoneInBase(t)) return false;   // she only strikes inside the base: she waits for them to come home
-    PowerCut("her attack");
+    // Kam 12-13: "don't blow out the fuses, just shut all lights off" -- every base light switch off (the game's own
+    // use(), so it syncs and a player can turn one back on), and the room she is in flickers (TickFlicker).
+    AllLightsOff("her attack");
     HostFx(kFxDay7Start, kBaseCentre);
     HostFx(kFxDoors, kBaseCentre, 1);   // Kam: the base doors LOCK so nobody can escape
     // Kam: "she comes from her hole in the basement" -- her box behind the fake wall (or where it stood)
