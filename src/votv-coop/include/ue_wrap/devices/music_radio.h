@@ -56,4 +56,10 @@ bool SetPlayerMember(void* radio, void* player);
 // The radio's MediaSound component handed `player` (MediaSoundComponent::SetMediaPlayer), as its BeginPlay does.
 bool BindSound(void* radio, void* player);
 
+// The radio's MediaSound let go of the shared player and switched off (SetMediaPlayer(None), Deactivate), so it never
+// adds itself as the player's audio sink. The player feeds one sink: the last radio sound to bind takes the music from
+// every other radio (the walkie in a hand did, and the music fell silent when it left the hand). False when the
+// component or its verbs are not found.
+bool UnbindSound(void* radio);
+
 }  // namespace ue_wrap::music_radio

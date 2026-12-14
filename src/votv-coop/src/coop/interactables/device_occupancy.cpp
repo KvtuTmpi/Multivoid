@@ -9,6 +9,7 @@
 #include "coop/net/session.h"
 #include "coop/net/wire_key_util.h"
 #include "coop/player/players_registry.h"
+#include "coop/player/remote_player.h"  // a holder's body position (the stale-lock sweep)
 #include "coop/props/prop_sound.h"
 #include "coop/session/net_pump.h"  // TickSerial: the aim memo's freshness clock
 
@@ -23,6 +24,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -129,6 +131,11 @@ void ClaimEnded(const std::wstring& key) {
 const wchar_t* const kDeskClaim = L"desk";
 bool g_deskFsmHold = false;
 std::chrono::steady_clock::time_point g_nextFsmHoldPoll{};
+// A ping runs ~15 s. A hold past this is a ping flag whose falling edge never reached us (Update
+// 7.5: a client's ping kept the desk held 20 minutes and the host was denied the whole time).
+constexpr auto kFsmHoldMax = std::chrono::seconds(60);
+std::chrono::steady_clock::time_point g_fsmHoldSince{};
+uint8_t g_fsmHoldExpiredSlot = 0xFF;  // the pinger whose expired hold is not asserted again
 
 void SendClaim(coop::net::Session* s, const std::wstring& key, uint8_t slot, bool busy);  // fwd
 
@@ -139,7 +146,9 @@ void ReconcileDeskFsmHold(coop::net::Session* s) {
     g_nextFsmHoldPoll = now + std::chrono::milliseconds(250);
 
     const uint8_t pinger = coop::desk_input_sync::PingActiveSlot();
-    if (pinger != 0xFF) {
+    // An expired hold stays down until that pinger's flag drops (or another pinger, or a grant).
+    if (pinger != g_fsmHoldExpiredSlot) g_fsmHoldExpiredSlot = 0xFF;
+    if (pinger != 0xFF && pinger != g_fsmHoldExpiredSlot) {
         bool inserted = false;
         {
             std::lock_guard<std::mutex> lk(g_mutex);
@@ -153,6 +162,7 @@ void ReconcileDeskFsmHold(coop::net::Session* s) {
         }
         if (inserted) {
             g_deskFsmHold = true;
+            g_fsmHoldSince = now;
             SendClaim(s, kDeskClaim, pinger, true);
             UE_LOGI("device_occupancy: desk FSM-hold asserted for pinging slot %u",
                     static_cast<unsigned>(pinger));
@@ -197,6 +207,117 @@ void SendClaim(coop::net::Session* s, const std::wstring& key, uint8_t slot, boo
         s->SendReliable(coop::net::ReliableKind::DeviceClaim, &p, sizeof(p));  // broadcast
     } else {
         s->SendReliableToSlot(0, coop::net::ReliableKind::DeviceClaim, &p, sizeof(p));
+    }
+}
+
+// The host's stale-lock check. A client's release can be lost or never sent (its body left
+// without the screen's falling edge reaching us), and the desk FSM-hold rides a ping flag only
+// the pinger's own delta clears; either way the table kept a lock nobody used and every press
+// at that device was denied. An entry is stale when its holder slot is gone or dead, when the
+// holder's body has left the spot it claimed from (a player in a screen does not walk), or,
+// for the FSM-hold, when it outlived any real ping. Freed and broadcast like a normal release.
+// The host's own physical claims follow its own screen edge and are never judged here.
+struct ClaimMeta {
+    ue_wrap::FVector anchor;  // the holder's body at the grant
+    bool haveAnchor = false;
+    int strikes = 0;          // sweeps in a row the entry looked stale
+};
+std::unordered_map<std::wstring, ClaimMeta> g_meta;  // host only, game thread
+std::chrono::steady_clock::time_point g_nextSweep{};
+constexpr auto kSweepEvery = std::chrono::milliseconds(1000);
+constexpr int kStaleStrikes = 2;          // two sweeps in a row: no free on a one-tick flicker
+constexpr float kHolderReachCm = 500.f;   // 5 m from where the holder claimed
+
+bool HolderBodyPos(uint8_t slot, ue_wrap::FVector& out) {
+    coop::RemotePlayer* rp = coop::players::Registry::Get().Puppet(slot);
+    void* actor = (rp && rp->valid()) ? rp->GetActor() : nullptr;
+    return actor && ue_wrap::engine::TryGetActorLocation(actor, out);
+}
+
+// Remember where a client stood when it was granted `key`.
+void AnchorClaim(const std::wstring& key, uint8_t slot) {
+    ClaimMeta m;
+    m.haveAnchor = HolderBodyPos(slot, m.anchor);
+    g_meta[key] = m;
+}
+
+// Why the entry `key` held by `holder` is stale, or null if it is not.
+const char* StaleReason(const std::wstring& key, uint8_t holder) {
+    using coop::players::PuppetLife;
+    const bool fsmHold = g_deskFsmHold && key == kDeskClaim;
+    if (fsmHold && std::chrono::steady_clock::now() - g_fsmHoldSince > kFsmHoldMax)
+        return "FSM-hold outlived its ping";
+    if (holder == LocalSlot()) return nullptr;
+    const PuppetLife life = coop::players::Registry::Get().LifeOf(holder);
+    if (life == PuppetLife::None) return "holder slot gone";
+    if (fsmHold) return nullptr;  // the pinger walks away by design
+    if (life == PuppetLife::Dead) return "holder died";
+    ue_wrap::FVector at;
+    if (!HolderBodyPos(holder, at)) return nullptr;
+    ClaimMeta& m = g_meta[key];
+    if (!m.haveAnchor) {  // no body read at the grant: anchor on the first one
+        m.anchor = at;
+        m.haveAnchor = true;
+        return nullptr;
+    }
+    const float dx = at.X - m.anchor.X, dy = at.Y - m.anchor.Y, dz = at.Z - m.anchor.Z;
+    if (dx * dx + dy * dy + dz * dz > kHolderReachCm * kHolderReachCm) return "holder left the device";
+    return nullptr;
+}
+
+// Free `key` if `holder` still has it, broadcast the release, and log why.
+void FreeStale(coop::net::Session* s, const std::wstring& key, uint8_t holder, const char* why) {
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        auto it = g_busy.find(key);
+        if (it == g_busy.end() || it->second != holder) return;
+        g_busy.erase(it);
+    }
+    g_meta.erase(key);
+    if (g_deskFsmHold && key == kDeskClaim) {
+        g_deskFsmHold = false;
+        g_fsmHoldExpiredSlot = holder;  // not asserted again for this pinger's stuck flag
+    }
+    if (s->connected()) SendClaim(s, key, holder, false);
+    UE_LOGW("device_occupancy: stale lock on '%ls' freed (slot %u, %s)",
+            key.c_str(), static_cast<unsigned>(holder), why);
+}
+
+// HOST: re-check one entry right before a local refusal. True if it was stale and is now free.
+bool HostFreeIfStale(coop::net::Session* s, const std::wstring& key, uint8_t holder) {
+    if (!s || s->role() != coop::net::Role::Host) return false;
+    const char* why = StaleReason(key, holder);
+    if (!why) return false;
+    FreeStale(s, key, holder, why);
+    return true;
+}
+
+// HOST: the timed sweep over the whole table.
+void SweepStale(coop::net::Session* s) {
+    if (s->role() != coop::net::Role::Host) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < g_nextSweep) return;
+    g_nextSweep = now + kSweepEvery;
+    std::vector<std::pair<std::wstring, uint8_t>> items;
+    {
+        std::lock_guard<std::mutex> lk(g_mutex);
+        items.reserve(g_busy.size());
+        for (auto& kv : g_busy) items.emplace_back(kv.first, kv.second);
+    }
+    for (auto it = g_meta.begin(); it != g_meta.end();) {  // drop the notes of freed entries
+        bool live = false;
+        for (auto& i : items) live = live || i.first == it->first;
+        it = live ? std::next(it) : g_meta.erase(it);
+    }
+    for (auto& i : items) {
+        const char* why = StaleReason(i.first, i.second);
+        auto mit = g_meta.find(i.first);
+        if (!why) {
+            if (mit != g_meta.end()) mit->second.strikes = 0;
+            continue;
+        }
+        ClaimMeta& m = mit != g_meta.end() ? mit->second : g_meta[i.first];
+        if (++m.strikes >= kStaleStrikes) FreeStale(s, i.first, i.second, why);
     }
 }
 
@@ -279,6 +400,7 @@ void OnUseInputPre(void* self, void*, void*) {
     g_memoLastTick = coop::net_pump::TickSerial() + kMemoFreshTicks;
     uint8_t holder = 0xFF;
     if (!BusyByOther(key, LocalSlot(), &holder)) return;  // free or our own
+    if (HostFreeIfStale(s, key, holder)) return;  // the host re-checks a lock before refusing itself
     if (DS::ClearAimForDispatch(self)) {
         g_denyPending = true;
         g_denyKey = key;
@@ -337,6 +459,7 @@ void Tick() {
     // The desk FSM-hold reconciler runs regardless of the widget layer (a remote ping needs no
     // local screen resolved).
     ReconcileDeskFsmHold(s);
+    SweepStale(s);  // host: free locks whose holder is gone, dead or walked off
     if (!DS::EnsureResolved()) return;
     void* local = coop::players::Registry::Get().Local();
     if (!local) {
@@ -405,7 +528,7 @@ void Tick() {
         const std::wstring key = DS::ClassifyWidgetClaimKey(w);
         if (!key.empty()) {
             uint8_t holder = 0xFF;
-            if (BusyByOther(key, mySlot, &holder)) {
+            if (BusyByOther(key, mySlot, &holder) && !HostFreeIfStale(s, key, holder)) {
                 // Known busy locally: lose immediately, no round-trip.
                 UE_LOGI("device_occupancy: entered '%ls' but slot %u holds it -- immediate deny",
                         key.c_str(), static_cast<unsigned>(holder));
@@ -465,6 +588,8 @@ void OnReliable(const coop::net::DeviceClaimPayload& p, uint8_t senderSlot) {
                 // A physical grant of the desk supersedes an FSM-hold entry (the pinger sat back
                 // down): the entry is theirs now.
                 if (g_deskFsmHold && key == kDeskClaim) g_deskFsmHold = false;
+                if (key == kDeskClaim) g_fsmHoldExpiredSlot = 0xFF;  // a fresh sit may hold again
+                AnchorClaim(key, senderSlot);  // where they stand, for the stale sweep
                 UE_LOGI("device_occupancy: HOST grants '%ls' to slot %u",
                         key.c_str(), static_cast<unsigned>(senderSlot));
                 SendClaim(s, key, senderSlot, true);  // broadcast the verdict (acks the winner)
@@ -621,6 +746,10 @@ void OnDisconnect() {
     g_lastLineTime = {};
     g_deskFsmHold = false;
     g_nextFsmHoldPoll = {};
+    g_fsmHoldSince = {};
+    g_fsmHoldExpiredSlot = 0xFF;
+    g_meta.clear();
+    g_nextSweep = {};
 }
 
 }  // namespace coop::device_occupancy

@@ -124,4 +124,15 @@ bool BindSound(void* radio, void* player) {
     return f.valid() && f.Set<void*>(L"NewMediaPlayer", player) && ue_wrap::Call(sound, f);
 }
 
+bool UnbindSound(void* radio) {
+    void* sound = IsRadio(radio) ? Member(radio, L"MediaSound") : nullptr;
+    void* set = sound ? R::FindDispatchFunctionCached(R::ClassOf(sound), L"SetMediaPlayer") : nullptr;
+    void* off = sound ? R::FindDispatchFunctionCached(R::ClassOf(sound), L"Deactivate") : nullptr;
+    if (!set || !off) return false;
+    ue_wrap::ParamFrame f(set);
+    const bool unset = f.valid() && f.Set<void*>(L"NewMediaPlayer", nullptr) && ue_wrap::Call(sound, f);
+    ue_wrap::ParamFrame d(off);
+    return unset && d.valid() && ue_wrap::Call(sound, d);
+}
+
 }  // namespace ue_wrap::music_radio

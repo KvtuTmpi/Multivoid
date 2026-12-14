@@ -35,7 +35,9 @@ void Install(coop::net::Session* session);
 // ProcessEvent cannot see; the rising and falling edges of mainPlayer.activeInterface are read each
 // pump tick and classified only on an edge. RELEASE rides the falling edge, which covers every exit
 // cause -- ESC, ragdoll, death -- since ragdollMode leaves through the same field; the host also
-// clears a leaver's claims on its disconnect edge.
+// clears a leaver's claims on its disconnect edge. A release that never arrives is caught by the
+// host's stale sweep (every second, and again before the host refuses its own press): holder
+// gone or dead, holder's body 5 m from where it claimed, or a desk FSM-hold past 60 s.
 void Tick();
 
 // Wire ingest, both roles. HOST: arbitrate a claim or release request and broadcast the verdict,

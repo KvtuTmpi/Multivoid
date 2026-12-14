@@ -5,7 +5,8 @@
 // power; set down, hold E: Use steps the channel 1..5, Toggle is power. Heard in the hand, from the hotbar, or from one
 // on the ground nearby (fading with distance); a ground set whose mic was locked keeps sending what is said near it.
 // Battery: about 30 minutes of talk, listening nearly free; from 20% a low battery beep and growing static until dead.
-// Use a battery on a set (look at it, holding batteries) to fill it. The player's set state is kept on disk.
+// Each set has its own power, battery and channel, by its save Key, kept on disk. A held battery clicked on a set
+// swaps in (the game's insertBattery); the old battery comes out into the pack with its charge.
 // What a walkie IS (shop row, item row, model) is coop/items/radio_item. Game thread.
 #pragma once
 

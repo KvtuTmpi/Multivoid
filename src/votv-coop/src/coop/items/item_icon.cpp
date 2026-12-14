@@ -28,6 +28,9 @@ constexpr int kLookTicks = 120;        // ~1 s between looks
 constexpr int kStableLooks = 2;        // the lists read the same lengths this many looks running before they are touched
 constexpr int kWaitSayLooks = 10;      // a renderer still not ready after ~10 s is said, then every ~60 s
 constexpr int kWaitSayEvery = 60;
+// A renderer that finished short (Update 7.5: names=2653 totex=2651 for 6 min+, our two rows never drawn) never runs
+// its lists together; once they hold still this long, the item's own icon goes in anyway.
+constexpr int kShortStableLooks = 10;
 
 struct Arr { uint8_t* data; int32_t num, max; };
 
@@ -129,14 +132,10 @@ Lists ReadLists(void* ren) {
     return l;
 }
 
-// The item's icon, pinned; else the fallback row's texture in this renderer (never pinned: the renderer holds it).
-void* Icon(const Spec& sp, State& st, const Lists& l) {
+// The item's own icon from the pak, pinned. Never another row's texture: a borrowed one showed as that item (Kam 12-14).
+void* Icon(const Spec& sp, State& st, const Lists&) {
     void* icon = ue_wrap::asset_load::LoadObjectByPath(sp.iconPath);
     if (icon && icon != st.pinned && st.pin.Pin(icon)) st.pinned = icon;
-    if (!icon) {
-        const int32_t r = IndexOfName(l.propsNames, sp.fallbackRow);
-        if (r >= 0 && r < l.totex->num) icon = At<void*>(l.totex, r);
-    }
     return icon;
 }
 
@@ -161,8 +160,7 @@ void Patch(const Spec& sp, State& st, void* ren, const Lists& l, const char* why
     void* icon = Icon(sp, st, l);
     if (!icon) {
         if (st.misses++ == 0)
-            UE_LOGW("%s: no icon in the pak and no '%ls' icon in the renderer -- '%ls' keeps the placeholder (retrying)",
-                    sp.tag, sp.fallbackRow, sp.key);
+            UE_LOGW("%s: no icon in the pak -- '%ls' keeps the placeholder (retrying)", sp.tag, sp.key);
         if (st.misses >= 10) {
             st.doneFor.Set(ren);
             st.idx = -1;
@@ -290,9 +288,11 @@ void PatchRendererIcon(const Spec& sp) {
                   nt = l.totex ? l.totex->num : -1;
     // Ready: the three lists read, the renderer's names and textures run together (its build is done, or it copied
     // both whole), and nothing moved for two looks.
-    const bool shaped = n > 0 && nn > 0 && nn == nt;
-    if (shaped && n == st.lastN && nn == st.lastNames && nt == st.lastTex) ++st.stable;
+    const bool even = n > 0 && nn > 0 && nn == nt;
+    const bool shortDone = n > 0 && nn > 0 && nt >= 0 && nt < nn;   // finished short: our rows were never drawn
+    if ((even || shortDone) && n == st.lastN && nn == st.lastNames && nt == st.lastTex) ++st.stable;
     else st.stable = 0;
+    const bool shaped = even || (shortDone && st.stable >= kShortStableLooks);
     st.lastN = n;
     st.lastNames = nn;
     st.lastTex = nt;

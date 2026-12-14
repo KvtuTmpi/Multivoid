@@ -3,6 +3,7 @@
 #include "coop/interactables/radio_songs.h"
 
 #include "coop/config/config.h"
+#include "coop/items/radio_item.h"  // IsWalkie: a walkie never takes the music's sound
 #include "coop/net/net_clock.h"
 #include "coop/net/protocol.h"
 #include "coop/player/skin_registry.h"  // PakDirs: the pack's songs sit beside its skins
@@ -271,6 +272,11 @@ SG::Verdict OnRadioBeginPlayPre(const SG::Call& call) {
     void* radio = call.object;
     void* player = MR::Player(radio);
     if (!player) return SG::Verdict::Run;
+    // A walkie is no music radio: its BeginPlay neither closes the shared player nor binds its sound to it.
+    if (coop::radio_item::IsWalkie(radio)) {
+        if (MR::SetPlayerMember(radio, nullptr)) g_kept.push_back({radio, player});
+        return SG::Verdict::Run;
+    }
     bool other = false;
     for (void* r : MR::FindAll())
         if (r != radio && MR::Player(r) == player) other = true;
@@ -286,6 +292,11 @@ void OnRadioBeginPlayPost(const SG::Call& call) {
         const Kept k = g_kept[i];
         g_kept.erase(g_kept.begin() + static_cast<std::ptrdiff_t>(i));
         MR::SetPlayerMember(k.radio, k.player);
+        if (coop::radio_item::IsWalkie(k.radio)) {
+            const bool off = MR::UnbindSound(k.radio);
+            UE_LOGI("radio_songs: a walkie began play -- its sound kept off the music player (%d)", off ? 1 : 0);
+            return;
+        }
         const bool bound = MR::BindSound(k.radio, k.player);
         UE_LOGI("radio_songs: a radio began play mid-song -- its BeginPlay's Close skipped, the song plays on (sound "
                 "bound %d)", bound ? 1 : 0);
@@ -296,13 +307,13 @@ void OnRadioBeginPlayPost(const SG::Call& call) {
 }  // namespace
 
 void Tick() {
-    if (!On()) return;
-    if (!g_beginWatched) {
+    if (!g_beginWatched) {   // also with radio links off: a walkie must never take the music radio's sound
         g_beginWatched = true;
         if (!SG::WatchName(kRowRadioBeginPlay, kTagBeginPlay, &OnRadioBeginPlayPre, &OnRadioBeginPlayPost))
             UE_LOGW("radio_songs: the radio's BeginPlay watch was refused -- a radio that begins play mid-song still "
                     "cuts the song");
     }
+    if (!On()) return;
     if (g_job.load(std::memory_order_acquire) == 0) {
         for (const std::wstring& dir : coop::skins::PakDirs())
             if (IsDir(dir + L"\\radio_music")) g_sources.push_back(dir + L"\\radio_music");
