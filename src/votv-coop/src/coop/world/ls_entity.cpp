@@ -267,6 +267,7 @@ int ReadDay(int* hourOut) {
 // ---- this peer's copy of her (both roles) ----
 struct San {
     bool cut = false;            // her blackout holds it at 0
+    bool attack = false;         // her night-7 attack holds it at 0 (Kam 12-13: lights off, no breakers)
     bool held = false;           // her appearance dropped it
     bool dropped = false;        // this manifestation's drop was given
     float before = -1.f;         // what it was before she touched it
@@ -645,6 +646,21 @@ void SanSeeHer(const Pt& her) {
 }
 void TickSanity(int64_t now, int64_t dtMs) {
     if (g_c.active) SanSeeHer(g_c.pos);
+    if (g_c.active && g_c.phase == kMfAttack) {   // the whole attack: sanity 0 and her heartbeat
+        if (!g_san.attack) { g_san.attack = true; SanCut(); g_san.cut = false; }
+        if (now >= g_san.nextCheck) {
+            g_san.nextCheck = now + 1000;
+            float v = 0.f;
+            if (coop::hero_passives::ReadSanity(v) && v > 0.02f) coop::hero_passives::AddSanity(-v);
+            if (now >= g_san.nextBeat) { PlayHeartbeat(); g_san.nextBeat = now + 9000; }
+        }
+        return;
+    }
+    if (g_san.attack) {
+        g_san.attack = false;
+        SanRecover(20.f, "her attack is over");
+        return;
+    }
     if (g_san.cut) {
         if (now >= g_san.nextCheck) {
             g_san.nextCheck = now + 1000;
