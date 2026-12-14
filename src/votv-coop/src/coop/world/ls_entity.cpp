@@ -1388,6 +1388,10 @@ void ReadEnv() {
     g_nightEnv = 0;
     if (_dupenv_s(&v, &n, "VOTVCOOP_LS_NIGHT") == 0 && v) g_nightEnv = std::clamp(std::atoi(v), 0, kNights);
     std::free(v);
+#if !VOTVCOOP_DEV_SSJ_BUTTON
+    g_testEnv = 0;   // release builds (Update 7.5): no test aids, no debug readout
+    g_nightEnv = 0;
+#endif
     if (g_testEnv) UE_LOGI("ls_entity: VOTVCOOP_LS_TEST=1 -- her box comes %lld s after a world loads, selling one of "
                            "its valuables wakes her even unrobbed", static_cast<long long>(kTestAfterMs / 1000));
     if (g_nightEnv) UE_LOGI("ls_entity: VOTVCOOP_LS_NIGHT=%d -- her cycle starts at night %d, any hour", g_nightEnv, g_nightEnv);
@@ -2335,7 +2339,7 @@ void TestAllLightsOn(int64_t now) {
     size_t n = 0;
     const bool want = _dupenv_s(&v, &n, "VOTVCOOP_LS_LIGHTS_ON") == 0 && v && v[0] == '1';
     std::free(v);
-    if (!want) { g_allOnDone = true; return; }
+    if (!want || !VOTVCOOP_DEV_SSJ_BUTTON) { g_allOnDone = true; return; }
     if (!LS::EnsureSwitchResolved() || !LS::EnsureResolved()) return;
     g_switchesAt = 0;
     ListSwitches(now);
