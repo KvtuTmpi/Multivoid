@@ -870,7 +870,7 @@ void TickFlicker(int64_t now) {
             g_flick.nextAt = now + static_cast<int64_t>(Rand(60.f, 220.f));
         } else {
             E::SetSceneComponentVisibility(g_flick.light, true, false);
-            E::SetLightIntensity(g_flick.light, std::max(g_flick.wasInt, 3000.f));
+            E::SetLightIntensity(g_flick.light, g_flick.wasInt > 1.f ? std::min(g_flick.wasInt, 1500.f) : 600.f);   // Kam 12-13 "flashbangs": no 3000 blowout
             g_flick.on = true;
             g_flick.nextAt = now + static_cast<int64_t>(Rand(50.f, 250.f));
         }
