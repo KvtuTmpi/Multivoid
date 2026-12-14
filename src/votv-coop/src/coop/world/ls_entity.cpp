@@ -704,7 +704,12 @@ void DiagScreen(void* lap) {
     }
 }
 bool ScareReady() {
-    if (g_scare.root.Raw() && g_scare.root.Alive() && g_scare.img) return true;
+    if (g_scare.root.Raw() && g_scare.root.Alive() && g_scare.img) {
+        // a level load drops a widget's Slate tree while the object lives on: put it back on the viewport each time
+        E::RemoveWidgetFromViewport(g_scare.root.Raw());
+        E::AddWidgetToViewport(g_scare.root.Raw(), 120);
+        return true;
+    }
     g_scare.root.Reset();
     g_scare.img = nullptr;
     static ue_wrap::GcPin s_pins[kScareFrames];
@@ -773,6 +778,128 @@ void TickPcScare(int64_t now) {
     while (k2 > 0 && !g_scare.tex[k2]) --k2;
     if (g_scare.tex[k2]) E::SetImageTexture(g_scare.img, g_scare.tex[k2]);
     E::SetWidgetVisibility(g_scare.root.Raw(), 3);   // shown, input passes through
+}
+
+// ---- every peer, during her night-7 attack (Kam 12-13): "every 5-10 secs that computer jumpscare pic will appear
+// lightly on your screen" (T_LS_Scare_0 at 10-30%, 0.3-0.6 s, flickering) "and the base lights will randomly
+// flicker (even with power off)" -- a lamp's own light component near this player flashed on in 1-3 short bursts,
+// never its switch or breaker, its exact visibility and intensity put back after each burst and when she goes.
+bool AttackUp() { return g_c.active && g_c.phase == kMfAttack; }
+struct Ghost { int64_t nextAt = 0, startAt = 0, len = 0; float alpha = 0.f; };
+Ghost g_ghost;
+void GhostHide() {
+    if (g_ghost.startAt != 0 && g_scare.startAt == 0) ScareHide();
+    g_ghost.startAt = 0;
+}
+void TickGhost(int64_t now) {
+    if (!AttackUp()) { GhostHide(); g_ghost.nextAt = 0; return; }
+    if (g_ghost.nextAt == 0) g_ghost.nextAt = now + static_cast<int64_t>(Rand(3000.f, 7000.f));
+    if (g_ghost.startAt != 0) {
+        const int64_t t = now - g_ghost.startAt;
+        if (t >= g_ghost.len || !g_scare.root.Raw() || !g_scare.root.Alive()) { GhostHide(); return; }
+        const float in = std::min(1.f, static_cast<float>(t) / 80.f), out = std::min(1.f, static_cast<float>(g_ghost.len - t) / 120.f);
+        const float flick = (t / 45) % 5 == 3 ? 0.3f : 1.f;
+        E::SetWidgetRenderOpacity(g_scare.root.Raw(), g_ghost.alpha * std::min(in, out) * flick);
+        return;
+    }
+    if (now < g_ghost.nextAt || g_scare.startAt != 0 || !ScareReady() || !g_scare.tex[0]) return;
+    g_ghost.nextAt = now + static_cast<int64_t>(Rand(5000.f, 10000.f));
+    g_ghost.startAt = now;
+    g_ghost.len = static_cast<int64_t>(Rand(300.f, 600.f));
+    g_ghost.alpha = Rand(0.1f, 0.3f);
+    E::SetImageTexture(g_scare.img, g_scare.tex[0]);
+    E::SetWidgetRenderOpacity(g_scare.root.Raw(), 0.f);
+    E::SetWidgetVisibility(g_scare.root.Raw(), 3);
+}
+struct Flicker {
+    void* light = nullptr;
+    int32_t idx = -1;
+    bool wasVis = false;
+    float wasInt = 0.f;
+    int left = 0;
+    bool on = false;
+    int64_t nextAt = 0;
+};
+Flicker g_flick;
+int64_t g_flickNext = 0, g_lampsAt = 0;
+std::vector<std::pair<void*, int32_t>> g_lamps;
+bool LightVisible(void* l, bool& vis) {
+    static void* s_cls = nullptr;
+    static int32_t s_off = -1;
+    static uint8_t s_mask = 0;
+    if (!s_cls) {
+        s_cls = R::FindClass(L"SceneComponent");
+        if (s_cls) R::FindBoolProperty(s_cls, L"bVisible", s_off, s_mask);
+    }
+    if (s_off < 0 || !s_mask) return false;
+    vis = (*(static_cast<uint8_t*>(l) + s_off) & s_mask) != 0;
+    return true;
+}
+float& LightIntensity(void* l) { return *reinterpret_cast<float*>(static_cast<uint8_t*>(l) + ue_wrap::profile::off::ULightComponentBase_Intensity); }
+void FlickerRestore() {
+    if (g_flick.light && R::IsLiveByIndex(g_flick.light, g_flick.idx) && g_flick.on) {
+        E::SetLightIntensity(g_flick.light, g_flick.wasInt);
+        E::SetSceneComponentVisibility(g_flick.light, g_flick.wasVis, false);
+    }
+    g_flick = Flicker{};
+}
+void ListLamps(int64_t now) {
+    if (now - g_lampsAt < 10000 && !g_lamps.empty()) return;
+    g_lampsAt = now;
+    g_lamps.clear();
+    for (const wchar_t* cls : {L"PointLightComponent", L"SpotLightComponent", L"RectLightComponent"})
+        for (void* l : R::FindObjectsByClass(cls)) {
+            if (!l || !R::IsLive(l)) continue;
+            void* owner = R::OuterOf(l);
+            if (!owner || !R::IsLive(owner)) continue;
+            const std::wstring on = Lower(R::ClassNameOf(owner));
+            if (on.find(L"lamp") == std::wstring::npos && on.find(L"ambientlight") == std::wstring::npos) continue;   // the base's lamps only
+            g_lamps.push_back({l, R::InternalIndexOf(l)});
+        }
+}
+void TickFlicker(int64_t now) {
+    if (!AttackUp()) { FlickerRestore(); g_flickNext = 0; return; }
+    if (g_flick.light) {
+        if (!R::IsLiveByIndex(g_flick.light, g_flick.idx)) { g_flick = Flicker{}; return; }
+        if (now < g_flick.nextAt) return;
+        if (g_flick.on) {   // off again: exactly as it was
+            E::SetLightIntensity(g_flick.light, g_flick.wasInt);
+            E::SetSceneComponentVisibility(g_flick.light, g_flick.wasVis, false);
+            g_flick.on = false;
+            if (--g_flick.left <= 0) { g_flick = Flicker{}; return; }
+            g_flick.nextAt = now + static_cast<int64_t>(Rand(60.f, 220.f));
+        } else {
+            E::SetSceneComponentVisibility(g_flick.light, true, false);
+            E::SetLightIntensity(g_flick.light, std::max(g_flick.wasInt, 3000.f));
+            g_flick.on = true;
+            g_flick.nextAt = now + static_cast<int64_t>(Rand(50.f, 250.f));
+        }
+        return;
+    }
+    if (g_flickNext == 0) g_flickNext = now + static_cast<int64_t>(Rand(500.f, 1500.f));
+    if (now < g_flickNext) return;
+    g_flickNext = now + static_cast<int64_t>(Rand(1000.f, 3000.f));
+    void* me = Ctx();
+    if (!me) return;
+    ListLamps(now);
+    const Pt at = PlaceOf(me);
+    std::vector<std::pair<void*, int32_t>> near;
+    for (auto& l : g_lamps) {
+        if (!R::IsLiveByIndex(l.first, l.second)) continue;
+        ue_wrap::FVector p{};
+        if (E::TryGetComponentLocation(l.first, p) && Dist3D({p.X, p.Y, p.Z}, at) < 1500.f) near.push_back(l);
+    }
+    if (near.empty()) return;
+    const auto& pick = near[RandInt(static_cast<int>(near.size()))];
+    Flicker f{};
+    f.light = pick.first;
+    f.idx = pick.second;
+    if (!LightVisible(f.light, f.wasVis)) return;
+    f.wasInt = LightIntensity(f.light);
+    if (!std::isfinite(f.wasInt)) return;
+    f.left = 1 + RandInt(3);
+    f.nextAt = now;
+    g_flick = f;
 }
 
 // A one-shot whose clips were not warm yet is tried again for a few seconds (the Roach's first sound was lost so).
@@ -2593,10 +2720,15 @@ void Tick() {
     if (coop::players::Registry::Get().Local()) {
         TickSanity(now, dt);   // her mark on this player's sanity, also after she goes
         TickPcScare(now);
+        TickGhost(now);
+        TickFlicker(now);
     } else {
         g_san = San{};         // a world unloaded: nothing to give back
         g_locked.clear();      // its doors are gone with it
         g_scare.startAt = 0;
+        g_flick = Flicker{};   // its lamps too
+        g_lamps.clear();
+        g_ghost = Ghost{};
     }
     if (!g_c.active) return;
     static int64_t s_noLocalSince = 0;
