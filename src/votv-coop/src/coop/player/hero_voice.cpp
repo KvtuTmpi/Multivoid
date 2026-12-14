@@ -134,7 +134,7 @@ constexpr int64_t kPoseGapMs = 2000;         // a body silent this long starts o
 constexpr int64_t kSessionGapMs = 5000;      // no Tick this long: the session ended
 // The arrival sound: a body that moves this far between two poses a moment apart was teleported,
 // and when it lands beside another player the sound plays where it landed.
-constexpr float   kTeleportJumpCm = 250.0f;
+constexpr float   kTeleportJumpCm = 1500.0f;   // Kam 12-13: small re-places are no Instant Transmission
 constexpr float   kTeleportSpeedCmS = 6000.0f; // faster than anything that moves by itself
 constexpr int64_t kTeleportGapMs = 500;      // poses further apart than this are a stall, not a jump
 constexpr int64_t kTeleportSettleMs = 150;   // an own teleport waits for the pose that shows where it landed

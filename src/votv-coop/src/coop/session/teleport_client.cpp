@@ -80,6 +80,11 @@ bool ApplyLocally(const ApplyArgs& args) {
     // panels', Unstuck, the host's /tphere).
     coop::atv_passenger::LeaveLocal("this body was teleported", /*place*/false);
     const ue_wrap::FVector  loc{args.locX, args.locY, args.locZ};
+    // Kam 12-13 "Instant Transmission sound keeps procking for no reason": only a real jump (15 m+) gets the arrival
+    // sound, not the host's small re-places.
+    ue_wrap::FVector was{};
+    const bool farJump = !E::TryGetActorLocation(local, was) ||
+        (was.X - loc.X) * (was.X - loc.X) + (was.Y - loc.Y) * (was.Y - loc.Y) + (was.Z - loc.Z) * (was.Z - loc.Z) > 1500.f * 1500.f;
     const ue_wrap::FRotator rot{args.rotPitch, args.rotYaw, args.rotRoll};
 
     // Primary path: VOTV's own teleportWObackrooms. Translation only in the
@@ -118,7 +123,7 @@ bool ApplyLocally(const ApplyArgs& args) {
     UE_LOGI("teleport_client: applied (local=%p path=%s loc=(%.0f,%.0f,%.0f) rot=(p=%.1f y=%.1f r=%.1f))",
             local, fn ? (moved ? "teleportWObackrooms" : "fallback") : "fallback-noFn",
             args.locX, args.locY, args.locZ, args.rotPitch, args.rotYaw, args.rotRoll);
-    coop::hero_voice::NoteLocalTeleport();
+    if (farJump) coop::hero_voice::NoteLocalTeleport();
     return moved;
 }
 
