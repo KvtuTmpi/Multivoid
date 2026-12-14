@@ -153,7 +153,7 @@ constexpr int64_t kPoseEveryMs = 100;
 constexpr int64_t kFadeMs = 700;
 constexpr int64_t kRevealCapMs = 240000;      // she stops waiting by her crate after this long
 constexpr int64_t kApparitionMinMs = 25000, kApparitionMaxMs = 60000;
-constexpr float kChaseSpeed = 560.f, kCatchCm = 130.f;
+constexpr float kChaseSpeed = 400.f, kCatchCm = 130.f;   // Kam 12-13 "a little too fast": 560 -> 400
 constexpr int64_t kChaseCapMs = 180000;
 constexpr int64_t kChaseScreamMs = 3000;      // she screams this long before the chase starts
 // The nightly acts: one every kActEveryMs (night 1) .. kActEvery7Ms (night 7), +-35%.
