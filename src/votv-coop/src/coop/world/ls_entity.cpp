@@ -37,6 +37,8 @@
 #include "ue_wrap/actors/inventory.h"
 #include "ue_wrap/actors/inventory_item.h"
 #include "ue_wrap/actors/notebook.h"
+#include "ue_wrap/actors/player_record.h"
+#include "ue_wrap/actors/prop_flags.h"
 #include "ue_wrap/core/asset_load.h"
 #include "ue_wrap/core/cached_obj_ref.h"
 #include "ue_wrap/core/call.h"
@@ -120,7 +122,10 @@ constexpr int kMatSlots = 2;                  // body, hair
 constexpr const wchar_t* kHeartbeatPath = L"/Game/audio/effects/heartbeat1.heartbeat1";
 // Her box: a container the game neither locks nor breaks (not in list_breakableProps; the old crate is nailed shut and
 // both crates break -- Kam's first test broke it). The suitcase is the starter suitcase's class, proven openable.
+// Kam 12-13 "an actual wood box that's immovable and unbreakable yet still lootable": the game's wooden crate
+// (prop_container_crate_C, no lock), frozen with its physics off and her gate cancelling its damage and grabs.
 constexpr const wchar_t* kBoxClassPaths[] = {
+    L"/Game/objects/prop_container_crate.prop_container_crate_C",
     L"/Game/objects/prop_container_suitcase.prop_container_suitcase_C",
     L"/Game/objects/prop_treasureChest.prop_treasureChest_C"};
 constexpr const wchar_t* kBoxClassNames[] = {L"prop_container_suitcase_C", L"prop_treasureChest_C",
@@ -502,7 +507,9 @@ enum Fx : uint8_t {
     kFxSwitch = 14,     // she flipped the light switch at x,y,z: its lights now `order` (1 on, 0 off) on every peer
     kFxDoors = 15,      // her night-7 attack: the base's outside doors locked (`order` 1) or let go (0) on every peer
     kFxFog = 16,        // her night-7 fog level `order` (0 none, 1 rolling in, 2 her attack), resent every 5 s while up
+    kFxBoxAt = 17,      // her box stands at x,y,z: every peer pins its own copy (frozen, no physics, no damage, no grab)
 };
+void PinBoxAt(const Pt& at);
 void FogWant(uint8_t level);
 void ApplySwitch(const Pt& at, bool on);
 void LockDoors(bool lock, const char* why);
@@ -1071,6 +1078,7 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         break;
     case kFxDoors: LockDoors(order != 0, order != 0 ? "her attack" : "the host let them go"); break;
     case kFxFog: FogWant(order); break;
+    case kFxBoxAt: PinBoxAt(at); break;
     case kFxSteps: {
         const float a = static_cast<float>(speaker) * 2.f * 3.14159265f / 180.f;
         g_steps.total = g_steps.left = std::clamp<int>(order, 2, 14);
@@ -1223,6 +1231,10 @@ struct Save {
     bool revealed = false;
     std::vector<std::wstring> relics;
     std::string lockedDoors;    // her night-7 lock: "key:wasActive|..." while it holds (a save made then keeps it)
+    // Kam 12-13 battery rule: `cured` is "fed": a charged battery in her box puts her to sleep, its charge drains 5 a
+    // day (an hour under the test) and at 0, or with it taken out, she wakes at the night she was on.
+    int sleptFrom = -1000;      // the night index she fell asleep at (her cycle moves on by the nights slept)
+    int drainedAt = -1000;      // the last day (test: hour) the battery was drained for
 };
 Save g_s;
 bool g_saveRead = false;
@@ -1290,6 +1302,10 @@ void LoadState() {
             g_s.boxAt0 = {std::strtof(f[11].c_str(), nullptr), std::strtof(f[12].c_str(), nullptr),
                           std::strtof(f[13].c_str(), nullptr)};
         if (f.size() >= 15) g_s.lockedDoors = f[14];
+        if (f.size() >= 17) {
+            g_s.sleptFrom = std::atoi(f[15].c_str());
+            g_s.drainedAt = std::atoi(f[16].c_str());
+        }
     }
     UE_LOGI("ls_entity: this save's record -- crate %d at (%.0f, %.0f, %.0f), %zu valuables, armed %d, night 1 = %d, "
             "last attack %d, cured %d", g_s.box ? 1 : 0, g_s.boxAt.x, g_s.boxAt.y, g_s.boxAt.z, g_s.relics.size(),
@@ -1311,7 +1327,8 @@ void StoreState() {
     for (const std::wstring& r : g_s.relics) relics += (relics.empty() ? "" : ",") + coop::text::ToUtf8(r);
     char tail[96];
     std::snprintf(tail, sizeof(tail), "\t%.0f\t%.0f\t%.0f", g_s.boxAt0.x, g_s.boxAt0.y, g_s.boxAt0.z);
-    bytes += key + head + relics + tail + "\t" + g_s.lockedDoors + "\n";
+    bytes += key + head + relics + tail + "\t" + g_s.lockedDoors + "\t" + std::to_string(g_s.sleptFrom) + "\t" +
+             std::to_string(g_s.drainedAt) + "\n";
     const coop::atomic_file::Result r = coop::atomic_file::Write(std::filesystem::path(path), bytes,
                                                                  coop::atomic_file::Mode::Replace,
                                                                  coop::atomic_file::Sync::ToDisk);
@@ -1460,6 +1477,36 @@ bool VictimTarget(Target& out) {
 // ---- HOST: the crate ----
 bool BoxLive() { return g_box && R::IsLiveByIndex(g_box, g_boxIdx); }
 void* BoxPtr() { return BoxLive() ? g_box : nullptr; }
+// Her box held fast on this peer: the prop's own `frozen` and its physics off, every poll (a grab or a wake thaws it).
+int64_t g_pinAt = 0;            // host: when her new box has settled and is pinned (0 = not yet asked)
+void* g_peerBox = nullptr;      // a client's copy of her box, found by the host's word
+int32_t g_peerBoxIdx = -1;
+void PinBox(void* box) {
+    if (!box || !R::IsLive(box)) return;
+    ue_wrap::prop::WriteFrozen(box, true);
+    if (E::IsActorRootSimulatingPhysics(box)) E::SetActorSimulatePhysics(box, false);
+}
+bool IsHerBox(void* o) {
+    if (!o) return false;
+    if (o == g_box && BoxLive()) return true;
+    return o == g_peerBox && R::IsLiveByIndex(g_peerBox, g_peerBoxIdx);
+}
+void PinBoxAt(const Pt& at) {
+    if (IsHost()) return;
+    if (!R::IsLiveByIndex(g_peerBox, g_peerBoxIdx) || Dist3D(PlaceOf(g_peerBox), at) > 150.f) {
+        g_peerBox = nullptr;
+        float best = 150.f;
+        for (const wchar_t* cls : kBoxClassNames)
+            for (void* a : R::FindObjectsByClass(cls)) {
+                if (!a || !R::IsLive(a)) continue;
+                const float dd = Dist3D(PlaceOf(a), at);
+                if (dd < best) { best = dd; g_peerBox = a; }
+            }
+        g_peerBoxIdx = g_peerBox ? R::InternalIndexOf(g_peerBox) : -1;
+        if (g_peerBox) UE_LOGI("ls_entity: her box found on this peer (%.0f cm off) -- held fast", best);
+    }
+    PinBox(g_peerBox);
+}
 void* LoadClassPath(const wchar_t* path) {
     void* c = ue_wrap::asset_load::LoadObjectByPath(path);
     return c && R::IsLive(c) ? c : nullptr;
@@ -1505,7 +1552,8 @@ void FindBox() {
         g_boxIdx = R::InternalIndexOf(g_box);
         g_boxMisses = 0;
         g_boxSeenLive = true;
-        UE_LOGI("ls_entity: her crate found again (%.0f cm from where it was)", best);
+        g_pinAt = NowMs();
+        UE_LOGI("ls_entity: her crate found again (%.0f cm from where it was, %ls)", best, R::ClassNameOf(g_box).c_str());
         return;
     }
     if (++g_boxMisses < 3) return;
@@ -1674,6 +1722,7 @@ void PlaceBox(const char* why, bool withRelics) {
     g_box = box;
     g_boxIdx = R::InternalIndexOf(box);
     g_boxSeenLive = true;
+    g_pinAt = NowMs() + 3000;   // it drops onto the floor first, then it is held fast
     if (!g_s.box) g_s.boxAt0 = where;
     g_s.box = true;
     g_s.boxAt = where;
@@ -1839,6 +1888,27 @@ void PollBox(int64_t now) {
         }
         return;
     }
+    if (g_pinAt && now >= g_pinAt) {
+        static void* s_said = nullptr;
+        if (s_said != g_box) {
+            s_said = g_box;
+            UE_LOGI("ls_entity: her box (%ls) is held fast: frozen, no physics, no damage, no grab", R::ClassNameOf(g_box).c_str());
+        }
+        PinBox(g_box);
+        static int64_t s_toldAt = 0;
+        if (now - s_toldAt >= 10000) {   // the peers pin their own copy
+            s_toldAt = now;
+            N::StoryEventPayload p{};
+            p.event = N::kStoryEventLs;
+            p.op = N::kLsOpFx;
+            p.scene = kFxBoxAt;
+            const Pt b = PlaceOf(g_box);
+            p.x = b.x;
+            p.y = b.y;
+            p.z = b.z;
+            Send(p);
+        }
+    }
     if (const Pt now2 = PlaceOf(g_box); Dist3D(now2, g_s.boxAt) > 100.f) {   // carried: remember where it is now
         g_s.boxAt = now2;
         StoreState();
@@ -1847,24 +1917,72 @@ void PollBox(int64_t now) {
     std::vector<ue_wrap::inventory_item::Item> items;
     if (!inv || !CI::ReadContents(inv, items, 256)) return;
     int relics = 0;
-    bool battery = false;
     std::set<std::wstring> want;
     for (const std::wstring& r : g_s.relics) want.insert(Lower(r));
-    for (const ue_wrap::inventory_item::Item& it : items) {
+    // Kam 12-13: "will work but consume 5% of that battery a day and come back when it detects 0% power in the box".
+    // The charge is the battery's own invRead_Energy (prop_batts_C, prop_batts_acc_C: what the game shows as Charge),
+    // inside its entry's saved stream.
+    float charge = 0.f;
+    int battIdx = -1;
+    std::wstring battText;
+    for (size_t i = 0; i < items.size(); ++i) {
+        const ue_wrap::inventory_item::Item& it = items[i];
         if (ue_wrap::inventory_item::IsEmpty(it)) continue;
-        const std::wstring n = Lower(it.name), c = Lower(it.classPath);
+        const std::wstring n = Lower(it.name);
         if (want.count(n)) ++relics;
-        const bool batt = n.find(L"batt") != std::wstring::npos || c.find(L"batt") != std::wstring::npos;
-        if (batt && n.find(L"charger") == std::wstring::npos && c.find(L"charger") == std::wstring::npos) battery = true;
+        const std::wstring leaf = ue_wrap::inventory_item::ClassLeaf(it);
+        if (leaf != L"prop_batts_C" && leaf != L"prop_batts_acc_C") continue;
+        void* cls = R::FindClass(leaf.c_str());
+        std::wstring v;
+        if (!cls || !ue_wrap::player_record::GetPropertyInBytes(cls, it.actorData, L"invRead_Energy", v)) continue;
+        const float e = std::wcstof(v.c_str(), nullptr);
+        if (!std::isfinite(e) || e <= 0.f) continue;
+        charge += e;
+        if (battIdx < 0) { battIdx = static_cast<int>(i); battText = v; }
     }
-    if (battery && !g_s.cured) {
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    const int unit = day < 0 ? -1000 : g_testEnv == 1 ? day * 24 + std::max(hour, 0) : day;   // a day, an hour under the test
+    if (charge > 0.f && !g_s.cured) {
         g_s.cured = true;
+        g_s.sleptFrom = unit;
+        g_s.drainedAt = unit;
         StoreState();
         g_seq = kSeqNone;
-        if (g_c.active) StartFade("she was fed -- cured");
+        if (g_c.active) StartFade("she was fed -- asleep");
         HostFx(kFxChaseStop, g_c.pos);
-        UE_LOGI("ls_entity: a battery lies in her crate -- she is fed and sleeps for good (this save)");
+        UE_LOGI("ls_entity: a battery (charge %.1f) lies in her crate -- she is fed and sleeps while it holds",
+                static_cast<double>(charge));
         return;
+    }
+    if (g_s.cured && charge > 0.f && unit > -1000 && g_s.drainedAt > -1000 && unit > g_s.drainedAt && battIdx >= 0) {
+        const float take = 5.f * static_cast<float>(unit - g_s.drainedAt);
+        ue_wrap::inventory_item::Item& it = items[static_cast<size_t>(battIdx)];
+        const float was = std::wcstof(battText.c_str(), nullptr);
+        const float now3 = std::max(0.f, was - take);
+        wchar_t buf[32];
+        if (battText.find(L'.') != std::wstring::npos) std::swprintf(buf, 32, L"%.3f", static_cast<double>(now3));
+        else std::swprintf(buf, 32, L"%d", static_cast<int>(std::lround(now3)));
+        void* cls = R::FindClass(ue_wrap::inventory_item::ClassLeaf(it).c_str());
+        if (cls && ue_wrap::player_record::SetPropertyInBytes(cls, it.actorData, L"invRead_Energy", buf) &&
+            CI::WriteContents(inv, items) == CI::WriteResult::Written) {
+            g_s.drainedAt = unit;
+            StoreState();
+            charge -= was - now3;
+            UE_LOGI("ls_entity: she fed on her battery: %.1f -> %.1f (%d %s)", static_cast<double>(was),
+                    static_cast<double>(now3), static_cast<int>(take / 5.f), g_testEnv == 1 ? "hours" : "days");
+        }
+    } else if (g_s.cured && g_s.drainedAt <= -1000 && unit > -1000) {
+        g_s.drainedAt = unit;   // an older save's cure: the drain starts now
+        if (g_s.sleptFrom <= -1000) g_s.sleptFrom = unit;
+        StoreState();
+    }
+    if (g_s.cured && charge <= 0.f && unit > -1000) {   // flat or taken out: she wakes where she left off
+        if (g_s.cycleStart > -1000 && g_s.sleptFrom > -1000 && unit > g_s.sleptFrom) g_s.cycleStart += unit - g_s.sleptFrom;
+        g_s.cured = false;
+        g_s.sleptFrom = g_s.drainedAt = -1000;
+        StoreState();
+        UE_LOGI("ls_entity: her battery is flat or gone -- she WAKES (cycle night 1 now = %d)", g_s.cycleStart);
     }
     if (g_relicsSeen < 0) g_relicsSeen = relics;
     if (relics < g_relicsSeen) NoteThief();
@@ -1897,6 +2015,33 @@ SG::Verdict OnSellPre(const SG::Call& call) {
         break;
     }
     return SG::Verdict::Run;
+}
+
+// ---- every peer: her box takes no damage and no grab (prop_C's own bodies, cancelled on her box only) ----
+UE_FACT_FN(kRowBoxDamage, "ls_entity", L"prop_C", L"addDamage", Declared);
+UE_FACT_FN(kRowBoxPhysDmg, "ls_entity", L"prop_C", L"receivedPhyiscsDamage", Declared);
+UE_FACT_FN(kRowBoxPreDestroy, "ls_entity", L"prop_C", L"physPreDestroyed", Declared);
+UE_FACT_FN(kRowBoxDestroy, "ls_entity", L"prop_C", L"physDestroyed", Declared);
+UE_FACT_FN(kRowBoxBlast, "ls_entity", L"prop_C", L"reachedByExplosion", Declared);
+UE_FACT_FN(kRowBoxFire, "ls_entity", L"prop_C", L"fireDamage", Declared);
+UE_FACT_FN(kRowBoxGrab, "ls_entity", L"prop_C", L"playerTryToGrab", Declared);
+UE_FACT_FN(kRowBoxHold, "ls_entity", L"prop_C", L"playerTryToHold", Declared);
+UE_FACT_FN(kRowBoxCollect, "ls_entity", L"prop_C", L"playerTryToCollect", Declared);
+UE_FACT_FN(kRowBoxUnfreeze, "ls_entity", L"prop_C", L"awakeUnfreeze", Declared);
+UE_FACT_FN(kRowBoxKick, "ls_entity", L"prop_C", L"kick", Declared);
+SG::Verdict OnBoxPre(const SG::Call& c) {
+    if (!IsHerBox(c.object)) return SG::Verdict::Run;
+    static uint32_t s_n = 0;
+    if (++s_n <= 20) UE_LOGI("ls_entity: her box refused %ls", R::ToString(R::NameOf(c.function)).c_str());
+    return SG::Verdict::Cancel;
+}
+void WatchBox() {
+    const ue_wrap::facts::Function* rows[] = {&kRowBoxDamage, &kRowBoxPhysDmg, &kRowBoxPreDestroy, &kRowBoxDestroy,
+                                              &kRowBoxBlast, &kRowBoxFire, &kRowBoxGrab, &kRowBoxHold, &kRowBoxCollect,
+                                              &kRowBoxUnfreeze, &kRowBoxKick};
+    int tag = 0x4C534230;   // 'LSB0'..
+    for (const ue_wrap::facts::Function* r : rows)
+        if (!SG::WatchName(*r, tag++, &OnBoxPre, nullptr)) UE_LOGW("ls_entity: a box guard watch was refused");
 }
 
 // ---- HOST: the nights ----
@@ -2838,6 +2983,7 @@ void Install(coop::net::Session* session) {
     g_sellWatched = true;
     if (!SG::WatchName(kRowSellObject, kTagSell, &OnSellPre, nullptr))
         UE_LOGW("ls_entity: the sellObject watch was refused -- a sold valuable will not wake her");
+    WatchBox();
 }
 
 // ---- VOTVCOOP_LS_TEST: her state on screen (every peer), the host's view sent once a second ----
