@@ -60,6 +60,7 @@
 #include "ue_wrap/engine/engine.h"
 #include "ue_wrap/engine/engine_audio.h"
 #include "ue_wrap/engine/engine_component.h"
+#include "ue_wrap/engine/engine_attach.h"
 #include "ue_wrap/engine/engine_mainplayer.h"
 #include "ue_wrap/engine/engine_nav.h"
 #include "ue_wrap/engine/engine_pawn.h"
@@ -70,6 +71,7 @@
 #include "ue_wrap/world/world_singleton.h"
 
 #include <algorithm>
+#include <cwchar>
 #include <map>
 #include <atomic>
 #include <chrono>
@@ -499,7 +501,9 @@ enum Fx : uint8_t {
     kFxSteps = 13,      // phantom footsteps: `order` steps walking up to x,y,z from the side `speaker` x2 degrees
     kFxSwitch = 14,     // she flipped the light switch at x,y,z: its lights now `order` (1 on, 0 off) on every peer
     kFxDoors = 15,      // her night-7 attack: the base's outside doors locked (`order` 1) or let go (0) on every peer
+    kFxFog = 16,        // her night-7 fog level `order` (0 none, 1 rolling in, 2 her attack), resent every 5 s while up
 };
+void FogWant(uint8_t level);
 void ApplySwitch(const Pt& at, bool on);
 void LockDoors(bool lock, const char* why);
 // Her phantom sounds (Kam 12-13: "player footstep sounds, door opening sounds, light switch sounds, pretty much anything
@@ -831,7 +835,7 @@ void TickGhost(int64_t now) {
 struct Flicker {
     void* light = nullptr;
     int32_t idx = -1;
-    bool wasVis = false;
+    bool wasVis = false, wasHidden = false;
     float wasInt = 0.f;
     int left = 0;
     bool on = false;
@@ -852,13 +856,84 @@ bool LightVisible(void* l, bool& vis) {
     vis = (*(static_cast<uint8_t*>(l) + s_off) & s_mask) != 0;
     return true;
 }
+bool LightHidden(void* l, bool& hid) {
+    static void* s_cls = nullptr;
+    static int32_t s_off = -1;
+    static uint8_t s_mask = 0;
+    if (!s_cls) {
+        s_cls = R::FindClass(L"SceneComponent");
+        if (s_cls) R::FindBoolProperty(s_cls, L"bHiddenInGame", s_off, s_mask);
+    }
+    if (s_off < 0 || !s_mask) return false;
+    hid = (*(static_cast<uint8_t*>(l) + s_off) & s_mask) != 0;
+    return true;
+}
+void SetLightHidden(void* l, bool hid) {   // USceneComponent::SetHiddenInGame(hid, false)
+    static void* s_fn = nullptr;
+    if (!s_fn) {
+        if (void* c = R::FindClass(L"SceneComponent")) s_fn = R::FindFunction(c, L"SetHiddenInGame");
+    }
+    if (!s_fn) return;
+    ue_wrap::ParamFrame f(s_fn);
+    if (!f.valid()) return;
+    f.Set<bool>(L"NewHidden", hid);
+    f.Set<bool>(L"bPropagateToChildren", false);
+    ue_wrap::Call(l, f);
+}
+void LampShow(const Flicker& f, bool on) {
+    if (on) {
+        SetLightHidden(f.light, false);
+        E::SetSceneComponentVisibility(f.light, true, false);
+        E::SetLightIntensity(f.light, f.wasInt > 1.f ? std::min(f.wasInt, 1500.f) : 600.f);   // Kam 12-13 "flashbangs": no blowout
+    } else {   // exactly as it was
+        E::SetLightIntensity(f.light, f.wasInt);
+        E::SetSceneComponentVisibility(f.light, f.wasVis, false);
+        SetLightHidden(f.light, f.wasHidden);
+    }
+}
 float& LightIntensity(void* l) { return *reinterpret_cast<float*>(static_cast<uint8_t*>(l) + ue_wrap::profile::off::ULightComponentBase_Intensity); }
 void FlickerRestore() {
-    if (g_flick.light && R::IsLiveByIndex(g_flick.light, g_flick.idx) && g_flick.on) {
-        E::SetLightIntensity(g_flick.light, g_flick.wasInt);
-        E::SetSceneComponentVisibility(g_flick.light, g_flick.wasVis, false);
-    }
+    if (g_flick.light && R::IsLiveByIndex(g_flick.light, g_flick.idx) && g_flick.on) LampShow(g_flick, false);
     g_flick = Flicker{};
+}
+// ---- her night-7 fog (Kam 12-13 "add a fog as soon as she attacks, or day 7 foreshadowing the attack") ----
+// The game's own height fog: the day-night cycle's finalFogDensity, pushed by its own SetFogDensity, the same pair the
+// weather lane snaps a joiner with. Ours is a floor over the game's value (never lowers its fog); the cycle eases back
+// from wherever we leave it, and the cycle's fog is not in the save. Clear sky reads about 0.06, a rolling fog about 0.4.
+constexpr float kFogRolling = 0.30f, kFogAttack = 0.90f;
+struct Fog { uint8_t want = 0; int64_t heardAt = 0; float cur = 0.f; bool said = false; };
+Fog g_fog;
+void FogWant(uint8_t level) {
+    if (level != g_fog.want) UE_LOGI("ls_entity: her fog -> %s", level == 2 ? "her attack (thick)" : level == 1 ? "rolling in" : "easing out");
+    g_fog.want = level;
+    g_fog.heardAt = NowMs();
+}
+void TickFog(int64_t dt) {
+    if (g_fog.want && !IsHost() && NowMs() - g_fog.heardAt > 15000) FogWant(0);   // the host went quiet
+    const float target = g_fog.want == 2 ? kFogAttack : g_fog.want == 1 ? kFogRolling : 0.f;
+    const float s = static_cast<float>(dt) / 1000.f;
+    const float rate = target > g_fog.cur ? (g_fog.want == 2 ? kFogAttack / 8.f : kFogRolling / 180.f)   // up: 8 s / 3 min
+                                          : kFogAttack / 60.f;                                            // down: ~1 min
+    g_fog.cur = target > g_fog.cur ? std::min(target, g_fog.cur + rate * s) : std::max(target, g_fog.cur - rate * s);
+    if (g_fog.cur <= 0.f) return;
+    namespace DN = ue_wrap::daynightcycle;
+    namespace P = ue_wrap::profile;
+    void* cycle = DN::Cycle();
+    if (!cycle || !R::IsLive(cycle) || DN::IsMenuCycle(cycle)) return;
+    static void* s_fn = nullptr;
+    if (!s_fn) s_fn = R::FindFunction(R::ClassOf(cycle), L"SetFogDensity");
+    float& dens = *reinterpret_cast<float*>(static_cast<char*>(cycle) + P::off::AdaynightCycle_finalFogDensity);
+    if (!std::isfinite(dens) || dens >= g_fog.cur) return;   // the game's own fog is thicker already
+    if (!g_fog.said) {
+        g_fog.said = true;
+        UE_LOGI("ls_entity: fog driven through the cycle (game's %.3f, ours %.3f, SetFogDensity %s)", static_cast<double>(dens),
+                static_cast<double>(g_fog.cur), s_fn ? "found" : "MISSING");
+    }
+    dens = g_fog.cur;
+    if (s_fn) {
+        ue_wrap::ParamFrame f(s_fn);
+        ue_wrap::Call(cycle, f);
+    }
 }
 void ListLamps(int64_t now) {
     if (now - g_lampsAt < 10000 && !g_lamps.empty()) return;
@@ -870,9 +945,22 @@ void ListLamps(int64_t now) {
             void* owner = R::OuterOf(l);
             if (!owner || !R::IsLive(owner)) continue;
             const std::wstring on = Lower(R::ClassNameOf(owner));
-            if (on.find(L"lamp") == std::wstring::npos && on.find(L"ambientlight") == std::wstring::npos) continue;   // the base's lamps only
+            const bool lamp = on.find(L"lamp") != std::wstring::npos || on.find(L"light") != std::wstring::npos ||
+                              on.find(L"bulb") != std::wstring::npos;
+            const bool not_ = on.find(L"flashlight") != std::wstring::npos || on.find(L"mainplayer") != std::wstring::npos ||
+                              on.find(L"sky") != std::wstring::npos || on.find(L"sun") != std::wstring::npos ||
+                              on.find(L"moon") != std::wstring::npos || on.find(L"equipment") != std::wstring::npos;
+            if (!lamp || not_) continue;   // the base's lamps only
             g_lamps.push_back({l, R::InternalIndexOf(l)});
         }
+    static bool s_said = false;
+    if (!s_said) {   // once: which owners were taken (Kam 12-13 "the lights in the rooms she was in didn't flicker")
+        s_said = true;
+        std::map<std::wstring, int> by;
+        for (auto& l : g_lamps) ++by[R::ClassNameOf(R::OuterOf(l.first))];
+        for (auto& [k, n] : by) UE_LOGI("ls_entity: lamp lights: %d on %ls", n, k.c_str());
+        if (by.empty()) UE_LOGW("ls_entity: no lamp light components found -- nothing to flicker");
+    }
 }
 void TickFlicker(int64_t now) {
     if (!AttackUp()) { FlickerRestore(); g_flickNext = 0; return; }
@@ -880,14 +968,12 @@ void TickFlicker(int64_t now) {
         if (!R::IsLiveByIndex(g_flick.light, g_flick.idx)) { g_flick = Flicker{}; return; }
         if (now < g_flick.nextAt) return;
         if (g_flick.on) {   // off again: exactly as it was
-            E::SetLightIntensity(g_flick.light, g_flick.wasInt);
-            E::SetSceneComponentVisibility(g_flick.light, g_flick.wasVis, false);
+            LampShow(g_flick, false);
             g_flick.on = false;
             if (--g_flick.left <= 0) { g_flick = Flicker{}; return; }
             g_flick.nextAt = now + static_cast<int64_t>(Rand(60.f, 220.f));
         } else {
-            E::SetSceneComponentVisibility(g_flick.light, true, false);
-            E::SetLightIntensity(g_flick.light, g_flick.wasInt > 1.f ? std::min(g_flick.wasInt, 1500.f) : 600.f);   // Kam 12-13 "flashbangs": no 3000 blowout
+            LampShow(g_flick, true);
             g_flick.on = true;
             g_flick.nextAt = now + static_cast<int64_t>(Rand(50.f, 250.f));
         }
@@ -905,17 +991,25 @@ void TickFlicker(int64_t now) {
     for (auto& l : g_lamps) {
         if (!R::IsLiveByIndex(l.first, l.second)) continue;
         ue_wrap::FVector p{};
-        if (E::TryGetComponentLocation(l.first, p) && Dist3D({p.X, p.Y, p.Z}, at) < 900.f) near.push_back(l);
+        if (E::TryGetComponentLocation(l.first, p) && Dist3D({p.X, p.Y, p.Z}, at) < 1400.f) near.push_back(l);
     }
-    if (near.empty()) return;
+    if (near.empty()) {
+        static int64_t s_saidAt = 0;
+        if (now - s_saidAt > 20000) { s_saidAt = now; UE_LOGI("ls_entity: no lamp within 14 m of her to flicker (%zu lamps)", g_lamps.size()); }
+        return;
+    }
     const auto& pick = near[RandInt(static_cast<int>(near.size()))];
     Flicker f{};
     f.light = pick.first;
     f.idx = pick.second;
     if (!LightVisible(f.light, f.wasVis)) return;
+    LightHidden(f.light, f.wasHidden);
     f.wasInt = LightIntensity(f.light);
     if (!std::isfinite(f.wasInt)) return;
     f.left = 1 + RandInt(3);
+    UE_LOGI("ls_entity: a lamp flickers (%ls, %zu near her; was visible %d hidden %d intensity %.0f)",
+            R::ClassNameOf(R::OuterOf(f.light)).c_str(), near.size(), f.wasVis ? 1 : 0, f.wasHidden ? 1 : 0,
+            static_cast<double>(f.wasInt));
     f.nextAt = now;
     g_flick = f;
 }
@@ -976,6 +1070,7 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         if (!IsHost()) ApplySwitch(at, order != 0);
         break;
     case kFxDoors: LockDoors(order != 0, order != 0 ? "her attack" : "the host let them go"); break;
+    case kFxFog: FogWant(order); break;
     case kFxSteps: {
         const float a = static_cast<float>(speaker) * 2.f * 3.14159265f / 180.f;
         g_steps.total = g_steps.left = std::clamp<int>(order, 2, 14);
@@ -1871,35 +1966,108 @@ bool Apparition(void* sw, void* root, int night) {
 // shut (force-snap) and unpowered (`active` false), held so every 250 ms: her cut's blackout opens doors that do not
 // ignore one, and a press opens an unpowered door by hand while the power is off. Let go (each door's own `active`
 // back) when she gets someone, after 2 minutes, when her copy goes, the world unloads or the session ends.
-struct LockedDoor { void* d; int32_t idx; bool wasActive; };
+struct LockedDoor { void* d; int32_t idx; bool wasActive; bool wasJammed; };
+// The lobby's glass double door (lobbyDoor_C, the base's FRONT DOOR) is no door_C: two physics leaves on hinges that a
+// walk pushes open. Held: the leaf's physics off, snapped to where its ChildActorComponent put it (shut).
+struct HeldLeaf { void* leaf; int32_t idx; void* cac; int32_t cacIdx; bool wasSim; };
+std::vector<HeldLeaf> g_leaves;
 std::vector<LockedDoor> g_locked;
 int64_t g_lockedAt = 0, g_lockTickAt = 0;
 constexpr int64_t kDoorLockCapMs = 120000;
 bool SkyAbove(const Pt& p) { return Clear(p, {p.x, p.y, p.z + 3000.f}); }
+void LeafShut(const HeldLeaf& h) {
+    ue_wrap::FVector at{};
+    ue_wrap::FRotator rot{};
+    if (!E::TryGetComponentLocation(h.cac, at) || !E::TryGetComponentWorldRotation(h.cac, rot)) return;
+    E::SetActorSimulatePhysics(h.leaf, false);
+    E::SetActorLocation(h.leaf, at);
+    E::SetActorRotation(h.leaf, rot);
+}
+void HoldLobby(void* lobby) {
+    for (const wchar_t* nm : {L"doorL", L"doorR"}) {
+        const int32_t off = R::FindPropertyOffset(R::ClassOf(lobby), nm);
+        void* cac = off >= 0 ? *reinterpret_cast<void**>(static_cast<char*>(lobby) + off) : nullptr;
+        if (!cac || !R::IsLive(cac)) continue;
+        const int32_t co = R::FindPropertyOffset(R::ClassOf(cac), L"ChildActor");
+        void* leaf = co >= 0 ? *reinterpret_cast<void**>(static_cast<char*>(cac) + co) : nullptr;
+        if (!leaf || !R::IsLive(leaf)) continue;
+        HeldLeaf h{leaf, R::InternalIndexOf(leaf), cac, R::InternalIndexOf(cac), E::IsActorRootSimulatingPhysics(leaf)};
+        LeafShut(h);
+        g_leaves.push_back(h);
+    }
+}
+// Outdoors: open sky, or (under a porch roof) open ground around -- 5 of 8 ways clear for 12 m.
+bool Outdoors(const Pt& p) {
+    if (SkyAbove(p)) return true;
+    int open = 0;
+    for (int i = 0; i < 8; ++i) {
+        const float a = static_cast<float>(i) * 3.14159265f / 4.f;
+        if (Clear(p, {p.x + 1200.f * std::cos(a), p.y + 1200.f * std::sin(a), p.z})) ++open;
+    }
+    return open >= 5;
+}
+// door_C's `jammed`: its doorOpen then plays the jam shake and never opens -- a press or a walk-up included.
+bool DoorJam(void* door, bool* read, const bool* write) {
+    int32_t off = -1;
+    uint8_t mask = 0;
+    if (!R::FindBoolProperty(R::ClassOf(door), L"jammed", off, mask) || off < 0 || !mask) return false;
+    uint8_t& b = *(static_cast<uint8_t*>(door) + off);
+    if (read) *read = (b & mask) != 0;
+    if (write) b = static_cast<uint8_t>(*write ? (b | mask) : (b & ~mask));
+    return true;
+}
 void LockDoors(bool lock, const char* why) {
     if (!lock) {
-        if (g_locked.empty()) return;
+        if (g_locked.empty() && g_leaves.empty()) return;
         int n = 0;
         for (const LockedDoor& l : g_locked)
-            if (l.d && R::IsLiveByIndex(l.d, l.idx)) { ue_wrap::door::WriteActive(l.d, l.wasActive); ++n; }
+            if (l.d && R::IsLiveByIndex(l.d, l.idx)) {
+                ue_wrap::door::WriteActive(l.d, l.wasActive);
+                DoorJam(l.d, nullptr, &l.wasJammed);
+                ++n;
+            }
         g_locked.clear();
+        for (const HeldLeaf& h : g_leaves)
+            if (R::IsLiveByIndex(h.leaf, h.idx)) { E::SetActorSimulatePhysics(h.leaf, h.wasSim); ++n; }
+        g_leaves.clear();
         g_lockedAt = 0;
         if (IsHost() && !g_s.lockedDoors.empty()) { g_s.lockedDoors.clear(); StoreState(); }
         UE_LOGI("ls_entity: the base's outside doors are let go (%s): %d", why, n);
         return;
     }
-    if (!g_locked.empty() || !ue_wrap::door::EnsureResolved()) return;
-    for (void* d : R::FindObjectsByClass(L"door_C")) {
-        if (!d || !R::IsLive(d)) continue;
-        const Pt at = PlaceOf(d);
-        if (!NearBase(at)) continue;
-        const ue_wrap::FVector f = E::GetActorForwardVector(d);
-        const Pt a{at.x + f.X * 180.f, at.y + f.Y * 180.f, at.z + 100.f}, b{at.x - f.X * 180.f, at.y - f.Y * 180.f, at.z + 100.f};
-        if (SkyAbove(a) == SkyAbove(b)) continue;   // both sides roofed (or both open): not an outside door
-        bool act = true;
-        ue_wrap::door::TryReadActive(d, act);
-        g_locked.push_back({d, R::InternalIndexOf(d), act});
-    }
+    if (!g_locked.empty() || !g_leaves.empty() || !ue_wrap::door::EnsureResolved()) return;
+    // Kam 12-13 "just walked outside" (the FRONT DOOR) with 3 locked: the class search is by exact name, so door_C's
+    // subclasses (door_scaled_C, door_pryable_C) were never looked at, and a porch roof fooled the sky test. Every
+    // door-ish actor near the base is logged once with what the test said.
+    static const wchar_t* const kDoorish[] = {L"door_C", L"door_scaled_C", L"door_pryable_C", L"lobbyDoor_C", L"garage_C",
+                                              L"hallwayDoor_C", L"swingdoor_C", L"bunkerHatch_C", L"TheDoor_C", L"cargoliftDoor_C"};
+    for (const wchar_t* cls : kDoorish)
+        for (void* d : R::FindObjectsByClass(cls)) {
+            if (!d || !R::IsLive(d)) continue;
+            const Pt at = PlaceOf(d);
+            if (!NearBase(at)) continue;
+            const ue_wrap::FVector f = E::GetActorForwardVector(d);
+            Pt a{at.x + f.X * 220.f, at.y + f.Y * 220.f, at.z + 100.f}, b{at.x - f.X * 220.f, at.y - f.Y * 220.f, at.z + 100.f};
+            bool oa = Outdoors(a), ob = Outdoors(b);
+            if (oa == ob) {   // a door whose forward runs along its wall: across it instead
+                a = {at.x - f.Y * 220.f, at.y + f.X * 220.f, at.z + 100.f};
+                b = {at.x + f.Y * 220.f, at.y - f.X * 220.f, at.z + 100.f};
+                oa = Outdoors(a);
+                ob = Outdoors(b);
+            }
+            const bool lobby = std::wcscmp(cls, L"lobbyDoor_C") == 0;
+            const bool outside = oa != ob || lobby;   // the lobby's door is the front door whatever the test says
+            const bool lockable = ue_wrap::door::IsDoor(d) || lobby;
+            UE_LOGI("ls_entity: door near the base: %ls '%ls' at (%.0f, %.0f, %.0f), outdoors %d|%d -> %s", cls,
+                    lockable ? ue_wrap::door::GetKeyString(d).c_str() : L"-", at.x, at.y, at.z, oa ? 1 : 0, ob ? 1 : 0,
+                    !outside ? "inside" : lockable ? "OUTSIDE: locked" : "OUTSIDE (not a door_C: cannot lock)");
+            if (!outside || !lockable) continue;
+            if (lobby) { HoldLobby(d); continue; }
+            bool act = true, jam = false;
+            ue_wrap::door::TryReadActive(d, act);
+            DoorJam(d, &jam, nullptr);
+            g_locked.push_back({d, R::InternalIndexOf(d), act, jam});
+        }
     g_lockedAt = NowMs();
     g_lockTickAt = 0;
     if (IsHost()) {   // kept with her record, so a save made while they are held is put right at the next load
@@ -1907,24 +2075,30 @@ void LockDoors(bool lock, const char* why) {
         for (const LockedDoor& l : g_locked) {
             const std::wstring k = ue_wrap::door::GetKeyString(l.d);
             if (k.empty() || k == L"None") continue;
-            rec += (rec.empty() ? "" : "|") + coop::text::ToUtf8(k) + (l.wasActive ? ":1" : ":0");
+            rec += (rec.empty() ? "" : "|") + coop::text::ToUtf8(k) + (l.wasActive ? ":1" : ":0") + (l.wasJammed ? ":1" : ":0");
         }
         g_s.lockedDoors = rec;
         StoreState();
     }
-    UE_LOGI("ls_entity: %zu outside doors of the base LOCKED (%s)", g_locked.size(), why);
+    UE_LOGI("ls_entity: %zu outside doors of the base LOCKED, %zu lobby leaves held (%s)", g_locked.size(), g_leaves.size(), why);
 }
 void TickDoors(int64_t now) {
-    if (g_locked.empty()) return;
+    if (g_locked.empty() && g_leaves.empty()) return;
     if (now - g_lockedAt > kDoorLockCapMs) { LockDoors(false, "2 minutes passed"); return; }
     if (now < g_lockTickAt) return;
     g_lockTickAt = now + 250;
     for (const LockedDoor& l : g_locked) {
         if (!l.d || !R::IsLiveByIndex(l.d, l.idx)) continue;
-        bool open = false, act = false;
-        if (ue_wrap::door::TryReadOpenIntent(l.d, open) && open) ue_wrap::door::ForceClose(l.d);
+        bool open = false, act = false, jam = true;
+        if (DoorJam(l.d, &jam, nullptr) && !jam) { const bool t = true; DoorJam(l.d, nullptr, &t); }   // its unjam timer
+        if (ue_wrap::door::TryReadOpenIntent(l.d, open) && open) {
+            ue_wrap::door::ForceClose(l.d);
+            UE_LOGI("ls_entity: a locked door was open -- shut again");
+        }
         if (ue_wrap::door::TryReadActive(l.d, act) && act) ue_wrap::door::WriteActive(l.d, false);
     }
+    for (const HeldLeaf& h : g_leaves)   // shut again (a grab or a shove thaws a leaf)
+        if (R::IsLiveByIndex(h.leaf, h.idx) && R::IsLiveByIndex(h.cac, h.cacIdx)) LeafShut(h);
 }
 bool PickPrey(Target& t);
 // Kam 12-13 "make her smart": the rooms she darkened (switches she put out). While a player is in one and its light
@@ -2498,18 +2672,22 @@ void HostClock(int64_t now) {
     if (!g_worldIn || now - g_worldInAt < 15000) return;
     if (!g_saveRead) LoadState();
     if (!g_s.lockedDoors.empty() && g_locked.empty() && !g_c.active) {   // a save made during her lock: undo it
-        std::map<std::wstring, bool> want;
+        std::map<std::wstring, std::pair<bool, bool>> want;   // key -> (active, jammed) before her lock
         for (const std::string& e : Split(g_s.lockedDoors, '|')) {
-            const size_t c = e.rfind(':');
-            if (c != std::string::npos) want[coop::text::FromUtf8Lossy(e.substr(0, c).c_str())] = e.substr(c + 1) == "1";
+            const auto f = Split(e, ':');
+            if (f.size() >= 2) want[coop::text::FromUtf8Lossy(f[0].c_str())] = {f[1] == "1", f.size() >= 3 && f[2] == "1"};
         }
         int n = 0;
         if (ue_wrap::door::EnsureResolved())
-            for (void* dr : R::FindObjectsByClass(L"door_C")) {
-                if (!dr || !R::IsLive(dr)) continue;
-                const auto it = want.find(ue_wrap::door::GetKeyString(dr));
-                if (it != want.end()) { ue_wrap::door::WriteActive(dr, it->second); ++n; }
-            }
+            for (const wchar_t* cls : {L"door_C", L"door_scaled_C", L"door_pryable_C"})
+                for (void* dr : R::FindObjectsByClass(cls)) {
+                    if (!dr || !R::IsLive(dr)) continue;
+                    const auto it = want.find(ue_wrap::door::GetKeyString(dr));
+                    if (it == want.end()) continue;
+                    ue_wrap::door::WriteActive(dr, it->second.first);
+                    DoorJam(dr, nullptr, &it->second.second);
+                    ++n;
+                }
         UE_LOGI("ls_entity: this save was made while her lock held -- %d of %zu doors given their power back", n, want.size());
         g_s.lockedDoors.clear();
         StoreState();
@@ -2740,6 +2918,29 @@ void TickDebug() {
     E::SetWidgetText(g_dbgText, buf);
 }
 
+// Host: the level from her night (7 from 20:00, the test's any hour), up while she attacks, down once she is gone tonight.
+void HostFog(int64_t now) {
+    static int64_t s_sentAt = 0;
+    static int s_doneNight = -100000;
+    static bool s_wasUp = false;
+    int hour = -1;
+    const int day = ReadDay(&hour);
+    const int idx = NightIndex(day, hour);
+    const bool up = AttackUp();
+    if (s_wasUp && !up) s_doneNight = idx;
+    s_wasUp = up;
+    const uint8_t level = up ? 2 : (NightNumber(idx) == kNights && idx != s_doneNight && !g_s.cured) ? 1 : 0;
+    if (level == g_fog.want && (level == 0 || now - s_sentAt < 5000)) return;
+    s_sentAt = now;
+    FogWant(level);
+    N::StoryEventPayload p{};
+    p.event = N::kStoryEventLs;
+    p.op = N::kLsOpFx;
+    p.scene = kFxFog;
+    p.order = level;
+    Send(p);
+}
+
 void Tick() {
     // Her story flag: the other visitors wait while it is up (and she waits for theirs). On the host her waking counts.
     ReadEnv();
@@ -2767,6 +2968,7 @@ void Tick() {
     if (host) {
         TrackWorld(now);
         HostClock(now);
+        if (g_worldIn) HostFog(now);
         HostManifest(now, dt);
         if (g_c.active && now - g_lastPoseAt >= kPoseEveryMs) {
             g_lastPoseAt = now;
@@ -2786,9 +2988,12 @@ void Tick() {
         TickPcScare(now);
         TickGhost(now);
         TickFlicker(now);
+        TickFog(dt);
     } else {
+        g_fog = Fog{};         // the cycle goes with the world
         g_san = San{};         // a world unloaded: nothing to give back
         g_locked.clear();      // its doors are gone with it
+        g_leaves.clear();
         g_scare.startAt = 0;
         g_flick = Flicker{};   // its lamps too
         g_lamps.clear();
