@@ -141,6 +141,7 @@ constexpr float kVanishNearCm = 400.f;        // a player this near and she goes
 // Kam 12-13 "the later nights she gets closer and closer to you": her vanish distance and how close she shows up
 // shrink with the night she is on.
 int g_curNight = 1;
+int64_t g_getUpAt = 0;   // a shove: this player is put back on their feet then
 float VanishCm() { return std::max(150.f, kVanishNearCm - 45.f * static_cast<float>(std::clamp(g_curNight, 1, 7) - 1)); }
 constexpr int64_t kLightVanishMs = 5000;      // light on her this long running and she goes
 constexpr float kFlashDrainPerS = 1.f;        // a flashlight's battery (0..100) lost per second on her
@@ -1000,6 +1001,12 @@ bool PlayFxOnce(uint8_t fx, uint8_t order, uint8_t speaker, const Pt& at) {
         if (E::ReadMainPlayerRagdollState(me, ragdoll, dead) && (ragdoll || dead)) {
             UE_LOGI("ls_entity: she caught this player, already down (ragdoll %d dead %d) -- no pass-out on top",
                     ragdoll ? 1 : 0, dead ? 1 : 0);
+            break;
+        }
+        if (order == 1) {   // Kam 12-13: on her late nights she shoves you down and vanishes (no faint, no sleep)
+            const bool down = E::SetMainPlayerRagdollMode(me, true, false, false);
+            g_getUpAt = down ? NowMs() + 2500 : 0;
+            UE_LOGI("ls_entity: she shoved this player down %d", down ? 1 : 0);
             break;
         }
         // The game's faint (ragdollMode(true, passOut, false)): not a death, so no death/revive path runs.
@@ -2395,7 +2402,19 @@ void HostManifest(int64_t now, int64_t dtMs) {
             const float dy = std::fmod(want - g_c.yaw + 540.f, 360.f) - 180.f;
             g_c.yaw += dy * std::min(1.f, static_cast<float>(dtMs) / 400.f);
         }
-        if (near < VanishCm()) { AddHate(t.slot, 1.f, "walked up to her"); StartFade("a player came near"); return; }
+        if (near < VanishCm()) {
+            AddHate(t.slot, 1.f, "walked up to her");
+            if (g_m.stalk && g_curNight >= 5 && Rand(0.f, 1.f) < 0.25f + 0.15f * static_cast<float>(g_curNight - 5)) {
+                // Kam 12-13: "for nights she gets really close let her push you down and vanish to harass"
+                HostFx(kFxScream, {g_c.pos.x, g_c.pos.y, g_c.pos.z + kChestCm}, static_cast<uint8_t>(RandInt(16)), 110);
+                HostFx(kFxPassOut, t.at, 1, static_cast<uint8_t>(t.slot));
+                UE_LOGI("ls_entity: night %d -- she shoves slot %d down and vanishes", g_curNight, t.slot);
+                StartFade("she shoved them down");
+                return;
+            }
+            StartFade("a player came near");
+            return;
+        }
     }
     switch (g_m.kind) {
     case kMfReveal:
@@ -2403,7 +2422,7 @@ void HostManifest(int64_t now, int64_t dtMs) {
         else if (now - g_m.startAt > kRevealCapMs) StartFade("nobody came to her crate");
         break;
     case kMfApparition:
-        if (g_m.stalk && near < 1e29f && near > VanishCm() + 60.f && now - g_m.startAt > 1500 &&
+        if (g_m.stalk && near < 1e29f && near > (g_curNight >= 5 ? 60.f : VanishCm() + 60.f) && now - g_m.startAt > 1500 &&
             Clear({g_c.pos.x, g_c.pos.y, g_c.pos.z + 120.f}, {t.at.x, t.at.y, t.at.z + 60.f})) {
             const float dx = t.at.x - g_c.pos.x, dy = t.at.y - g_c.pos.y;
             const float d = std::max(1.f, std::sqrt(dx * dx + dy * dy));
@@ -2719,6 +2738,13 @@ void Tick() {
     TickDoors(now);
     if (coop::players::Registry::Get().Local()) {
         TickSanity(now, dt);   // her mark on this player's sanity, also after she goes
+        if (g_getUpAt && now >= g_getUpAt) {
+            g_getUpAt = 0;
+            void* me = coop::players::Registry::Get().Local();
+            bool rag = false, dead = false;
+            if (me && R::IsLive(me) && E::ReadMainPlayerRagdollState(me, rag, dead) && rag && !dead)
+                E::ForceMainPlayerGetUp(me);
+        }
         TickPcScare(now);
         TickGhost(now);
         TickFlicker(now);
