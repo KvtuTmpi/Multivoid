@@ -2253,7 +2253,9 @@ void AllLightsOff(const char* why) {
 }
 bool StartAttack(int nightIdx) {
     Target t{};
-    if (!SomeoneInBase(t)) return false;   // she only strikes inside the base: she waits for them to come home
+    if (!SomeoneInBase(t)) return false;
+    // she climbs out of her hole by her box: no box in this world yet (a fresh test world places it ~20 s in), no attack
+    if (!BoxLive() || NowMs() - g_worldInAt < 30000) return false;   // she only strikes inside the base: she waits for them to come home
     // Kam 12-13: "don't blow out the fuses, just shut all lights off" -- every base light switch off (the game's own
     // use(), so it syncs and a player can turn one back on), and the room she is in flickers (TickFlicker).
     AllLightsOff("her attack");
